@@ -1,8 +1,6 @@
 import React from 'react';
 import {
   Bell,
-  ChevronDown,
-  Globe,
   HandCoins,
   Home,
   Inbox,
@@ -16,12 +14,10 @@ import {
   User,
   X,
 } from 'lucide-react';
-import {
-  APP_LANGUAGES,
-  type AppLanguage,
-  type Conversation,
-  type UserProfile,
-  type WorkspaceSection,
+import type {
+  Conversation,
+  UserProfile,
+  WorkspaceSection,
 } from '../types';
 import { AreyoLogo, MorphSidebarToggle } from './Two26Motion';
 
@@ -34,8 +30,6 @@ interface SidebarProps {
   onSelectConversation: (id: number) => void;
   onDeleteConversation: (id: number) => void;
   inboxUnreadCount: number;
-  language: AppLanguage;
-  onChangeLanguage: (lang: AppLanguage) => void;
   profile: UserProfile | null;
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -65,8 +59,6 @@ export function Sidebar({
   onSelectConversation,
   onDeleteConversation,
   inboxUnreadCount,
-  language,
-  onChangeLanguage,
   profile,
   collapsed,
   onToggleCollapse,
@@ -96,8 +88,8 @@ export function Sidebar({
           isCompact ? 'justify-center h-10 px-0' : 'px-3 py-2'
         } ${
           isActive
-            ? 'bg-[#303030] text-white'
-            : 'text-[#b4b4b4] hover:text-white hover:bg-[#262626]'
+            ? 'bg-[#121212] text-white'
+            : 'text-[#b4b4b4] hover:text-white hover:bg-[#0d0d0d]'
         }`}
       >
         <div className="relative shrink-0">
@@ -144,13 +136,13 @@ export function Sidebar({
       )}
 
       <aside
-        className={`app-sidebar text-white select-none ${
+        className={`app-sidebar bg-[#000000] text-white select-none ${
           isCompact ? 'is-collapsed' : ''
         } ${mobileOpen ? 'is-open' : ''}`}
       >
         {/* Frozen Header: AreyO Logo + Morphing Toggle */}
         <div
-          className={`shrink-0 flex items-center h-12 pb-3 mb-3 border-b border-[#383838] ${
+          className={`shrink-0 flex items-center h-12 pb-3 mb-3 border-b border-[#1f1f1f] ${
             isCompact ? 'justify-center px-0' : 'justify-between px-1'
           }`}
         >
@@ -168,7 +160,7 @@ export function Sidebar({
               type="button"
               onClick={onCloseMobile}
               aria-label="Close navigation"
-              className="md:hidden w-9 h-9 rounded-lg flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] cursor-pointer"
+              className="md:hidden w-9 h-9 rounded-lg flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#121212] cursor-pointer"
             >
               <X className="w-5 h-5 stroke-[1.6]" />
             </button>
@@ -178,7 +170,7 @@ export function Sidebar({
         </div>
 
         {/* Frozen Top Actions: ONLY New Conversation & Home */}
-        <div className="shrink-0 pb-3 mb-2 space-y-1.5 border-b border-[#383838]">
+        <div className="shrink-0 pb-3 mb-2 space-y-1.5 border-b border-[#1f1f1f]">
           <button
             type="button"
             onClick={() => {
@@ -191,7 +183,7 @@ export function Sidebar({
             } ${
               activeSection === 'conversation' && activeConversationId === null
                 ? 'border-[#2F6BFF]/70 bg-[#2F6BFF]/15 text-white'
-                : 'border-[#383838] bg-[#303030] hover:border-[#2F6BFF]/60 hover:bg-[#262626] text-white'
+                : 'border-[#1f1f1f] bg-[#0a0a0a] hover:border-[#2F6BFF]/60 hover:bg-[#141414] text-white'
             }`}
           >
             <MessageSquarePlus className="w-4 h-4 text-[#2F6BFF] shrink-0 stroke-[1.75]" />
@@ -215,8 +207,8 @@ export function Sidebar({
 
           {/* Visible Recent Conversations Panel */}
           {!isCompact ? (
-            <div className="rounded-xl border border-[#383838] bg-[#212121]/80 p-2.5">
-              <div className="flex items-center justify-between px-1.5 pb-2 border-b border-[#383838]">
+            <div className="rounded-xl border border-[#1f1f1f] bg-[#050505] p-2.5">
+              <div className="flex items-center justify-between px-1.5 pb-2 border-b border-[#1f1f1f]">
                 <span className="text-[11px] uppercase tracking-[0.12em] text-[#b4b4b4] font-medium">
                   Recent Conversations
                 </span>
@@ -239,8 +231,8 @@ export function Sidebar({
                         key={conv.id}
                         className={`group flex items-center justify-between rounded-lg px-2 py-1.5 transition-colors ${
                           isSelected
-                            ? 'bg-[#303030] text-white border border-[#383838]'
-                            : 'text-[#b4b4b4] hover:text-white hover:bg-[#262626] border border-transparent'
+                            ? 'bg-[#121212] text-white border border-[#1f1f1f]'
+                            : 'text-[#b4b4b4] hover:text-white hover:bg-[#0d0d0d] border border-transparent'
                         }`}
                       >
                         <button
@@ -274,7 +266,7 @@ export function Sidebar({
                 type="button"
                 onClick={onToggleCollapse}
                 title="Expand to view recent conversations"
-                className="w-10 h-10 rounded-lg flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] cursor-pointer"
+                className="w-10 h-10 rounded-lg flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#121212] cursor-pointer"
               >
                 <MessageSquare className="w-[17px] h-[17px] stroke-[1.6]" />
               </button>
@@ -282,59 +274,23 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Footer: Language Selector, Settings, User Profile */}
-        <div className="sidebar-bottom space-y-1.5">
-          <div
-            className={`flex items-center rounded-lg bg-[#262626] border border-[#383838] ${
-              isCompact ? 'justify-center h-9 px-0' : 'px-3 py-1.5 gap-2.5'
-            }`}
-            title={`Language: ${language}`}
-          >
-            <Globe className="w-4 h-4 text-[#b4b4b4] shrink-0 stroke-[1.6]" />
-            {!isCompact && (
-              <div className="relative flex-1 min-w-0">
-                <select
-                  value={language}
-                  onChange={(e) => onChangeLanguage(e.target.value as AppLanguage)}
-                  aria-label="App language"
-                  className="w-full appearance-none bg-transparent text-[13px] text-white pr-5 focus:outline-none cursor-pointer"
-                >
-                  {APP_LANGUAGES.map((lang) => (
-                    <option key={lang} value={lang} className="bg-[#171717] text-white">
-                      {lang}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-3.5 h-3.5 text-[#b4b4b4] pointer-events-none absolute right-0 top-1/2 -translate-y-1/2" />
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => handleNavClick('settings')}
-            title="Settings"
-            className={`w-full flex items-center gap-3 rounded-lg transition-colors cursor-pointer ${
-              isCompact ? 'justify-center h-9 px-0' : 'px-3 py-2'
-            } ${
-              activeSection === 'settings'
-                ? 'bg-[#303030] text-white'
-                : 'text-[#b4b4b4] hover:text-white hover:bg-[#262626]'
-            }`}
-          >
-            <Settings className="w-[17px] h-[17px] shrink-0 stroke-[1.6]" />
-            {!isCompact && <span className="text-[13.5px] font-medium">Settings</span>}
-          </button>
-
+        {/* Footer: User Profile + Settings Icon */}
+        <div
+          className={`sidebar-bottom ${
+            isCompact
+              ? 'flex flex-col items-center gap-1.5'
+              : 'flex items-center justify-between gap-2'
+          }`}
+        >
           <button
             type="button"
             onClick={() => handleNavClick('settings')}
             title={profile?.name ? profile.name : 'Set up profile'}
-            className={`w-full flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-[#262626] transition-colors cursor-pointer ${
-              isCompact ? 'justify-center px-0' : ''
+            className={`flex items-center gap-3 rounded-lg hover:bg-[#0d0d0d] transition-colors cursor-pointer ${
+              isCompact ? 'justify-center w-10 h-10 p-0' : 'flex-1 min-w-0 px-2 py-2'
             }`}
           >
-            <div className="w-7 h-7 rounded-full bg-[#303030] border border-[#383838] flex items-center justify-center shrink-0">
+            <div className="w-7 h-7 rounded-full bg-[#0a0a0a] border border-[#1f1f1f] flex items-center justify-center shrink-0">
               <User className="w-3.5 h-3.5 text-[#b4b4b4] stroke-[1.7]" />
             </div>
             {!isCompact && (
@@ -342,11 +298,24 @@ export function Sidebar({
                 <div className="text-[13px] font-medium text-white truncate">
                   {profile?.name ? profile.name : 'Your Profile'}
                 </div>
-                <div className="text-[11px] text-[#b4b4b4] truncate">
-                  {profile?.name ? profile.currency || 'INR' : 'Add your name'}
-                </div>
               </div>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavClick('settings')}
+            aria-label="Settings"
+            title="Settings"
+            className={`shrink-0 flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
+              isCompact ? 'w-10 h-10' : 'w-9 h-9'
+            } ${
+              activeSection === 'settings'
+                ? 'bg-[#121212] text-[#2F6BFF]'
+                : 'text-[#b4b4b4] hover:text-white hover:bg-[#121212]'
+            }`}
+          >
+            <Settings className="w-[17px] h-[17px] stroke-[1.7]" />
           </button>
         </div>
       </aside>

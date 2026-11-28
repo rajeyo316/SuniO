@@ -309,9 +309,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#212121] text-white">
+    <div className="min-h-[100dvh] bg-[#000000] text-white">
       {/* Mobile Top Bar */}
-      <header className="md:hidden h-14 px-4 border-b border-[#383838] bg-[#171717] flex items-center justify-between sticky top-0 z-30">
+      <header className="md:hidden h-14 px-4 border-b border-[#1f1f1f] bg-[#000000] flex items-center justify-between sticky top-0 z-30">
         <button
           type="button"
           onClick={() => handleSelectSection('home')}
@@ -335,8 +335,6 @@ export default function App() {
         onSelectConversation={(id) => void handleSelectConversation(id)}
         onDeleteConversation={(id) => void handleDeleteConversation(id)}
         inboxUnreadCount={inboxData.unreadCount}
-        language={language}
-        onChangeLanguage={(lang) => void handleChangeLanguage(lang)}
         profile={profile}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
@@ -345,7 +343,7 @@ export default function App() {
       />
 
       <main
-        className={`main-workspace min-w-0 ${
+        className={`main-workspace min-w-0 bg-[#000000] ${
           sidebarCollapsed ? 'is-sidebar-collapsed' : ''
         }`}
       >
@@ -445,6 +443,7 @@ export default function App() {
           <SettingsView
             profile={profile}
             onSaveProfile={handleSaveProfile}
+            onChangeLanguage={handleChangeLanguage}
             notificationPermission={notificationPermission}
             onRequestNotificationPermission={requestNotificationPermission}
             pushSubscribed={pushSubscribed}

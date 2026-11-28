@@ -35,17 +35,17 @@
 
 :root {
   --sidebar-width: 260px;
-  --sidebar-bg: #171717;
-  --main-bg: #212121;
-  --surface: #303030;
-  --hover: #262626;
-  --border: #383838;
+  --sidebar-bg: #000000;
+  --main-bg: #000000;
+  --surface: #0a0a0a;
+  --hover: #141414;
+  --border: #1f1f1f;
   --text-primary: #ffffff;
   --text-secondary: #b4b4b4;
-  --areyo-bg: #212121;
-  --areyo-surface: #171717;
-  --areyo-surface-raised: #303030;
-  --areyo-border: #383838;
+  --areyo-bg: #000000;
+  --areyo-surface: #000000;
+  --areyo-surface-raised: #0a0a0a;
+  --areyo-border: #1f1f1f;
   --areyo-border-strong: rgba(255, 255, 255, 0.16);
   --areyo-text: #ffffff;
   --areyo-text-secondary: #b4b4b4;
@@ -208,6 +208,334 @@ body {
   animation: areyoShimmer 1.8s linear infinite;
 }
 
+@keyframes marquee {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(calc(-100% - var(--gap)));
+  }
+}
+
+@keyframes marquee-vertical {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(calc(-100% - var(--gap)));
+  }
+}
+
+.animate-marquee {
+  animation: marquee var(--duration, 30s) linear infinite;
+}
+
+.animate-marquee-vertical {
+  animation: marquee-vertical var(--duration, 30s) linear infinite;
+}
+
+/* ThoughtLine styles */
+@keyframes thoughtPulse {
+  0%, 100% {
+    transform: scale(0.85);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.2);
+    opacity: 1;
+  }
+}
+
+.thought-line {
+  color: var(--tl-color, currentColor);
+  font-size: var(--tl-font, 16px);
+  line-height: 1.4;
+}
+
+.thought-line__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  position: relative;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+}
+
+.thought-line__head[data-toggle] {
+  cursor: pointer;
+}
+
+.thought-line__glyph {
+  color: var(--tl-glyph, var(--tl-color, currentColor));
+  width: 1em;
+  height: 1em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.thought-line__dot {
+  width: 0.42em;
+  height: 0.42em;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.thought-line__label {
+  position: relative;
+  display: inline-grid;
+  align-items: center;
+}
+
+.thought-line__text {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+  opacity: 0;
+  filter: blur(var(--tl-blur, 2px));
+  pointer-events: none;
+  transition: opacity var(--tl-settle, 350ms) ease, filter var(--tl-settle, 350ms) ease;
+}
+
+.thought-line__text[data-active] {
+  opacity: 1;
+  filter: blur(0px);
+  pointer-events: auto;
+}
+
+.thought-line__breath {
+  display: inline-block;
+}
+
+.thought-line__breath[data-shimmer] {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.5) 0%,
+    rgba(255, 255, 255, 0.98) 45%,
+    rgba(135, 206, 250, 0.92) 55%,
+    rgba(255, 255, 255, 0.5) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: areyoShimmer var(--tl-shimmer, 1.8s) linear infinite;
+}
+
+.thought-line__timer {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85em;
+  opacity: 0.72;
+  transition: transform var(--tl-settle, 350ms) cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms ease;
+}
+
+.thought-line__chevron {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0;
+  transform: rotate(0deg);
+  transition: transform 240ms cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms ease;
+}
+
+.thought-line__chevron[data-on] {
+  opacity: 0.65;
+}
+
+.thought-line[data-open] .thought-line__chevron {
+  transform: rotate(180deg);
+}
+
+.thought-line__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.thought-line__trace {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 280ms cubic-bezier(0.23, 1, 0.32, 1), opacity 220ms ease;
+}
+
+.thought-line__trace[data-open] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.thought-line__fold {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.thought-line__steps {
+  padding-top: 0.55em;
+  padding-left: 0.25em;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4em;
+}
+
+.thought-line__step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55em;
+  font-size: 0.86em;
+  color: #b4b4b4;
+  line-height: 1.45;
+}
+
+.thought-line__step[data-done] {
+  color: #8c8c8c;
+}
+
+.thought-line__mark {
+  width: 1em;
+  height: 1em;
+  margin-top: 0.2em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #2F6BFF;
+}
+
+.thought-line__pulse {
+  width: 0.42em;
+  height: 0.42em;
+  border-radius: 999px;
+  background: #87CEFA;
+  display: block;
+  animation: thoughtPulse 1.2s ease-in-out infinite;
+}
+
+/* SlingButton styles */
+.sling-button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sl-size, 56px);
+  height: var(--sl-size, 56px);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.sling-button__fx {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: var(--sl-svg, 80px);
+  height: var(--sl-svg, 80px);
+  pointer-events: none;
+  overflow: visible;
+}
+
+.sling-button__band {
+  fill: none;
+  stroke: var(--sl-band, #52525b);
+  stroke-width: var(--sl-stroke, 3px);
+  stroke-linecap: round;
+}
+
+.sling-button__band--hot {
+  stroke: var(--sl-accent, #f5f5f5);
+}
+
+.sling-button__well {
+  fill: none;
+  stroke: var(--sl-well, #27272a);
+  stroke-width: var(--sl-stroke, 3px);
+  opacity: 0.65;
+}
+
+.sling-button__arc {
+  fill: none;
+  stroke: var(--sl-accent, #f5f5f5);
+  stroke-width: var(--sl-stroke, 3px);
+  stroke-linecap: round;
+}
+
+.sling-button__dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--sl-dot, 8px);
+  height: var(--sl-dot, 8px);
+  margin-left: calc(var(--sl-dot, 8px) * -0.5);
+  margin-top: calc(var(--sl-dot, 8px) * -0.5);
+  border-radius: 9999px;
+  background: var(--sl-accent, #f5f5f5);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sling-button__move {
+  position: relative;
+  display: inline-flex;
+  z-index: 2;
+}
+
+.sling-button__pad {
+  position: relative;
+  width: var(--sl-size, 56px);
+  height: var(--sl-size, 56px);
+  border-radius: 9999px;
+  background: var(--sl-pad, #f5f5f5);
+  color: var(--sl-icon, #18181b);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  cursor: pointer;
+  touch-action: none;
+  transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1), opacity 150ms ease;
+}
+
+.sling-button__pad:hover:not([aria-disabled="true"]) {
+  transform: scale(1.03);
+}
+
+.sling-button__pad[data-held] {
+  cursor: grabbing;
+}
+
+.sling-button__pad[aria-disabled="true"] {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.sling-button__face,
+.sling-button__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.sling-button__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -217,3 +545,4 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+

@@ -58,15 +58,52 @@ export function formatPaiseAmount(paise: number): string {
   return num.toFixed(2).replace(/\.?0+$/, '');
 }
 
-function opSymbol(op: CalcOperator): string {
+export function opSymbol(op: CalcOperator): string {
   if (op === '-') return '−';
   if (op === '*') return '×';
   if (op === '/') return '÷';
   return '+';
 }
 
-function stripNonCalcNumbers(input: string): string {
+const MULTILINGUAL_NUMBER_WORDS: Record<string, string> = {
+  zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5',
+  six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
+  eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15',
+  sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19', twenty: '20',
+  shunya: '0', ek: '1', do: '2', teen: '3', char: '4', chaar: '4', paanch: '5', panch: '5',
+  chhe: '6', saat: '7', aath: '8', nau: '9', das: '10',
+  gyarah: '11', barah: '12', terah: '13', chaudah: '14', pandrah: '15',
+  solah: '16', satrah: '17', atharah: '18', unnis: '19', bees: '20',
+  'शून्य': '0', 'एक': '1', 'दो': '2', 'तीन': '3', 'चार': '4', 'पाँच': '5', 'पांच': '5',
+  'छह': '6', 'सात': '7', 'आठ': '8', 'नौ': '9', 'दस': '10',
+  'ग्यारह': '11', 'बारह': '12', 'तेरह': '13', 'चौदह': '14', 'पंद्रह': '15',
+  'सोलह': '16', 'सत्रह': '17', 'अठारह': '18', 'उन्नीस': '19', 'बीस': '20',
+  'শূন্য': '0', 'এক': '1', 'দুই': '2', 'তিন': '3', 'চার': '4', 'পাঁচ': '5',
+  'ছয়': '6', 'সাত': '7', 'আট': '8', 'নয়': '9', 'দশ': '10',
+  'এগারো': '11', 'বারো': '12', 'তেরো': '13', 'চৌদ্দ': '14', 'পনেরো': '15',
+  'ষোলো': '16', 'সতেরো': '17', 'আঠারো': '18', 'উনিশ': '19', 'কুড়ি': '20', 'বিশ': '20',
+  'సున్నా': '0', 'ఒకటి': '1', 'రెండు': '2', 'మూడు': '3', 'నాలుగు': '4', 'ఐదు': '5',
+  'ఆరు': '6', 'ఏడు': '7', 'ఎనిమిది': '8', 'తొమ్మిది': '9', 'పది': '10',
+  'పదకొండు': '11', 'పన్నెండు': '12', 'పదమూడు': '13', 'పద్నాలుగు': '14', 'పదిహేను': '15',
+  'పదహారు': '16', 'పదిహేడు': '17', 'పద్దెనిమిది': '18', 'పందొమ్మిది': '19', 'ఇరవై': '20',
+  'ಸೊನ್ನೆ': '0', 'ಒಂದು': '1', 'ಎರಡು': '2', 'ಮೂರು': '3', 'ನಾಲ್ಕು': '4', 'ಐದು': '5',
+  'ಆರು': '6', 'ಏಳು': '7', 'ಎಂಟು': '8', 'ಒಂಬತ್ತು': '9', 'ಹತ್ತು': '10',
+  'ಹನ್ನೊಂದು': '11', 'ಹನ್ನೆರಡು': '12', 'ಹದಿಮೂರು': '13', 'ಹದಿನಾಲ್ಕು': '14', 'ಹದಿನೈದು': '15',
+  'ಹದಿನಾರು': '16', 'ಹದಿನೇಳು': '17', 'ಹದಿನೆಂಟು': '18', 'ಹತ್ತೊಂಬತ್ತು': '19', 'ಇಪ್ಪತ್ತು': '20',
+};
+
+function replaceStandaloneNumberWords(input: string): string {
   return input
+    .split(/([\s.,!?;:()]+)/)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      return MULTILINGUAL_NUMBER_WORDS[lower] ?? part;
+    })
+    .join('');
+}
+
+function stripNonCalcNumbers(input: string): string {
+  return replaceStandaloneNumberWords(input)
     // Phone numbers (8+ consecutive digits or +91 formatted)
     .replace(/(?:\+\d{1,3}[\s-]?)?\b\d{8,15}\b/g, ' ')
     // Clock times like "8 baje", "10:30 am", "5 pm"
@@ -82,17 +119,17 @@ function normalizeMathOperators(input: string): string {
     .replace(/[−–—]/g, '-')
     .replace(/[×✕]/g, '*')
     .replace(/÷/g, '/')
-    .replace(/\b(?:plus|add|jodo|jod\s*do|जोड़ो)\b/g, ' + ')
-    .replace(/\b(?:minus|subtract|ghatao|kam\s*kar(?:\s*do)?|घटाओ)\b/g, ' - ')
-    .replace(/\b(?:multiplied\s+by|multiply(?:\s+by|\s+kar(?:\s+do)?)?|into|guna|times|गुना)\b/g, ' * ')
-    .replace(/\b(?:divided\s+by|divide(?:\s+by|\s+kar(?:\s+do)?)?|bhaag(?:\s+do)?|भाग)\b/g, ' / ')
+    .replace(/(?:plus|add|jodo|jod\s*do|जोड़ो|জোড়া|যোগ|కూడు|కలుపు|ಕೂಡಿಸು|ಸೇರಿಸು)/gi, ' + ')
+    .replace(/(?:minus|subtract|ghatao|kam\s*kar(?:\s*do)?|घटाओ|कम\s*करो|বিয়োগ|বাদ\s*দাও|తీసివేయి|తగ్గించు|ಕಳೆ)/gi, ' - ')
+    .replace(/(?:multiplied\s+by|multiply(?:\s+by|\s+kar(?:\s+do)?)?|into|guna|times|गुना|গুণ|గుణించు|ಗುಣಿಸು)/gi, ' * ')
+    .replace(/(?:divided\s+by|divide(?:\s+by|\s+kar(?:\s+do)?)?|bhaag(?:\s+do)?|भाग|ভাগ|భాగించు|ಭಾಗಿಸು)/gi, ' / ')
     .replace(/(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/gi, '$1 * $2')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 function hasExplicitMathKeyword(clause: string): boolean {
-  return /\b(?:plus|add|jodo|jod\s*do|minus|subtract|ghatao|kam\s*kar|into|multiply|guna|times|divide|bhaag|divided\s+by|total\s+kitna|calculate|hisab|जोड़ो|घटाओ|गुना|भाग)\b|[+\-*/×÷=]/i.test(
+  return /(?:plus|add|jodo|jod\s*do|minus|subtract|ghatao|kam\s*kar|into|multiply|guna|times|divide|bhaag|divided\s+by|total\s+kitna|calculate|hisab|जोड़ो|घटाओ|गुना|भाग|যোগ|বিয়োগ|গুণ|ভাগ|కూడు|తీసివేయి|గుణించు|భాగించు|ಕೂಡಿಸು|ಕಳೆ|ಗುಣಿಸು|ಭಾಗಿಸು)|[+\-*/×÷=]/i.test(
     clause
   );
 }
@@ -300,10 +337,18 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
     };
   }
 
+  // Normalize binary math phrasing before splitting on "and"/"aur"
+  // e.g. "add 50 and 30", "multiply 20 and 5", "divide 100 by 4"
+  const preNormalized = transcript
+    .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+    .replace(/\b(?:add|jodo)\s+(\d+(?:__DEC__\d+)?)\s+(?:and|aur|&)\s+(\d+(?:__DEC__\d+)?)\b/gi, '$1 + $2')
+    .replace(/\b(?:multiply)\s+(\d+(?:__DEC__\d+)?)\s+(?:and|by|aur|&)\s+(\d+(?:__DEC__\d+)?)\b/gi, '$1 * $2')
+    .replace(/\b(?:divide)\s+(\d+(?:__DEC__\d+)?)\s+(?:by|aur)\s+(\d+(?:__DEC__\d+)?)\b/gi, '$1 / $2')
+    .replace(/\b(?:subtract|minus)\s+(\d+(?:__DEC__\d+)?)\s+from\s+(\d+(?:__DEC__\d+)?)\b/gi, '$2 - $1');
+
   // Split continuous natural speech / pauses / conjunctions into clauses
   // Do NOT split on '.' inside decimal numbers like "12.50"
-  const clauses = transcript
-    .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+  const clauses = preNormalized
     .split(/(?:\.\.\.+|[.!?\n;]+|\b(?:aur|and|then|phir)\b)/i)
     .map((c) => c.replace(/__DEC__/g, '.').trim())
     .filter(Boolean);
@@ -403,24 +448,39 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
       }
     }
 
-    // 3) Check follow-up incremental operator on existing math steps:
+    // 3) Check follow-up incremental operator on existing math steps (or promote a preceding bare numeric item like "100... plus 50"):
     //    "Nahi, 20 minus kar do", "Isme 20 minus kar do", "Ab 5 se multiply kar"
-    if (
-      mathSteps.length > 0 &&
-      hasExplicitMathKeyword(clause) &&
-      (CORRECTION_PREFIX_RE.test(clause) || FOLLOW_UP_OP_RE.test(clause) || !hasExpenseOrLentContext)
-    ) {
+    if (hasExplicitMathKeyword(clause)) {
       const postOp = extractPostOpFromNaturalClause(clause);
       if (postOp && Number.isFinite(postOp.value)) {
-        const p = toPaise(postOp.value);
-        mathSteps.push({
-          id: `step-${clauseIdx}-follow`,
-          operator: postOp.operator,
-          amountPaise: p,
-          amount: p / 100,
-        });
-        recognizedClauses.push(clause);
-        continue;
+        if (
+          mathSteps.length === 0 &&
+          items.length === 1 &&
+          items[0].kind === 'expense' &&
+          items[0].label === 'Item'
+        ) {
+          const seedItem = items.pop()!;
+          mathSteps.push({
+            id: `step-seed-0`,
+            operator: '+',
+            amountPaise: seedItem.amountPaise,
+            amount: seedItem.amount,
+          });
+        }
+        if (
+          mathSteps.length > 0 &&
+          (CORRECTION_PREFIX_RE.test(clause) || FOLLOW_UP_OP_RE.test(clause) || !hasExpenseOrLentContext)
+        ) {
+          const p = toPaise(postOp.value);
+          mathSteps.push({
+            id: `step-${clauseIdx}-follow`,
+            operator: postOp.operator,
+            amountPaise: p,
+            amount: p / 100,
+          });
+          recognizedClauses.push(clause);
+          continue;
+        }
       }
     }
 

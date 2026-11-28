@@ -22,10 +22,12 @@ import {
   updateProfile,
 } from './server/db.ts';
 import {
+  invalidateConversationContextCache,
   processAssistantCommand,
   transcribeAudioWithGemini35,
   updateExistingActionRecord,
 } from './server/actionEngine.ts';
+import { getKnowledgeBaseStats, initKnowledgeBase } from './server/knowledgeBase.ts';
 import {
   clearScheduledReminderTimer,
   getNotificationStatus,
@@ -59,6 +61,7 @@ const VALID_LANGUAGES: AppLanguage[] = [
 
 async function startServer(): Promise<void> {
   initDatabase();
+  initKnowledgeBase();
   startReminderScheduler();
 
   const app = express();
@@ -110,7 +113,13 @@ async function startServer(): Promise<void> {
       return;
     }
     db.prepare(`DELETE FROM conversations WHERE id = ?`).run(id);
+    invalidateConversationContextCache(id);
     res.json({ ok: true });
+  });
+
+  // --- Linguistic Knowledge Base Status ---
+  app.get('/api/knowledge/status', (_req: Request, res: Response) => {
+    res.json(getKnowledgeBaseStats());
   });
 
   // --- Assistant Command Processing (Voice Audio / Live Transcript / Typed Input) ---
@@ -217,6 +226,7 @@ async function startServer(): Promise<void> {
           existingMsg.id
         );
       })();
+      invalidateConversationContextCache(convId);
 
       const result = await processAssistantCommand({
         text: newText.trim(),

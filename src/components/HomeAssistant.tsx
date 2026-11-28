@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   BellOff,
-  Calculator,
   Check,
   CheckIcon,
   CircleAlertIcon,
@@ -13,11 +12,9 @@ import {
   Pencil,
   PencilIcon,
   RefreshCcwIcon,
-  Send,
   Square,
   ThumbsDownIcon,
   ThumbsUpIcon,
-  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -35,15 +32,6 @@ import {
   MessageContent,
   MessageFooter,
 } from '@/components/ui/message';
-import {
-  Trace,
-  TraceCollapsible,
-  TraceCollapsibleContent,
-  TraceCollapsibleTrigger,
-  TraceIcon,
-  TraceLine,
-  TraceTitle,
-} from '@/components/ui/trace';
 import { api } from '../lib/api';
 import {
   evaluateCalcSteps,
@@ -64,6 +52,9 @@ import type {
 } from '../types';
 import { GlassIrisOrb, type OrbState } from './GlassIrisOrb';
 import { GreetingText } from './GreetingText';
+import { LiveCalculator } from './LiveCalculator';
+import SlingButton from './SlingButton';
+import ThoughtLine from './ThoughtLine';
 import { MagneticButton, SplitHeading } from './Two26Motion';
 
 interface SpeechRecognitionAlternativeLike {
@@ -88,6 +79,7 @@ interface SpeechRecognitionLike {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  onstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
@@ -130,110 +122,7 @@ const SECTION_LABELS: Record<ActionTargetSection, string> = {
 };
 
 const SILENCE_AUTO_FINISH_MS = 10000;
-const DOCKED_BOTTOM_CLEARANCE = 72;
-
-function formatThinkingDuration(ms?: number | null): string {
-  if (!ms || ms <= 0) return '';
-  const seconds = ms / 1000;
-  return seconds < 10 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
-}
-
-function StatusIcon({ status }: { status?: 'running' | 'error' }) {
-  if (status === 'running') {
-    return <LoaderCircleIcon className="animate-spin text-[#87CEFA]" />;
-  }
-  return status === 'error' ? (
-    <CircleAlertIcon className="text-red-400" />
-  ) : (
-    <CircleCheckIcon className="text-[#2F6BFF]" />
-  );
-}
-
-function Step({
-  title,
-  status,
-  defaultOpen,
-  children,
-}: {
-  title: string;
-  status?: 'running' | 'error';
-  defaultOpen?: boolean;
-  children?: React.ReactNode;
-}) {
-  const line = (
-    <TraceLine status={status}>
-      <TraceIcon>
-        <StatusIcon status={status} />
-      </TraceIcon>
-      <TraceTitle className={status === 'running' ? 'shimmer' : ''}>{title}</TraceTitle>
-    </TraceLine>
-  );
-
-  if (!children) {
-    return line;
-  }
-
-  return (
-    <TraceCollapsible defaultOpen={defaultOpen}>
-      <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
-      <TraceCollapsibleContent>{children}</TraceCollapsibleContent>
-    </TraceCollapsible>
-  );
-}
-
-function ChainOfThought({
-  steps,
-  running,
-  durationMs,
-  reasoning,
-}: {
-  steps: ProcessTraceStep[];
-  running: boolean;
-  durationMs?: number | null;
-  reasoning?: string | null;
-}) {
-  const [open, setOpen] = useState<boolean | undefined>(undefined);
-  const effectiveOpen = open ?? running;
-  const dur = formatThinkingDuration(durationMs);
-  const completedCount = steps.length > 0 ? steps.length : 1;
-
-  return (
-    <Trace>
-      <TraceCollapsible open={effectiveOpen} onOpenChange={setOpen}>
-        <TraceCollapsibleTrigger>
-          <TraceLine status={running ? 'running' : undefined}>
-            <TraceIcon>
-              <StatusIcon status={running ? 'running' : undefined} />
-            </TraceIcon>
-            <TraceTitle className={running ? 'shimmer' : ''}>
-              {running
-                ? 'Thinking...'
-                : `Thought in ${completedCount} ${completedCount === 1 ? 'step' : 'steps'}${
-                    dur ? ` · ${dur}` : ''
-                  }`}
-            </TraceTitle>
-          </TraceLine>
-        </TraceCollapsibleTrigger>
-        <TraceCollapsibleContent keepMounted>
-          <Trace>
-            {steps.map((step, idx) => (
-              <Step
-                key={`${idx}-${step.content}`}
-                status={step.status === 'in_progress' ? 'running' : undefined}
-                title={step.content}
-              />
-            ))}
-            {!running && reasoning && reasoning.trim() && (
-              <p className="pt-1 text-[12.5px] leading-relaxed text-[#A3A3A3] whitespace-pre-wrap">
-                {reasoning}
-              </p>
-            )}
-          </Trace>
-        </TraceCollapsibleContent>
-      </TraceCollapsible>
-    </Trace>
-  );
-}
+const DOCKED_BOTTOM_CLEARANCE = 58;
 
 interface HomeAssistantProps {
   profile: UserProfile | null;
@@ -266,6 +155,7 @@ export function HomeAssistant({
   const [audioLevel, setAudioLevel] = useState(0);
   const [vadPhase, setVadPhase] = useState<'ready' | 'speaking' | 'paused'>('ready');
   const [liveTranscript, setLiveTranscript] = useState('');
+  const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
   const [isTranscribingEdit, setIsTranscribingEdit] = useState(false);
@@ -301,8 +191,10 @@ export function HomeAssistant({
   const levelRafRef = useRef<number>(0);
   const isListeningActiveRef = useRef<boolean>(false);
   const hasSpokenRef = useRef<boolean>(false);
+  const firstVoiceAtRef = useRef<number>(0);
   const lastVoiceActivityAtRef = useRef<number>(0);
   const silenceMonitorRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mediaStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const committedTranscriptRef = useRef<string>('');
   const liveTranscriptRef = useRef<string>('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -313,6 +205,10 @@ export function HomeAssistant({
 
   const cleanupAudioHardware = useCallback(() => {
     isListeningActiveRef.current = false;
+    if (mediaStartTimerRef.current) {
+      clearTimeout(mediaStartTimerRef.current);
+      mediaStartTimerRef.current = null;
+    }
     if (silenceMonitorRef.current) {
       clearInterval(silenceMonitorRef.current);
       silenceMonitorRef.current = null;
@@ -837,148 +733,216 @@ export function HomeAssistant({
 
   const startListening = useCallback(async () => {
     setErrorMessage(null);
+    setSpeechNotice(null);
     setLiveTranscript('');
     committedTranscriptRef.current = '';
     liveTranscriptRef.current = '';
     setIsEditingTranscript(false);
     audioChunksRef.current = [];
     hasSpokenRef.current = false;
+    firstVoiceAtRef.current = 0;
     lastVoiceActivityAtRef.current = Date.now();
     isListeningActiveRef.current = true;
     setVadPhase('ready');
+    setOrbState('listening');
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor;
+      webkitSpeechRecognition?: SpeechRecognitionCtor;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    let fatalSpeechError = false;
+    let mediaCaptureStarted = false;
 
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        const audioCtx = new AudioCtx();
-        audioCtxRef.current = audioCtx;
-        const source = audioCtx.createMediaStreamSource(stream);
-        const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
-        source.connect(analyser);
-        const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-        const updateMeter = () => {
-          analyser.getByteTimeDomainData(dataArray);
-          let sumSq = 0;
-          for (let i = 0; i < dataArray.length; i++) {
-            const norm = (dataArray[i] - 128) / 128;
-            sumSq += norm * norm;
-          }
-          const rms = Math.sqrt(sumSq / dataArray.length);
-          const scaled = Math.min(1, rms * 4.5);
-          setAudioLevel(scaled);
-
-          if (rms > 0.022) {
-            hasSpokenRef.current = true;
-            lastVoiceActivityAtRef.current = Date.now();
-            setVadPhase('speaking');
-          } else if (hasSpokenRef.current && Date.now() - lastVoiceActivityAtRef.current > 1500) {
-            setVadPhase('paused');
-          }
-
-          levelRafRef.current = requestAnimationFrame(updateMeter);
-        };
-        levelRafRef.current = requestAnimationFrame(updateMeter);
+    const beginMediaCapture = async () => {
+      if (mediaCaptureStarted || !isListeningActiveRef.current) return;
+      mediaCaptureStarted = true;
+      if (mediaStartTimerRef.current) {
+        clearTimeout(mediaStartTimerRef.current);
+        mediaStartTimerRef.current = null;
       }
 
-      if (typeof MediaRecorder !== 'undefined') {
-        const recorder = new MediaRecorder(stream);
-        recorder.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) {
-            audioChunksRef.current.push(e.data);
-          }
-        };
-        recorder.start(250);
-        mediaRecorderRef.current = recorder;
-      }
-
-      const win = window as unknown as {
-        SpeechRecognition?: SpeechRecognitionCtor;
-        webkitSpeechRecognition?: SpeechRecognitionCtor;
-      };
-      const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-
-      if (SpeechRec) {
-        const mountRecognition = () => {
-          if (!isListeningActiveRef.current) return;
-          const rec = new SpeechRec();
-          rec.lang = getSpeechLocale(language);
-          rec.continuous = true;
-          rec.interimResults = true;
-          let sessionFinals = '';
-
-          rec.onresult = (event) => {
-            hasSpokenRef.current = true;
-            lastVoiceActivityAtRef.current = Date.now();
-            setVadPhase('speaking');
-
-            let interim = '';
-            let finals = '';
-            for (let i = 0; i < event.results.length; i++) {
-              const phrase = event.results[i][0]?.transcript || '';
-              if (event.results[i].isFinal) {
-                finals = `${finals} ${phrase}`.trim();
-              } else {
-                interim = `${interim} ${phrase}`.trim();
-              }
-            }
-            sessionFinals = finals;
-            const combined = [committedTranscriptRef.current, finals, interim]
-              .filter(Boolean)
-              .join(' ')
-              .trim();
-            liveTranscriptRef.current = combined;
-            setLiveTranscript(combined);
-          };
-
-          rec.onerror = () => {};
-          rec.onend = () => {
-            if (sessionFinals) {
-              committedTranscriptRef.current = [committedTranscriptRef.current, sessionFinals]
-                .filter(Boolean)
-                .join(' ')
-                .trim();
-            }
-            // Keep mic open across short natural pauses instead of ending prematurely
-            if (isListeningActiveRef.current) {
-              setTimeout(() => {
-                if (isListeningActiveRef.current) {
-                  mountRecognition();
-                }
-              }, 120);
-            }
-          };
-
-          try {
-            rec.start();
-            recognitionRef.current = rec;
-          } catch {
-            // ignore transient restart failure
-          }
-        };
-
-        mountRecognition();
-      }
-
-      // Extended post-speech silence VAD monitor (10s after last speech)
-      silenceMonitorRef.current = setInterval(() => {
-        if (!isListeningActiveRef.current || !hasSpokenRef.current) return;
-        if (Date.now() - lastVoiceActivityAtRef.current >= SILENCE_AUTO_FINISH_MS) {
-          void stopListening('submit');
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!isListeningActiveRef.current) {
+          for (const track of stream.getTracks()) track.stop();
+          return;
         }
-      }, 600);
+        mediaStreamRef.current = stream;
 
-      setOrbState('listening');
-    } catch {
-      cleanupAudioHardware();
-      setErrorMessage('Microphone access was denied. You can type your request below.');
-      setOrbState('idle');
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const audioCtx = new AudioCtx();
+          audioCtxRef.current = audioCtx;
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+          const updateMeter = () => {
+            analyser.getByteTimeDomainData(dataArray);
+            let sumSq = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+              const norm = (dataArray[i] - 128) / 128;
+              sumSq += norm * norm;
+            }
+            const rms = Math.sqrt(sumSq / dataArray.length);
+            const scaled = Math.min(1, rms * 4.5);
+            setAudioLevel(scaled);
+
+            if (rms > 0.022) {
+              const nowMs = Date.now();
+              if (!hasSpokenRef.current) {
+                firstVoiceAtRef.current = nowMs;
+              }
+              hasSpokenRef.current = true;
+              lastVoiceActivityAtRef.current = nowMs;
+              setVadPhase('speaking');
+            } else if (hasSpokenRef.current && Date.now() - lastVoiceActivityAtRef.current > 1500) {
+              setVadPhase('paused');
+            }
+
+            levelRafRef.current = requestAnimationFrame(updateMeter);
+          };
+          levelRafRef.current = requestAnimationFrame(updateMeter);
+        }
+
+        if (typeof MediaRecorder !== 'undefined') {
+          const recorder = new MediaRecorder(stream);
+          recorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) {
+              audioChunksRef.current.push(e.data);
+            }
+          };
+          recorder.start(250);
+          mediaRecorderRef.current = recorder;
+        }
+
+        // Extended post-speech silence VAD monitor (10s after last speech)
+        // Also reveals the inline caption/typing fallback if browser speech captions stay empty after ~2.4s of voice.
+        silenceMonitorRef.current = setInterval(() => {
+          if (!isListeningActiveRef.current || !hasSpokenRef.current) return;
+          const nowMs = Date.now();
+          if (
+            !liveTranscriptRef.current.trim() &&
+            firstVoiceAtRef.current > 0 &&
+            nowMs - firstVoiceAtRef.current >= 2400
+          ) {
+            setSpeechNotice((curr) =>
+              curr || 'Live browser captions are unavailable here. You can type directly below.'
+            );
+          }
+          if (nowMs - lastVoiceActivityAtRef.current >= SILENCE_AUTO_FINISH_MS) {
+            void stopListening('submit');
+          }
+        }, 600);
+      } catch {
+        cleanupAudioHardware();
+        setErrorMessage('Microphone access was denied. You can type your request below.');
+        setOrbState('idle');
+      }
+    };
+
+    const mountRecognition = () => {
+      if (!SpeechRec || !isListeningActiveRef.current || fatalSpeechError) return;
+      const rec = new SpeechRec();
+      rec.lang = getSpeechLocale(language);
+      rec.continuous = true;
+      rec.interimResults = true;
+      let sessionFinals = '';
+
+      rec.onstart = () => {
+        void beginMediaCapture();
+      };
+
+      rec.onresult = (event) => {
+        const nowMs = Date.now();
+        if (!hasSpokenRef.current) {
+          firstVoiceAtRef.current = nowMs;
+        }
+        hasSpokenRef.current = true;
+        lastVoiceActivityAtRef.current = nowMs;
+        setVadPhase('speaking');
+        setSpeechNotice(null);
+
+        let interim = '';
+        let finals = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const phrase = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) {
+            finals = `${finals} ${phrase}`.trim();
+          } else {
+            interim = `${interim} ${phrase}`.trim();
+          }
+        }
+        sessionFinals = finals;
+        const combined = [committedTranscriptRef.current, finals, interim]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        liveTranscriptRef.current = combined;
+        setLiveTranscript(combined);
+      };
+
+      rec.onerror = (event) => {
+        const code = event?.error || '';
+        if (
+          code === 'not-allowed' ||
+          code === 'service-not-allowed' ||
+          code === 'network' ||
+          code === 'audio-capture' ||
+          code === 'aborted'
+        ) {
+          fatalSpeechError = true;
+          setSpeechNotice(
+            'Live browser captions unavailable here. Speak or type directly below for instant calculation.'
+          );
+          void beginMediaCapture();
+        }
+      };
+
+      rec.onend = () => {
+        if (sessionFinals) {
+          committedTranscriptRef.current = [committedTranscriptRef.current, sessionFinals]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+        }
+        if (isListeningActiveRef.current && !fatalSpeechError) {
+          setTimeout(() => {
+            if (isListeningActiveRef.current && !fatalSpeechError) {
+              mountRecognition();
+            }
+          }, 140);
+        }
+      };
+
+      try {
+        rec.start();
+        recognitionRef.current = rec;
+      } catch {
+        fatalSpeechError = true;
+        setSpeechNotice(
+          'Live browser captions unavailable here. Type directly below for instant calculation.'
+        );
+        void beginMediaCapture();
+      }
+    };
+
+    // Start SpeechRecognition synchronously inside user click gesture, then initialize MediaRecorder/Analyser once started (or after 350ms fallback)
+    if (SpeechRec) {
+      mountRecognition();
+      mediaStartTimerRef.current = setTimeout(() => {
+        void beginMediaCapture();
+      }, 350);
+    } else {
+      setSpeechNotice(
+        'Browser live speech-to-text is unsupported here. Type below for instant calculation.'
+      );
+      void beginMediaCapture();
     }
   }, [cleanupAudioHardware, language, stopListening]);
 
@@ -1152,7 +1116,7 @@ export function HomeAssistant({
         </div>
 
         {isEditing && (
-          <div className="bg-[#212121] border border-[#383838] rounded-lg p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="bg-[#050505] border border-[#1f1f1f] rounded-lg p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {Object.entries(editDraft).map(([fieldKey, fieldVal]) => (
               <label key={fieldKey} className="flex flex-col gap-1">
                 <span className="text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
@@ -1165,7 +1129,7 @@ export function HomeAssistant({
                   onChange={(e) =>
                     setEditDraft((prev) => ({ ...prev, [fieldKey]: e.target.value }))
                   }
-                  className="bg-[#262626] border border-[#383838] rounded-md px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                  className="bg-[#0a0a0a] border border-[#1f1f1f] rounded-md px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
                 />
               </label>
             ))}
@@ -1198,7 +1162,7 @@ export function HomeAssistant({
   const dockedOffsetY = Math.max(60, Math.round(stageHeight / 2 - DOCKED_BOTTOM_CLEARANCE));
 
   return (
-    <div className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden">
+    <div className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-[#000000]">
       {/* Top atmospheric blue-violet subtle light */}
       <div
         aria-hidden="true"
@@ -1227,8 +1191,8 @@ export function HomeAssistant({
             style={
               isOrbDocked
                 ? {
-                    maskImage: `radial-gradient(circle 126px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
-                    WebkitMaskImage: `radial-gradient(circle 126px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
+                    maskImage: `radial-gradient(circle 86px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
+                    WebkitMaskImage: `radial-gradient(circle 86px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
                   }
                 : undefined
             }
@@ -1236,7 +1200,7 @@ export function HomeAssistant({
             <div className="h-full w-full overflow-y-auto px-1 sm:px-2">
               <div
                 className={`min-h-full max-w-[740px] mx-auto flex flex-col justify-between py-3 ${
-                  isOrbDocked ? 'pb-[160px]' : ''
+                  isOrbDocked ? 'pb-[124px]' : ''
                 }`}
               >
                 {/* Idle Two26 Headline when no conversation active */}
@@ -1269,7 +1233,7 @@ export function HomeAssistant({
                     {isEditingTranscript ? (
                       <form
                         onSubmit={handleTranscriptEditSubmit}
-                        className="bg-[#303030]/95 backdrop-blur-md border border-[#383838] rounded-2xl p-4 space-y-3"
+                        className="bg-[#0a0a0a]/95 backdrop-blur-md border border-[#1f1f1f] rounded-2xl p-4 space-y-3"
                       >
                         {isTranscribingEdit ? (
                           <div className="flex justify-center py-4">
@@ -1285,7 +1249,7 @@ export function HomeAssistant({
                             rows={3}
                             autoFocus
                             placeholder="Edit recognized text..."
-                            className="w-full bg-[#212121] border border-[#383838] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none"
+                            className="w-full bg-[#000000] border border-[#1f1f1f] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none"
                           />
                         )}
                         <div className="flex items-center justify-center gap-3">
@@ -1306,7 +1270,7 @@ export function HomeAssistant({
                         </div>
                       </form>
                     ) : (
-                      <div className="bg-[#303030]/85 backdrop-blur-md border border-[#383838] rounded-2xl px-5 py-4 text-center space-y-3">
+                      <div className="bg-[#0a0a0a]/90 backdrop-blur-md border border-[#1f1f1f] rounded-2xl px-5 py-4 text-center space-y-3">
                         <p className="text-[19px] sm:text-[23px] leading-[1.45] text-white font-normal">
                           {liveTranscript || (
                             <span className="text-[#b4b4b4]">
@@ -1315,105 +1279,42 @@ export function HomeAssistant({
                           )}
                         </p>
 
-                        {liveCalc.hasCalculation && (
-                          <div className="pt-3 border-t border-[#383838] text-left space-y-2.5 tabular-nums">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.1em] text-[#87CEFA]">
-                                <Calculator className="w-3.5 h-3.5" />
-                                Live Calculator
-                              </span>
-                              {liveCalc.mathResultPaise !== null && (
-                                <span className="text-[20px] font-medium text-white">
-                                  {liveCalc.items.length > 0 && liveCalc.mathSteps.length === 0
-                                    ? `${currency} ${formatPaiseAmount(liveCalc.mathResultPaise)}`
-                                    : formatPaiseAmount(liveCalc.mathResultPaise)}
-                                </span>
-                              )}
-                            </div>
-
-                            {liveCalc.mathEquation && (
-                              <div className="rounded-lg bg-[#212121]/90 border border-[#383838] px-3 py-2 text-[14px] text-[#E5E5E5] font-medium">
-                                {liveCalc.mathEquation}
-                              </div>
-                            )}
-
-                            {liveCalc.mathSteps.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5">
-                                {liveCalc.mathSteps.map((st, idx) => (
-                                  <div
-                                    key={st.id}
-                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#262626] border border-[#383838] px-2.5 py-1 text-[12px] text-[#D4D4D4]"
-                                  >
-                                    <span>
-                                      {idx === 0
-                                        ? formatPaiseAmount(st.amountPaise)
-                                        : `${st.operator === '-' ? '−' : st.operator === '*' ? '×' : st.operator === '/' ? '÷' : '+'} ${formatPaiseAmount(st.amountPaise)}`}
-                                    </span>
-                                    {editingCalcStepId === st.id ? (
-                                      <span className="inline-flex items-center gap-1">
-                                        <input
-                                          type="number"
-                                          step="any"
-                                          value={calcStepDraftVal}
-                                          onChange={(e) => setCalcStepDraftVal(e.target.value)}
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Enter') {
-                                              e.preventDefault();
-                                              handleSaveCalcStepEdit(st.id);
-                                            }
-                                          }}
-                                          className="w-14 bg-[#0E0E0E] border border-[#2F6BFF] rounded px-1 py-0.5 text-[12px] text-white focus:outline-none"
-                                          autoFocus
-                                        />
-                                        <button
-                                          type="button"
-                                          onClick={() => handleSaveCalcStepEdit(st.id)}
-                                          className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                                          aria-label="Save step"
-                                        >
-                                          <Check className="w-3 h-3" />
-                                        </button>
-                                      </span>
-                                    ) : (
-                                      <>
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setEditingCalcStepId(st.id);
-                                            setCalcStepDraftVal(formatPaiseAmount(st.amountPaise));
-                                          }}
-                                          aria-label="Edit calculation step"
-                                          className="text-[#6E6E6E] hover:text-white cursor-pointer"
-                                        >
-                                          <Pencil className="w-3 h-3" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleRemoveCalcStep(st.id)}
-                                          aria-label="Remove calculation step"
-                                          className="text-[#6E6E6E] hover:text-red-400 cursor-pointer"
-                                        >
-                                          <Trash2 className="w-3 h-3" />
-                                        </button>
-                                      </>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-
-                            {liveCalc.items.length > 0 && (
-                              <div className="text-[12.5px] text-[#8C8C8C] flex flex-wrap gap-x-3 gap-y-1">
-                                {liveCalc.items.map((it) => (
-                                  <span key={it.id}>
-                                    {it.label}: {currency} {formatPaiseAmount(it.amountPaise)}
-                                    {it.detail ? ` (${it.detail})` : ''}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
+                        {speechNotice && (
+                          <div className="space-y-2 pt-1">
+                            <p className="text-[12px] text-[#87CEFA]">{speechNotice}</p>
+                            <input
+                              type="text"
+                              value={liveTranscript}
+                              onChange={(e) => {
+                                liveTranscriptRef.current = e.target.value;
+                                setLiveTranscript(e.target.value);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && liveTranscript.trim()) {
+                                  e.preventDefault();
+                                  void stopListening('submit');
+                                }
+                              }}
+                              placeholder={`Type live words or math (e.g. 100 + 50 - 20)...`}
+                              className="w-full rounded-xl bg-[#000000] border border-[#1f1f1f] px-3.5 py-2 text-[14px] text-white placeholder:text-[#8c8c8c] focus:outline-none focus:border-[#2F6BFF]"
+                            />
                           </div>
                         )}
+
+                        <LiveCalculator
+                          calculation={liveCalc}
+                          currency={currency}
+                          variant="listening"
+                          editingStepId={editingCalcStepId}
+                          stepDraftValue={calcStepDraftVal}
+                          onStepDraftChange={setCalcStepDraftVal}
+                          onStartEditStep={(stepId, initialValue) => {
+                            setEditingCalcStepId(stepId);
+                            setCalcStepDraftVal(initialValue);
+                          }}
+                          onSaveEditStep={handleSaveCalcStepEdit}
+                          onRemoveStep={handleRemoveCalcStep}
+                        />
                       </div>
                     )}
                   </div>
@@ -1436,7 +1337,7 @@ export function HomeAssistant({
                       if (msg.role === 'user') {
                         return (
                           <Message key={msg.id} from="user">
-                            <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#303030] text-white border border-[#383838]">
+                            <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#0a0a0a] text-white border border-[#1f1f1f]">
                               <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
                                 <span>You</span>
                                 <span>·</span>
@@ -1473,20 +1374,34 @@ export function HomeAssistant({
                       }
 
                       const traceSteps = msg.trace_steps || [];
+                      const stepLines = [
+                        ...traceSteps.map((s) => s.content),
+                        ...(msg.reasoning && msg.reasoning.trim() ? [msg.reasoning.trim()] : []),
+                      ];
                       return (
                         <Message key={msg.id} from="assistant" className="w-full">
-                          {(traceSteps.length > 0 || msg.reasoning) && (
+                          {stepLines.length > 0 && (
                             <div className="w-full px-1">
-                              <ChainOfThought
-                                steps={traceSteps}
-                                running={false}
-                                durationMs={msg.thinking_ms}
-                                reasoning={msg.reasoning}
+                              <ThoughtLine
+                                working={false}
+                                elapsed={msg.thinking_ms ? msg.thinking_ms / 1000 : undefined}
+                                steps={stepLines}
+                                label="Thinking…"
+                                doneLabel="Thought for"
+                                glyph="sparkle"
+                                fontSize={15}
+                                breathPeriod={1.6}
+                                breathDepth={0.45}
+                                settleDuration={350}
+                                settleBlur={2}
+                                collapsible
+                                collapseOnSettle
+                                showTimer
                               />
                             </div>
                           )}
 
-                          <MessageContent className="w-full rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#303030]/85 text-white border border-[#383838]">
+                          <MessageContent className="w-full rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#0a0a0a]/90 text-white border border-[#1f1f1f]">
                             {msg.needs_clarification && (
                               <div className="mb-1.5 inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.08em] text-[#87CEFA]">
                                 <CircleAlertIcon className="w-3.5 h-3.5" />
@@ -1496,7 +1411,7 @@ export function HomeAssistant({
                             <p className="leading-[1.6] whitespace-pre-wrap">{msg.raw_text}</p>
 
                             {msg.actions && msg.actions.length > 0 && (
-                              <div className="mt-3 pt-2 border-t border-[#383838]">
+                              <div className="mt-3 pt-2 border-t border-[#1f1f1f]">
                                 {msg.actions.map((act) => renderActionRow(act, msg.id))}
                               </div>
                             )}
@@ -1568,7 +1483,7 @@ export function HomeAssistant({
                     {/* Immediate Optimistic User Message */}
                     {pendingUserTurn && (
                       <div className="flex flex-col items-end">
-                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#303030] backdrop-blur-md text-white border border-[#383838]">
+                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#0a0a0a] backdrop-blur-md text-white border border-[#1f1f1f]">
                           <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
                             <span>You</span>
                             <span>·</span>
@@ -1579,10 +1494,24 @@ export function HomeAssistant({
                       </div>
                     )}
 
-                    {/* Unboxed Normal ChainOfThought While Thinking */}
+                    {/* Live ThoughtLine While Thinking */}
                     {orbState === 'understanding' && (
                       <div className="w-full px-1">
-                        <ChainOfThought steps={liveProcessSteps} running={true} />
+                        <ThoughtLine
+                          working={true}
+                          steps={liveProcessSteps.map((s) => s.content)}
+                          label="Thinking…"
+                          doneLabel="Thought for"
+                          glyph="sparkle"
+                          fontSize={15}
+                          breathPeriod={1.6}
+                          breathDepth={0.45}
+                          settleDuration={350}
+                          settleBlur={2}
+                          collapsible
+                          collapseOnSettle
+                          showTimer
+                        />
                       </div>
                     )}
 
@@ -1619,7 +1548,7 @@ export function HomeAssistant({
 
       {/* Inline Error Message */}
       {errorMessage && (
-        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#303030] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
+        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#0a0a0a] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
           <span>{errorMessage}</span>
           <button
             type="button"
@@ -1635,7 +1564,7 @@ export function HomeAssistant({
       {/* Voice Controls Docked Above Composer While Listening */}
       {orbState === 'listening' && !isEditingTranscript && (
         <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
-          <div className="w-44 h-[2px] bg-[#383838] rounded-full overflow-hidden">
+          <div className="w-44 h-[2px] bg-[#1f1f1f] rounded-full overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
               style={{ width: `${Math.max(6, Math.round(audioLevel * 100))}%` }}
@@ -1645,7 +1574,7 @@ export function HomeAssistant({
             <button
               type="button"
               onClick={() => void stopListening('edit')}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#383838] bg-[#303030] px-4 py-2 text-[13px] text-white hover:bg-[#262626] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#1f1f1f] bg-[#0a0a0a] px-4 py-2 text-[13px] text-white hover:bg-[#141414] transition-colors cursor-pointer"
             >
               <Pencil className="w-3.5 h-3.5" />
               Stop &amp; Edit
@@ -1662,7 +1591,7 @@ export function HomeAssistant({
               type="button"
               onClick={() => void stopListening('cancel')}
               aria-label="Cancel listening"
-              className="w-9 h-9 rounded-full border border-[#383838] bg-[#303030] flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] cursor-pointer"
+              className="w-9 h-9 rounded-full border border-[#1f1f1f] bg-[#0a0a0a] flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#141414] cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -1673,64 +1602,31 @@ export function HomeAssistant({
       {/* Bottom Clean Type / Speak Composer + Live Typed Calculator Strip */}
       {orbState !== 'listening' && (
         <div className="relative z-20 shrink-0 w-full max-w-[720px] mx-auto pt-3">
-          {liveCalc.hasCalculation && (
-            <div className="mb-2 rounded-xl bg-[#303030]/95 border border-[#383838] px-3.5 py-2.5 tabular-nums space-y-1.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="inline-flex items-center gap-2 min-w-0">
-                  <Calculator className="w-3.5 h-3.5 text-[#87CEFA] shrink-0" />
-                  <span className="text-[13px] text-[#E5E5E5] truncate">
-                    {liveCalc.mathEquation ||
-                      liveCalc.items
-                        .map((i) => `${i.label} ${currency} ${formatPaiseAmount(i.amountPaise)}`)
-                        .join(' + ')}
-                  </span>
-                </div>
-                {liveCalc.mathResultPaise !== null && (
-                  <span className="text-[15px] font-medium text-[#87CEFA] shrink-0">
-                    {liveCalc.items.length > 0 && liveCalc.mathSteps.length === 0
-                      ? `${currency} ${formatPaiseAmount(liveCalc.mathResultPaise)}`
-                      : formatPaiseAmount(liveCalc.mathResultPaise)}
-                  </span>
-                )}
-              </div>
-
-              {liveCalc.mathSteps.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {liveCalc.mathSteps.map((st, idx) => (
-                    <span
-                      key={st.id}
-                      className="inline-flex items-center gap-1 rounded-md bg-[#262626] border border-[#383838] px-2 py-0.5 text-[11.5px] text-[#E5E5E5]"
-                    >
-                      <span>
-                        {idx === 0
-                          ? formatPaiseAmount(st.amountPaise)
-                          : `${st.operator === '-' ? '−' : st.operator === '*' ? '×' : st.operator === '/' ? '÷' : '+'} ${formatPaiseAmount(st.amountPaise)}`}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveCalcStep(st.id)}
-                        aria-label="Remove entry"
-                        className="text-[#b4b4b4] hover:text-red-400 cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+          <LiveCalculator
+            calculation={liveCalc}
+            currency={currency}
+            variant="composer"
+            editingStepId={editingCalcStepId}
+            stepDraftValue={calcStepDraftVal}
+            onStepDraftChange={setCalcStepDraftVal}
+            onStartEditStep={(stepId, initialValue) => {
+              setEditingCalcStepId(stepId);
+              setCalcStepDraftVal(initialValue);
+            }}
+            onSaveEditStep={handleSaveCalcStepEdit}
+            onRemoveStep={handleRemoveCalcStep}
+          />
 
           <form
             onSubmit={handleTextSubmit}
-            className="flex items-center gap-2 rounded-2xl bg-[#303030] backdrop-blur-md border border-[#383838] focus-within:border-[#2F6BFF]/80 px-3 py-2 transition-colors"
+            className="flex items-center gap-2 rounded-2xl bg-[#0a0a0a] backdrop-blur-md border border-[#1f1f1f] focus-within:border-[#2F6BFF]/80 px-3 py-2 transition-colors overflow-visible"
           >
             <button
               type="button"
               onClick={() => void startListening()}
               disabled={orbState === 'understanding'}
               aria-label="Start voice input"
-              className="w-9 h-9 rounded-xl flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] transition-colors cursor-pointer shrink-0"
+              className="w-9 h-9 rounded-xl flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#141414] transition-colors cursor-pointer shrink-0"
             >
               <Mic className="w-4 h-4 stroke-[1.75]" />
             </button>
@@ -1744,14 +1640,30 @@ export function HomeAssistant({
               className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none py-1.5"
             />
 
-            <button
-              type="submit"
+            <SlingButton
+              onSend={() => {
+                const cleaned = typedInput.trim();
+                if (!cleaned || orbState === 'understanding') return;
+                void submitToAssistant({ text: cleaned, source: 'text' });
+              }}
+              padColor="#f5f5f5"
+              iconColor="#18181b"
+              accentColor="#f5f5f5"
+              wellColor="#27272a"
+              bandColor="#52525b"
+              size={56}
+              strokeWidth={3}
+              armAt={48}
+              maxPull={160}
+              launchSpeed={2600}
+              recoil={0.2}
+              flight={120}
+              particles={14}
+              spread={60}
+              axis="any"
+              tapSends
               disabled={!typedInput.trim() || orbState === 'understanding'}
-              aria-label="Send message"
-              className="w-9 h-9 rounded-xl bg-[#2F6BFF] text-white flex items-center justify-center hover:bg-[#5A4CF5] transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer shrink-0"
-            >
-              <Send className="w-4 h-4 stroke-[1.75]" />
-            </button>
+            />
           </form>
         </div>
       )}
@@ -1775,7 +1687,7 @@ export function HomeAssistant({
               value={editUserMsgDraft}
               onChange={(e) => setEditUserMsgDraft(e.target.value)}
               rows={4}
-              className="w-full rounded-xl bg-[#212121] border border-[#383838] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none focus:border-[#2F6BFF] resize-none"
+              className="w-full rounded-xl bg-[#000000] border border-[#1f1f1f] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none focus:border-[#2F6BFF] resize-none"
               placeholder="Edit your request..."
             />
             <DialogFooter>

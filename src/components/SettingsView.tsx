@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Check, MessageSquare, User } from 'lucide-react';
+import { Bell, Check, Globe, MessageSquare, User } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   APP_LANGUAGES,
@@ -13,6 +13,7 @@ import { MagneticButton, SplitHeading } from './Two26Motion';
 interface SettingsViewProps {
   profile: UserProfile | null;
   onSaveProfile: (payload: { name?: string; language?: AppLanguage; currency?: string }) => Promise<void>;
+  onChangeLanguage: (language: AppLanguage) => Promise<void>;
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotificationPermission: () => Promise<void>;
   pushSubscribed: boolean;
@@ -22,6 +23,7 @@ interface SettingsViewProps {
 export function SettingsView({
   profile,
   onSaveProfile,
+  onChangeLanguage,
   notificationPermission,
   onRequestNotificationPermission,
   pushSubscribed,
@@ -92,11 +94,22 @@ export function SettingsView({
           </label>
 
           <label className="flex flex-col gap-1.5">
-            <span className="text-[12px] text-[#b4b4b4]">App Language</span>
+            <span className="inline-flex items-center gap-1.5 text-[12px] text-[#b4b4b4]">
+              <Globe className="w-3.5 h-3.5 text-[#2F6BFF]" />
+              App Language
+            </span>
             <select
+              aria-label="App Language"
               value={language}
-              onChange={(e) => setLanguage(e.target.value as AppLanguage)}
-              className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
+              onChange={(e) => {
+                const nextLang = e.target.value as AppLanguage;
+                setLanguage(nextLang);
+                void onChangeLanguage(nextLang).then(() => {
+                  setSavedBanner(true);
+                  setTimeout(() => setSavedBanner(false), 2000);
+                });
+              }}
+              className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF] cursor-pointer"
             >
               {APP_LANGUAGES.map((l) => (
                 <option key={l} value={l} className="bg-[#303030]">

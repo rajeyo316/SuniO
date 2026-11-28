@@ -5,7 +5,6 @@ import {
   Check,
   CheckIcon,
   CircleAlertIcon,
-  CircleCheckIcon,
   CopyIcon,
   LoaderCircleIcon,
   Mic,
@@ -17,6 +16,7 @@ import {
   ThumbsUpIcon,
   X,
 } from 'lucide-react';
+import { TextReveal } from '@/components/ui/text-reveal';
 import {
   Dialog,
   DialogClose,
@@ -33,6 +33,7 @@ import {
   MessageFooter,
 } from '@/components/ui/message';
 import { api } from '../lib/api';
+import { LiveTranscribeFallbackClient } from '../lib/liveAudioClient';
 import {
   evaluateCalcSteps,
   formatPaiseAmount,
@@ -124,6 +125,11 @@ const SECTION_LABELS: Record<ActionTargetSection, string> = {
 const SILENCE_AUTO_FINISH_MS = 10000;
 const DOCKED_BOTTOM_CLEARANCE = 58;
 
+function getWordRevealSpeed(text: string): number {
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+  return Math.min(2.1, Math.max(1.0, 0.92 + words * 0.045));
+}
+
 interface HomeAssistantProps {
   profile: UserProfile | null;
   language: AppLanguage;
@@ -184,6 +190,7 @@ export function HomeAssistant({
   const [calcStepDraftVal, setCalcStepDraftVal] = useState('');
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const transcribeFallbackRef = useRef<LiveTranscribeFallbackClient | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -199,6 +206,8 @@ export function HomeAssistant({
   const liveTranscriptRef = useRef<string>('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const skipReplayVoiceMsgIdsRef = useRef<Set<number>>(new Set());
+  const revealedMsgIdsRef = useRef<Set<number>>(new Set());
   const [stageHeight, setStageHeight] = useState(560);
 
   const currency = profile?.currency || 'INR';
@@ -243,6 +252,10 @@ export function HomeAssistant({
       mediaStreamRef.current = null;
     }
 
+    if (transcribeFallbackRef.current) {
+      transcribeFallbackRef.current.stop();
+      transcribeFallbackRef.current = null;
+    }
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
@@ -295,6 +308,13 @@ export function HomeAssistant({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, pendingUserTurn, orbState, liveTranscript]);
+
+  useEffect(() => {
+    if (orbState === 'listening') return;
+    for (const m of messages) {
+      revealedMsgIdsRef.current.add(m.id);
+    }
+  }, [messages, orbState]);
 
   const liveProcessSteps: ProcessTraceStep[] = useMemo(() => {
     const raw = (pendingUserTurn?.text || '').trim();
@@ -423,6 +443,14 @@ export function HomeAssistant({
           feedback: null,
           created_at: nowIso,
         };
+
+        if (
+          opts.source === 'voice' &&
+          userMsg.raw_text.trim() === displayText.trim() &&
+          displayText !== 'Transcribing voice message...'
+        ) {
+          skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
+        }
 
         await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
         setPendingUserTurn(null);
@@ -821,6 +849,27 @@ export function HomeAssistant({
           mediaRecorderRef.current = recorder;
         }
 
+        // Start real-time WebSocket transcription fallback when browser SpeechRecognition is unavailable or failed
+        if ((!SpeechRec || fatalSpeechError) && !transcribeFallbackRef.current) {
+          const sttClient = new LiveTranscribeFallbackClient();
+          sttClient.start({
+            stream,
+            language,
+            onTranscript: (delta) => {
+              const nowMs = Date.now();
+              if (!hasSpokenRef.current) firstVoiceAtRef.current = nowMs;
+              hasSpokenRef.current = true;
+              lastVoiceActivityAtRef.current = nowMs;
+              setVadPhase('speaking');
+              setSpeechNotice(null);
+              const next = `${liveTranscriptRef.current} ${delta}`.replace(/\s+/g, ' ').trim();
+              liveTranscriptRef.current = next;
+              setLiveTranscript(next);
+            },
+          });
+          transcribeFallbackRef.current = sttClient;
+        }
+
         // Extended post-speech silence VAD monitor (10s after last speech)
         // Also reveals the inline caption/typing fallback if browser speech captions stay empty after ~2.4s of voice.
         silenceMonitorRef.current = setInterval(() => {
@@ -1158,7 +1207,8 @@ export function HomeAssistant({
   };
 
   const hasConversationHistory = messages.length > 0 || pendingUserTurn !== null;
-  const isOrbDocked = orbState !== 'idle' || hasConversationHistory || isEditingTranscript;
+  const isOrbDocked =
+    orbState !== 'idle' || hasConversationHistory || isEditingTranscript;
   const dockedOffsetY = Math.max(60, Math.round(stageHeight / 2 - DOCKED_BOTTOM_CLEARANCE));
 
   return (
@@ -1170,7 +1220,7 @@ export function HomeAssistant({
       />
 
       {/* Minimal Conversation Header */}
-      <div className="relative z-20 shrink-0 flex items-center justify-between gap-4 mb-2">
+      <div className="relative z-20 shrink-0 mb-2">
         <p className="text-[18px] text-[#D4D4D4] leading-snug">
           <GreetingText name={profile?.name} language={language} />
         </p>
@@ -1210,7 +1260,7 @@ export function HomeAssistant({
                       revealKey="home-headline"
                       className="text-[32px] sm:text-[48px] lg:text-[54px] leading-[0.95] text-white tracking-[-0.02em]"
                     >
-                      WHAT&apos;S ON YOUR MIND?
+                      WHAT'S ON YOUR MIND?
                     </SplitHeading>
                     <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#8C8C8C]">
                       Speak naturally. AreyO remembers, calculates and organizes your day.
@@ -1271,13 +1321,24 @@ export function HomeAssistant({
                       </form>
                     ) : (
                       <div className="bg-[#0a0a0a]/90 backdrop-blur-md border border-[#1f1f1f] rounded-2xl px-5 py-4 text-center space-y-3">
-                        <p className="text-[19px] sm:text-[23px] leading-[1.45] text-white font-normal">
-                          {liveTranscript || (
+                        <div className="text-[19px] sm:text-[23px] leading-[1.45] text-white font-normal">
+                          {liveTranscript ? (
+                            <TextReveal
+                              as="div"
+                              per="word"
+                              preset="fade-in-blur"
+                              speedReveal={1.85}
+                              speedSegment={1.45}
+                              className="text-white"
+                            >
+                              {liveTranscript}
+                            </TextReveal>
+                          ) : (
                             <span className="text-[#b4b4b4]">
                               Listening continuously... pause naturally or correct yourself anytime.
                             </span>
                           )}
-                        </p>
+                        </div>
 
                         {speechNotice && (
                           <div className="space-y-2 pt-1">
@@ -1344,7 +1405,24 @@ export function HomeAssistant({
                                 <span>{msg.source}</span>
                               </div>
                               <MessageContent>
-                                <p className="leading-[1.6] whitespace-pre-wrap">{msg.raw_text}</p>
+                                {msg.source === 'voice' ? (
+                                  <TextReveal
+                                    as="p"
+                                    per="word"
+                                    preset="fade-in-blur"
+                                    speedReveal={getWordRevealSpeed(msg.raw_text)}
+                                    speedSegment={1.1}
+                                    immediate={
+                                      skipReplayVoiceMsgIdsRef.current.has(msg.id) ||
+                                      revealedMsgIdsRef.current.has(msg.id)
+                                    }
+                                    className="leading-[1.6] whitespace-pre-wrap"
+                                  >
+                                    {msg.raw_text}
+                                  </TextReveal>
+                                ) : (
+                                  <p className="leading-[1.6] whitespace-pre-wrap">{msg.raw_text}</p>
+                                )}
                               </MessageContent>
                             </div>
                             <MessageFooter>
@@ -1408,7 +1486,17 @@ export function HomeAssistant({
                                 <span>Needs clarification</span>
                               </div>
                             )}
-                            <p className="leading-[1.6] whitespace-pre-wrap">{msg.raw_text}</p>
+                            <TextReveal
+                              as="p"
+                              per="word"
+                              preset="fade-in-blur"
+                              speedReveal={getWordRevealSpeed(msg.raw_text)}
+                              speedSegment={1.15}
+                              immediate={revealedMsgIdsRef.current.has(msg.id)}
+                              className="leading-[1.6] whitespace-pre-wrap"
+                            >
+                              {msg.raw_text}
+                            </TextReveal>
 
                             {msg.actions && msg.actions.length > 0 && (
                               <div className="mt-3 pt-2 border-t border-[#1f1f1f]">
@@ -1489,7 +1577,20 @@ export function HomeAssistant({
                             <span>·</span>
                             <span>{pendingUserTurn.source}</span>
                           </div>
-                          <p className="leading-[1.6] whitespace-pre-wrap">{pendingUserTurn.text}</p>
+                          {pendingUserTurn.source === 'voice' ? (
+                            <TextReveal
+                              as="p"
+                              per="word"
+                              preset="fade-in-blur"
+                              speedReveal={getWordRevealSpeed(pendingUserTurn.text)}
+                              speedSegment={1.1}
+                              className="leading-[1.6] whitespace-pre-wrap"
+                            >
+                              {pendingUserTurn.text}
+                            </TextReveal>
+                          ) : (
+                            <p className="leading-[1.6] whitespace-pre-wrap">{pendingUserTurn.text}</p>
+                          )}
                         </div>
                       </div>
                     )}
@@ -1561,7 +1662,7 @@ export function HomeAssistant({
         </div>
       )}
 
-      {/* Voice Controls Docked Above Composer While Listening */}
+      {/* Voice Controls Docked Above Composer While Listening in Voice Command Mode */}
       {orbState === 'listening' && !isEditingTranscript && (
         <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
           <div className="w-44 h-[2px] bg-[#1f1f1f] rounded-full overflow-hidden">

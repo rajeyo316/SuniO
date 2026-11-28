@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import http from 'http';
 import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
@@ -28,9 +29,12 @@ import {
   updateExistingActionRecord,
 } from './server/actionEngine.ts';
 import { getKnowledgeBaseStats, initKnowledgeBase } from './server/knowledgeBase.ts';
+import { resolveTimezoneContext } from './server/deterministicParser.ts';
+import { attachWebSocketHandlers } from './server/liveTalk.ts';
 import {
   clearScheduledReminderTimer,
   getNotificationStatus,
+  getPendingBrowserAlerts,
   markBrowserNotificationDelivered,
   processDueReminders,
   removePushSubscription,
@@ -80,16 +84,17 @@ async function startServer(): Promise<void> {
   });
 
   app.put('/api/profile', (req: Request, res: Response) => {
-    const { name, language, currency } = req.body as {
+    const { name, language, currency, timezone } = req.body as {
       name?: string;
       language?: AppLanguage;
       currency?: string;
+      timezone?: string;
     };
     if (language && !VALID_LANGUAGES.includes(language)) {
       res.status(400).json({ error: 'Unsupported language.' });
       return;
     }
-    res.json(updateProfile({ name, language, currency }));
+    res.json(updateProfile({ name, language, currency, timezone }));
   });
 
   // --- Conversations ---
@@ -328,12 +333,13 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/expenses', (req: Request, res: Response) => {
-    const { item, amount, currency, category, date, notes } = req.body as {
+    const { item, amount, currency, category, date, expense_time, notes } = req.body as {
       item?: string;
       amount?: number;
       currency?: string;
       category?: string;
       date?: string;
+      expense_time?: string;
       notes?: string;
     };
     if (!item?.trim() || typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
@@ -341,16 +347,19 @@ async function startServer(): Promise<void> {
       return;
     }
     const now = new Date().toISOString();
-    const cur = (currency || getProfile().currency || 'INR').toUpperCase();
+    const profile = getProfile();
+    const tzCtx = resolveTimezoneContext({ profileTimezone: profile.timezone });
+    const cur = (currency || profile.currency || 'INR').toUpperCase();
     const cat = category?.trim() || 'Other';
-    const expDate = date?.trim() || now.slice(0, 10);
+    const expDate = date?.trim() || tzCtx.todayYmd;
+    const expTime = expense_time?.trim() || tzCtx.localTimeHm;
 
     const info = db
       .prepare(
-        `INSERT INTO expenses (item, amount, currency, category, date, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO expenses (item, amount, currency, category, date, expense_time, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(item.trim(), amount, cur, cat, expDate, notes?.trim() || '', now, now);
+      .run(item.trim(), amount, cur, cat, expDate, expTime, notes?.trim() || '', now, now);
     const id = Number(info.lastInsertRowid);
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -407,14 +416,17 @@ async function startServer(): Promise<void> {
     }
     const now = new Date().toISOString();
     const dueIso = new Date(due_at).toISOString();
-    const tz = timezone?.trim() || 'UTC';
-    const offset = typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0;
+    const tzCtx = resolveTimezoneContext({
+      requestedTimezone: timezone,
+      requestedOffsetMinutes: timezoneOffsetMinutes,
+      profileTimezone: getProfile().timezone,
+    });
     const info = db
       .prepare(
         `INSERT INTO reminders (title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'upcoming', 'text', ?, ?)`
       )
-      .run(title.trim(), dueIso, tz, offset, now, now);
+      .run(title.trim(), dueIso, tzCtx.timezone, tzCtx.timezoneOffsetMinutes, now, now);
     const id = Number(info.lastInsertRowid);
     scheduleReminderNotification(id, dueIso);
     db.prepare(
@@ -477,7 +489,12 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/grocery', (req: Request, res: Response) => {
-    const { item, quantity } = req.body as { item?: string; quantity?: string };
+    const { item, quantity, needed_date, category } = req.body as {
+      item?: string;
+      quantity?: string;
+      needed_date?: string;
+      category?: string;
+    };
     if (!item?.trim()) {
       res.status(400).json({ error: 'Item name is required.' });
       return;
@@ -485,10 +502,17 @@ async function startServer(): Promise<void> {
     const now = new Date().toISOString();
     const info = db
       .prepare(
-        `INSERT INTO groceries (item, quantity, completed, created_at, updated_at)
-         VALUES (?, ?, 0, ?, ?)`
+        `INSERT INTO groceries (item, quantity, needed_date, category, completed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`
       )
-      .run(item.trim(), quantity?.trim() || '', now, now);
+      .run(
+        item.trim(),
+        quantity?.trim() || '',
+        needed_date?.trim() || null,
+        category?.trim() || 'Groceries',
+        now,
+        now
+      );
     const id = Number(info.lastInsertRowid);
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -503,10 +527,12 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid grocery ID.' });
       return;
     }
-    const { completed, item, quantity } = req.body as {
+    const { completed, item, quantity, needed_date, category } = req.body as {
       completed?: boolean;
       item?: string;
       quantity?: string;
+      needed_date?: string;
+      category?: string;
     };
     const now = new Date().toISOString();
     if (typeof completed === 'boolean') {
@@ -516,11 +542,16 @@ async function startServer(): Promise<void> {
         id
       );
     }
-    if (item !== undefined || quantity !== undefined) {
+    if (
+      item !== undefined ||
+      quantity !== undefined ||
+      needed_date !== undefined ||
+      category !== undefined
+    ) {
       updateExistingActionRecord({
         targetSection: 'grocery',
         recordId: id,
-        updates: { item, quantity },
+        updates: { item, quantity, needed_date, category },
       });
     }
     res.json(listGroceries());
@@ -712,8 +743,13 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/notifications/due', async (_req: Request, res: Response) => {
-    const due = await processDueReminders();
-    res.json({ dueReminders: due });
+    const newlyDue = await processDueReminders();
+    const pendingAlerts = getPendingBrowserAlerts();
+    const mergedMap = new Map<number, (typeof newlyDue)[number]>();
+    for (const r of [...newlyDue, ...pendingAlerts]) {
+      mergedMap.set(r.id, r);
+    }
+    res.json({ dueReminders: [...mergedMap.values()] });
   });
 
   app.post('/api/notifications/ack', (req: Request, res: Response) => {
@@ -779,8 +815,11 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
+  const httpServer = http.createServer(app);
+  attachWebSocketHandlers(httpServer);
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AreyO server listening on http://0.0.0.0:${PORT}`);
   });
 }

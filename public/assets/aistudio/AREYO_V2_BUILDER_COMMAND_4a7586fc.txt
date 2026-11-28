@@ -1,0 +1,83 @@
+AREYO — FIX INTENT SEGMENTATION AND PRODUCT-LEVEL ACTIONS
+
+Use the attached `areyo_intent_knowledge_v2_pack.zip`. Extract it and integrate `areyo_intent_knowledge_v2.db`, `areyo_intent_output.schema.json`, `AREYO_V2_PARSER_SYSTEM_PROMPT.txt`, the multi-action examples and regression tests into the EXISTING AreyO project.
+
+First trace and fix the current bug: the application is saving the entire spoken command as one category/item record. Do not patch this with more keyword matches. Fix the transcript → segmentation → structured intent parsing → validation → per-action database write pipeline.
+
+1. KNOWLEDGE DATABASE
+- Set `AREYO_KNOWLEDGE_DB_PATH` to the extracted v2 database.
+- Keep `AREYO_DB_PATH` as the separate user/business data database. Never overwrite or replace users' existing records.
+- Load indexed lexicon terms, number words, product aliases, segmentation cues, correction patterns and routing rules.
+- Use FTS search and in-memory caching for frequent terms. Keep user vocabulary and feedback user-scoped.
+
+2. REQUIRED PARSER CONTRACT
+Every finalized speech turn must return a structured object with an `actions` ARRAY (zero, one or many actions), validated against `areyo_intent_output.schema.json`.
+- Never classify the whole sentence as one intent.
+- Never save the whole transcript as item_name, category, title or content.
+- Keep the original transcript only in conversation history/diagnostic source_span.
+- Execute each action independently and in spoken order.
+
+3. PRODUCT-LEVEL EXPENSE EXTRACTION
+A completed purchase with an amount creates one expense line per product.
+Example: “20 rupaye ka milk liya, 100 rupaye ki chocolate li” must create:
+  record_expense(item_name="milk", amount_paise=2000, category="Groceries")
+  record_expense(item_name="chocolate", amount_paise=10000, category="Groceries")
+The UI must show Milk ₹20 and Chocolate ₹100. It must NOT show the full command as one expense name or category.
+Extract product, price, category, quantity and unit into separate fields. Preserve unknown product names as concise item names; do not require dictionary matches to keep a product.
+
+4. ROUTE BY MEANING AND TENSE
+- Past/completed purchase + amount (“milk 30 ka liya”, “kapde 1500 ke kharide”) → separate Expenses records.
+- Future planned purchase (“kal ek kilo aloo lena hai”, “need to buy milk tomorrow”) → separate Grocery list entries, with quantity/unit/date when spoken.
+- Explicit “list se hatao” → remove the grocery item.
+- Explicit “le liya, list se tick/complete” with a matching existing grocery entry → mark that list entry complete; do not make a second expense unless spending information is also stated.
+- Reminder verb/intent (“yaad dilana”, “remind me”) → separate Reminder action with exact due time.
+- Explicit udhaar/loan → Money Lent; repayment → repayment record.
+- General note only when user asks to save/note/remember a thought; do not put every unclassified utterance into Thoughts.
+
+5. MULTI-INTENT EXAMPLE — MUST PASS
+Input: “Milk 30 ka liya, chocolate 20 ki li, aur kal 8 baje dawai yaad dilana. Kal ek kilo aloo aur do kilo matar lena hai.”
+Expected actions:
+- Expense: Milk ₹30.
+- Expense: Chocolate ₹20.
+- Reminder: Take medicine, tomorrow at 8 AM.
+- Grocery: Potato, 1 kg, needed tomorrow.
+- Grocery: Peas, 2 kg, needed tomorrow.
+That is five separate action records. Do not merge them into one expense/grocery/reminder blob.
+
+6. MIXED SPEECH, PAUSES AND CORRECTIONS
+- Keep a short rolling conversation buffer so a short pause does not discard the unfinished thought.
+- Use VAD/end-of-turn detection; do not split only on commas or the word “aur/and”.
+- Detect semantic changes between products and intents.
+- Show interim ASR live for the UI, but do not commit duplicate records from partial revisions.
+- Finalize a stable turn, segment it, then execute actions exactly once with idempotency keys.
+- Corrections such as “nahi, 30 nahi 35 tha”, “actually 35”, “mera matlab…” must update the relevant provisional/recent action, not create a duplicate.
+- If one action is ambiguous, execute other clear actions and ask one short clarification only for that action.
+
+7. CONTEXT AND SPEED
+- Supply the parser with selected language, original final transcript, server timestamp, user's IANA timezone, the last few relevant turns, retrieved aliases/examples and pending provisional actions.
+- Use fast deterministic rules for clear simple commands; use a schema-constrained LLM parser for mixed intents, corrections and uncertain cases.
+- Use Gemini structured output/function calling or equivalent JSON-Schema-constrained output. Do not parse free-form prose as database commands.
+- Keep recent context in memory/cache; do not send the entire history repeatedly.
+- Do deterministic date resolution, arithmetic, amount conversion and database writes in code, not in the language model.
+- Avoid multiple serial LLM calls for a simple utterance. One structured parse should return all actions.
+
+8. VALIDATION AND DATABASE WRITES
+- Validate each intent's required fields before writing.
+- Store INR values as integer paise.
+- Store `item_name`, `amount`, `category`, `quantity` and `unit` separately.
+- For reminder actions, compute `due_at` from the current server timestamp and user timezone; never use fixed example dates.
+- Use per-action idempotency keys and update/correction links.
+- Commit each clear action and return actual saved record IDs.
+- Only show success after the database confirms persistence.
+
+9. REGRESSION TESTS
+Run all cases in `areyo_v2_regression_tests.json` and all examples in `areyo_v2_multi_action_examples.jsonl`. Add the exact five-action test above. Include actual microphone tests in Roman Hinglish and Hindi. Verify product names are isolated, all actions are segmented, corrections replace values, and future grocery plans are not saved as expenses.
+
+10. DO NOT
+- Do not rebuild the UI or change AreyO's branding.
+- Do not use demo data or seed user transaction tables.
+- Do not replace working user data with the knowledge DB.
+- Do not store a full spoken sentence as one category/product.
+- Do not claim intent understanding is fixed until regression tests pass against the real voice pipeline.
+
+Deliver the code changes, migrations, test results and any unresolved limitations. If the current architecture only supports one intent per utterance, refactor it to support an array of independent actions; changing the database alone is insufficient.

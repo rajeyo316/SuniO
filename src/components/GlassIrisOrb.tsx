@@ -14,6 +14,7 @@ interface GlassIrisOrbProps {
 }
 
 const DOCKED_SCALE = 0.44;
+const IDLE_OFFSET_Y = 24;
 
 export function GlassIrisOrb({
   state,
@@ -31,7 +32,7 @@ export function GlassIrisOrb({
   const prevDockedRef = useRef(docked);
 
   // Voice Orb dock transition:
-  // - Idle (not docked): compact centered (scale 1, y 0)
+  // - Idle (not docked): compact centered slightly lower (scale 1, y IDLE_OFFSET_Y)
   // - Active/Docked: shrinks once and locks at lower-centre position
   useEffect(() => {
     const wrapper = wrapperRef.current;
@@ -39,7 +40,7 @@ export function GlassIrisOrb({
     if (!wrapper || !gsap) return;
 
     const targetScale = docked ? DOCKED_SCALE : 1;
-    const targetY = docked ? dockedOffsetY : 0;
+    const targetY = docked ? dockedOffsetY : IDLE_OFFSET_Y;
 
     if (!mountedRef.current || prefersReducedMotion()) {
       mountedRef.current = true;

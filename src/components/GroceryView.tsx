@@ -121,7 +121,7 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
                     {Boolean(g.completed) && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
                   </button>
 
-                  <div className="min-w-0 flex items-baseline gap-2.5">
+                  <div className="min-w-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                     <span
                       className={`text-[14.5px] font-medium truncate ${
                         g.completed ? 'line-through text-[#b4b4b4]' : 'text-white'
@@ -131,6 +131,14 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
                     </span>
                     {g.quantity && (
                       <span className="text-[13px] text-[#b4b4b4] shrink-0">· {g.quantity}</span>
+                    )}
+                    {g.needed_date && (
+                      <span className="text-[12px] text-[#87CEFA] shrink-0 tabular-nums">
+                        · Need by {g.needed_date}
+                      </span>
+                    )}
+                    {g.category && g.category !== 'General' && g.category !== 'Groceries' && (
+                      <span className="text-[12px] text-[#b4b4b4] shrink-0">· {g.category}</span>
                     )}
                   </div>
                 </div>

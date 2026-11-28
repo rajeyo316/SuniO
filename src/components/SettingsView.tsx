@@ -10,9 +10,25 @@ import {
 } from '../types';
 import { MagneticButton, SplitHeading } from './Two26Motion';
 
+const COMMON_TIMEZONES = [
+  'Asia/Kolkata',
+  'Asia/Dhaka',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Europe/London',
+  'America/New_York',
+  'America/Los_Angeles',
+  'UTC',
+];
+
 interface SettingsViewProps {
   profile: UserProfile | null;
-  onSaveProfile: (payload: { name?: string; language?: AppLanguage; currency?: string }) => Promise<void>;
+  onSaveProfile: (payload: {
+    name?: string;
+    language?: AppLanguage;
+    currency?: string;
+    timezone?: string;
+  }) => Promise<void>;
   onChangeLanguage: (language: AppLanguage) => Promise<void>;
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotificationPermission: () => Promise<void>;
@@ -32,6 +48,7 @@ export function SettingsView({
   const [name, setName] = useState(profile?.name || '');
   const [language, setLanguage] = useState<AppLanguage>(profile?.language || 'English');
   const [currency, setCurrency] = useState(profile?.currency || 'INR');
+  const [timezone, setTimezone] = useState(profile?.timezone || 'Asia/Kolkata');
   const [savedBanner, setSavedBanner] = useState(false);
 
   const [notifStatus, setNotifStatus] = useState<NotificationStatusInfo | null>(null);
@@ -41,6 +58,7 @@ export function SettingsView({
     setName(profile?.name || '');
     setLanguage(profile?.language || 'English');
     setCurrency(profile?.currency || 'INR');
+    setTimezone(profile?.timezone || 'Asia/Kolkata');
   }, [profile]);
 
   useEffect(() => {
@@ -50,10 +68,14 @@ export function SettingsView({
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveProfile({ name, language, currency });
+    await onSaveProfile({ name, language, currency, timezone });
     setSavedBanner(true);
     setTimeout(() => setSavedBanner(false), 2500);
   };
+
+  const detectedTz =
+    typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'Asia/Kolkata';
+  const timezoneOptions = Array.from(new Set([timezone, detectedTz, ...COMMON_TIMEZONES].filter(Boolean)));
 
   const webhookUrl =
     typeof window !== 'undefined' && waStatus
@@ -81,7 +103,7 @@ export function SettingsView({
           Profile &amp; Language
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <label className="flex flex-col gap-1.5">
             <span className="text-[12px] text-[#b4b4b4]">Your Name</span>
             <input
@@ -128,6 +150,22 @@ export function SettingsView({
               onChange={(e) => setCurrency(e.target.value.toUpperCase())}
               className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
             />
+          </label>
+
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[12px] text-[#b4b4b4]">Timezone</span>
+            <select
+              aria-label="Timezone"
+              value={timezone}
+              onChange={(e) => setTimezone(e.target.value)}
+              className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF] cursor-pointer"
+            >
+              {timezoneOptions.map((tz) => (
+                <option key={tz} value={tz} className="bg-[#303030]">
+                  {tz}
+                </option>
+              ))}
+            </select>
           </label>
         </div>
 

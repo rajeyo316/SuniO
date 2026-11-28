@@ -1,6 +1,8 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { db, getProfile, pruneOldIdempotencyKeys } from './db.ts';
 import {
+  getV2MultiActionExamples,
+  getV2ParserSystemPrompt,
   initKnowledgeBase,
   retrieveKnowledgeContext,
   type RetrievedKnowledgeContext,
@@ -10,6 +12,19 @@ import {
   formatPaiseAmount,
   parseLiveUtteranceDeterministically,
 } from '../src/lib/liveCalculator.ts';
+import {
+  convertV2ActionsToOperations,
+  mapV2CategoryToUiCategory,
+  normalizeV2Category,
+  parseSmartReminderTime,
+  parseUtteranceV2Deterministically,
+  resolveTimezoneContext,
+  type AreyoV2Action,
+  type AreyoV2Intent,
+  type AreyoV2ParserOutput,
+  type DeterministicOperation,
+  type RecentConversationActionHint,
+} from './deterministicParser.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -189,43 +204,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-interface ParsedOperation {
-  type:
-    | 'expense_add'
-    | 'expense_update'
-    | 'expense_delete'
-    | 'reminder_add'
-    | 'reminder_complete'
-    | 'reminder_update'
-    | 'reminder_delete'
-    | 'grocery_add'
-    | 'grocery_remove'
-    | 'grocery_complete'
-    | 'grocery_update'
-    | 'money_lent_add'
-    | 'money_lent_repaid'
-    | 'money_lent_update'
-    | 'money_lent_delete'
-    | 'thought_add'
-    | 'thought_update'
-    | 'thought_delete';
-  targetId?: number;
-  matchQuery?: string;
-  item?: string;
-  amount?: number;
-  unitPrice?: number;
-  unitQuantity?: number;
-  currency?: string;
-  category?: string;
-  date?: string;
-  title?: string;
-  due_at?: string;
-  quantity?: string;
-  person?: string;
-  content?: string;
-  topic?: string;
-  notes?: string;
-}
+type ParsedOperation = DeterministicOperation;
 
 interface GeminiParsedPayload {
   transcript: string;
@@ -235,109 +214,135 @@ interface GeminiParsedPayload {
   replyText: string;
   conversationTitle: string;
   operations: ParsedOperation[];
+  v2Output: AreyoV2ParserOutput;
 }
 
-const OPERATION_SCHEMA = {
+const VALID_V2_INTENTS = new Set<AreyoV2Intent>([
+  'record_expense',
+  'create_reminder',
+  'add_grocery_item',
+  'remove_grocery_item',
+  'complete_grocery_item',
+  'lend_money',
+  'record_repayment',
+  'save_thought',
+  'calculate',
+  'query_expenses',
+  'query_reminders',
+  'query_grocery',
+  'query_lent_money',
+  'update_expense',
+  'delete_expense',
+  'complete_reminder',
+  'undo_last_action',
+  'general_chat',
+  'unknown_or_clarify',
+]);
+
+const AREYO_V2_GEMINI_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     transcript: {
       type: Type.STRING,
       description:
-        'Clean verbatim transcript of the user input rendered in the requested app language script while preserving names, dates, and numbers.',
+        'Clean verbatim transcript of the user input in the selected language script while preserving numbers, dates, and names.',
     },
     reasoning: {
       type: Type.STRING,
       description:
-        'Concise 1-2 sentence explanation of the exact work performed for THIS request: items/amounts parsed, speech corrections resolved, math computed, or date/category routing. Never mention AI or model names.',
-    },
-    needsClarification: {
-      type: Type.BOOLEAN,
-      description:
-        'Set true ONLY when genuinely doubtful or missing required details (e.g. "Aloo kharida" with no price, "Rahul 500" without lent/repaid/expense context, or vague edit with no target/value). Set false when intent & fields are clear.',
-    },
-    clarificationQuestion: {
-      type: Type.STRING,
-      description:
-        'When needsClarification is true, one brief polite clarifying question in the selected language script; otherwise "".',
+        'Concise 1-sentence explanation of segmented actions or calculation performed. Never mention AI or model names.',
     },
     replyText: {
       type: Type.STRING,
       description:
-        'Helpful, natural multi-turn chatbot response in the selected language script, including live math/totals when requested. Zero emojis.',
+        'Helpful, concise conversational reply in the selected language script. Zero emojis.',
     },
     conversationTitle: {
       type: Type.STRING,
-      description: 'Short 2-5 word summary title for this conversation in the selected language.',
+      description: 'Short 2-5 word summary title for this conversation.',
     },
-    operations: {
+    actions: {
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
         properties: {
-          type: {
+          intent: {
             type: Type.STRING,
             enum: [
-              'expense_add',
-              'expense_update',
-              'expense_delete',
-              'reminder_add',
-              'reminder_complete',
-              'reminder_update',
-              'reminder_delete',
-              'grocery_add',
-              'grocery_remove',
-              'grocery_complete',
-              'grocery_update',
-              'money_lent_add',
-              'money_lent_repaid',
-              'money_lent_update',
-              'money_lent_delete',
-              'thought_add',
-              'thought_update',
-              'thought_delete',
+              'record_expense',
+              'create_reminder',
+              'add_grocery_item',
+              'remove_grocery_item',
+              'complete_grocery_item',
+              'lend_money',
+              'record_repayment',
+              'save_thought',
+              'calculate',
+              'query_expenses',
+              'query_reminders',
+              'query_grocery',
+              'query_lent_money',
+              'update_expense',
+              'delete_expense',
+              'complete_reminder',
+              'undo_last_action',
+              'general_chat',
+              'unknown_or_clarify',
             ],
           },
-          targetId: {
-            type: Type.NUMBER,
-            description: 'Exact database record ID from context when editing or deleting an existing item.',
+          entities: {
+            type: Type.OBJECT,
+            properties: {
+              item_name: { type: Type.STRING, nullable: true },
+              canonical_item: { type: Type.STRING, nullable: true },
+              amount_paise: { type: Type.INTEGER, nullable: true },
+              currency: { type: Type.STRING, nullable: true },
+              category: {
+                type: Type.STRING,
+                enum: [
+                  'Groceries',
+                  'Food',
+                  'Shopping',
+                  'Travel',
+                  'Bills',
+                  'Education',
+                  'Health',
+                  'Other',
+                ],
+                nullable: true,
+              },
+              quantity: { type: Type.NUMBER, nullable: true },
+              unit: { type: Type.STRING, nullable: true },
+              needed_on_local_date: { type: Type.STRING, nullable: true },
+              title: { type: Type.STRING, nullable: true },
+              due_at_local: { type: Type.STRING, nullable: true },
+              relative_minutes: { type: Type.INTEGER, nullable: true },
+              person: { type: Type.STRING, nullable: true },
+              content: { type: Type.STRING, nullable: true },
+              expression: { type: Type.STRING, nullable: true },
+              target_record_id: { type: Type.STRING, nullable: true },
+              correction_of_action_index: { type: Type.INTEGER, nullable: true },
+            },
           },
-          matchQuery: {
-            type: Type.STRING,
-            description: 'Fallback keyword/name to locate an existing record if targetId is unknown.',
-          },
-          item: { type: Type.STRING },
-          amount: { type: Type.NUMBER },
-          unitPrice: {
-            type: Type.NUMBER,
-            description: 'Unit price when user specifies rate per item/kg/dozen (e.g. 30 per kg).',
-          },
-          unitQuantity: {
-            type: Type.NUMBER,
-            description: 'Numeric count/weight when paired with unitPrice (e.g. 2 kg at 30 per kg -> unitQuantity=2, unitPrice=30).',
-          },
-          currency: { type: Type.STRING },
-          category: { type: Type.STRING },
-          date: { type: Type.STRING },
-          title: { type: Type.STRING },
-          due_at: { type: Type.STRING },
-          quantity: { type: Type.STRING },
-          person: { type: Type.STRING },
-          content: { type: Type.STRING },
-          topic: { type: Type.STRING },
-          notes: { type: Type.STRING },
+          source_span: { type: Type.STRING },
+          confidence: { type: Type.NUMBER },
+          needs_clarification: { type: Type.BOOLEAN },
+          clarification_question: { type: Type.STRING, nullable: true },
         },
-        required: ['type'],
+        required: ['intent', 'entities', 'source_span', 'confidence', 'needs_clarification'],
       },
     },
+    needs_clarification: { type: Type.BOOLEAN },
+    clarification_question: { type: Type.STRING, nullable: true },
   },
   required: [
     'transcript',
     'reasoning',
-    'needsClarification',
-    'clarificationQuestion',
     'replyText',
     'conversationTitle',
-    'operations',
+    'actions',
+    'needs_clarification',
+    'clarification_question',
   ],
 };
 
@@ -358,7 +363,7 @@ function getLanguageScriptRule(language: AppLanguage): string {
   }
 }
 
-function buildWorkspaceSnapshot(defaultCurrency: string): string {
+export function buildWorkspaceSnapshot(defaultCurrency: string): string {
   const expenses = db
     .prepare(
       `SELECT id, item, amount, currency, category, date FROM expenses ORDER BY id DESC LIMIT 4`
@@ -527,6 +532,231 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   });
 }
 
+const NOISE_ITEM_NAMES = new Set([
+  'expense',
+  'spent',
+  'i spent',
+  'paid',
+  'i paid',
+  'kharch',
+  'kharcha',
+  'money',
+  'amount',
+  'total',
+]);
+
+function validateAndResolveV2Output(params: {
+  rawOutput: {
+    actions?: unknown[];
+    needs_clarification?: boolean;
+    clarification_question?: string | null;
+  };
+  rawTranscript: string;
+  defaultCurrency: string;
+  todayYmd: string;
+  localTimeHm: string;
+  timezoneOffsetMinutes: number;
+  nowMs: number;
+}): {
+  v2Output: AreyoV2ParserOutput;
+  operations: ParsedOperation[];
+  needsClarification: boolean;
+  clarificationQuestion: string;
+} {
+  const {
+    rawOutput,
+    rawTranscript,
+    defaultCurrency,
+    todayYmd,
+    localTimeHm,
+    timezoneOffsetMinutes,
+    nowMs,
+  } = params;
+
+  const rawActions = Array.isArray(rawOutput.actions) ? rawOutput.actions : [];
+  const normalizedList: AreyoV2Action[] = [];
+  const normTranscript = rawTranscript.trim().toLowerCase();
+
+  for (const candidate of rawActions) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const c = candidate as Record<string, unknown>;
+    const intentStr = String(c.intent || 'unknown_or_clarify') as AreyoV2Intent;
+    const intent: AreyoV2Intent = VALID_V2_INTENTS.has(intentStr)
+      ? intentStr
+      : 'unknown_or_clarify';
+
+    const rawEnt = (c.entities && typeof c.entities === 'object' ? c.entities : {}) as Record<
+      string,
+      unknown
+    >;
+
+    let itemName =
+      typeof rawEnt.item_name === 'string' && rawEnt.item_name.trim()
+        ? rawEnt.item_name.trim()
+        : null;
+    if (
+      itemName &&
+      (NOISE_ITEM_NAMES.has(itemName.toLowerCase()) ||
+        (itemName.length > 42 && itemName.toLowerCase() === normTranscript))
+    ) {
+      itemName = null;
+    }
+
+    let canonicalItem =
+      typeof rawEnt.canonical_item === 'string' && rawEnt.canonical_item.trim()
+        ? rawEnt.canonical_item.trim().toLowerCase()
+        : itemName
+        ? itemName.toLowerCase()
+        : null;
+    if (!itemName) canonicalItem = null;
+
+    const amountPaise =
+      typeof rawEnt.amount_paise === 'number' &&
+      Number.isFinite(rawEnt.amount_paise) &&
+      rawEnt.amount_paise >= 0
+        ? Math.round(rawEnt.amount_paise)
+        : null;
+
+    const quantity =
+      typeof rawEnt.quantity === 'number' && Number.isFinite(rawEnt.quantity) && rawEnt.quantity >= 0
+        ? rawEnt.quantity
+        : null;
+
+    const relativeMinutes =
+      typeof rawEnt.relative_minutes === 'number' &&
+      Number.isFinite(rawEnt.relative_minutes) &&
+      rawEnt.relative_minutes >= 0
+        ? Math.round(rawEnt.relative_minutes)
+        : null;
+
+    const correctionIdx =
+      typeof rawEnt.correction_of_action_index === 'number' &&
+      Number.isInteger(rawEnt.correction_of_action_index) &&
+      rawEnt.correction_of_action_index >= 0
+        ? rawEnt.correction_of_action_index
+        : null;
+
+    const cleanedTitle =
+      typeof rawEnt.title === 'string' && rawEnt.title.trim()
+        ? rawEnt.title.trim().slice(0, 120)
+        : null;
+
+    const action: AreyoV2Action = {
+      intent,
+      entities: {
+        item_name: itemName,
+        canonical_item: canonicalItem,
+        amount_paise: amountPaise,
+        currency:
+          typeof rawEnt.currency === 'string' && rawEnt.currency.trim()
+            ? rawEnt.currency.trim().toUpperCase()
+            : defaultCurrency,
+        category: rawEnt.category ? normalizeV2Category(String(rawEnt.category)) : null,
+        quantity,
+        unit: typeof rawEnt.unit === 'string' && rawEnt.unit.trim() ? rawEnt.unit.trim() : null,
+        needed_on_local_date:
+          typeof rawEnt.needed_on_local_date === 'string' && rawEnt.needed_on_local_date.trim()
+            ? rawEnt.needed_on_local_date.trim()
+            : null,
+        title: cleanedTitle,
+        due_at_local:
+          typeof rawEnt.due_at_local === 'string' && rawEnt.due_at_local.trim()
+            ? rawEnt.due_at_local.trim()
+            : null,
+        relative_minutes: relativeMinutes,
+        person:
+          typeof rawEnt.person === 'string' && rawEnt.person.trim()
+            ? rawEnt.person.trim()
+            : null,
+        content:
+          typeof rawEnt.content === 'string' && rawEnt.content.trim()
+            ? rawEnt.content.trim()
+            : null,
+        expression:
+          typeof rawEnt.expression === 'string' && rawEnt.expression.trim()
+            ? rawEnt.expression.trim()
+            : null,
+        target_record_id:
+          typeof rawEnt.target_record_id === 'string' && rawEnt.target_record_id.trim()
+            ? rawEnt.target_record_id.trim()
+            : null,
+        correction_of_action_index: correctionIdx,
+      },
+      source_span: typeof c.source_span === 'string' ? c.source_span : '',
+      confidence:
+        typeof c.confidence === 'number' && Number.isFinite(c.confidence)
+          ? Math.max(0, Math.min(1, c.confidence))
+          : 0.9,
+      needs_clarification: Boolean(c.needs_clarification),
+      clarification_question:
+        typeof c.clarification_question === 'string' && c.clarification_question.trim()
+          ? c.clarification_question.trim()
+          : null,
+    };
+
+    // Apply in-turn correction replacement when correction_of_action_index points to a prior action
+    if (
+      correctionIdx !== null &&
+      correctionIdx >= 0 &&
+      correctionIdx < normalizedList.length
+    ) {
+      const prior = normalizedList[correctionIdx];
+      normalizedList[correctionIdx] = {
+        ...prior,
+        intent: action.intent === 'update_expense' ? 'record_expense' : action.intent,
+        entities: {
+          ...prior.entities,
+          ...Object.fromEntries(
+            Object.entries(action.entities).filter(([, v]) => v !== null && v !== undefined)
+          ),
+          correction_of_action_index: null,
+        },
+        source_span: action.source_span || prior.source_span,
+        confidence: action.confidence,
+        needs_clarification: action.needs_clarification,
+        clarification_question: action.clarification_question,
+      };
+    } else {
+      normalizedList.push(action);
+    }
+  }
+
+  const clearActions = normalizedList.filter(
+    (a) => !a.needs_clarification && a.intent !== 'unknown_or_clarify'
+  );
+  const clarifyActions = normalizedList.filter(
+    (a) => a.needs_clarification || a.intent === 'unknown_or_clarify'
+  );
+
+  const needsClarification = Boolean(rawOutput.needs_clarification || clarifyActions.length > 0);
+  const clarificationQuestion =
+    (clarifyActions.find((a) => a.clarification_question)?.clarification_question ||
+      (typeof rawOutput.clarification_question === 'string'
+        ? rawOutput.clarification_question.trim()
+        : '') ||
+      '') as string;
+
+  const operations = convertV2ActionsToOperations({
+    actions: clearActions,
+    defaultCurrency,
+    todayYmd,
+    localTimeHm,
+    timezoneOffsetMinutes,
+    nowMs,
+  });
+
+  return {
+    v2Output: {
+      actions: normalizedList,
+      needs_clarification: needsClarification,
+      clarification_question: needsClarification ? clarificationQuestion || null : null,
+    },
+    operations,
+    needsClarification,
+    clarificationQuestion,
+  };
+}
+
 async function parseInputWithGemini(params: {
   text?: string;
   audioBase64?: string;
@@ -542,70 +772,58 @@ async function parseInputWithGemini(params: {
 }): Promise<GeminiParsedPayload> {
   const ai = getAiClient();
   const now = new Date();
-  const offsetMin = params.timezoneOffsetMinutes ?? 0;
-  const localNow = new Date(now.getTime() - offsetMin * 60 * 1000);
+  const nowMs = now.getTime();
+  const offsetMin = params.timezoneOffsetMinutes ?? -330;
+  const localNow = new Date(nowMs - offsetMin * 60 * 1000);
   const todayDate = localNow.toISOString().slice(0, 10);
+  const localTimeHm = localNow.toISOString().slice(11, 16);
   const localClockStr = localNow.toISOString().slice(0, 19).replace('T', ' ');
   const nowIso = now.toISOString();
-  const tzName = params.timezone || 'UTC';
+  const tzName = params.timezone || 'Asia/Kolkata';
 
-  const systemInstruction = `You are AreyO, a fast personal assistant for daily tracking, calculations, reminders, and Q&A.
-Clock: ${nowIso} UTC | Local: ${localClockStr} (${tzName}, offset ${offsetMin}m) | Today: ${todayDate} | Currency: ${params.currency}.
+  const baseV2Prompt = getV2ParserSystemPrompt();
+  const systemInstruction = `${baseV2Prompt}
 
-OPERATIONS:
-- expense_add/update/delete: item, amount OR (unitQuantity + unitPrice), currency, category [Food & Dining, Transport, Groceries, Utilities, Shopping, Health, Entertainment, Other], date YYYY-MM-DD.
-- reminder_add/complete/update/delete: title, due_at (ISO 8601 UTC from local time).
-- grocery_add/remove/complete/update: item, quantity (split multiple items).
-- money_lent_add/repaid/update/delete: person, amount, currency, date, notes.
-- thought_add/update/delete: content, topic.
-(For update/delete, pass targetId from snapshot/history or matchQuery.)
-
-RULES:
-1. EXECUTE IMMEDIATELY when intent & values are clear: set needsClarification=false. Auto-pick category silently—never ask user to pick a category.
-2. ASK BEFORE DECIDING (needsClarification=true, operations=[]) ONLY if genuinely doubtful:
-   - Spending or money lent with NO amount (e.g. "Aloo kharida", "Lent Rahul money") — unless clearly a grocery list add ("Need milk", "Add bread").
-   - Ambiguous person + number (e.g. "Rahul 500" — ask if lent to Rahul, repaid by Rahul, or spent).
-   - Ambiguous edit/delete (missing target or new value, e.g. "Change milk").
-   - Unclear/noisy input or uncertain intent.
-   Put one crisp clarifying question in clarificationQuestion and replyText.
-3. SELF-CORRECTIONS & SPEECH: If user corrects mid-utterance ("30... actually 35", "nahi 20 minus"), emit ONLY the final corrected value/operation. When correcting a previously saved record, emit *_update (NOT *_add) so no duplicate is created.
-4. UNIT PRICE vs TOTAL: "2 kg 60 rs" -> amount=60. "2 kg at 30/kg" or "3 coffees 120 each" -> unitQuantity + unitPrice.
-5. PURE MATH vs EXPENSES: Pure arithmetic ("100 + 50", "60 plus 30 minus 20") is calculation-only—answer in replyText and NEVER log as expense_add. In mixed prompts, answer math AND save real updates.
-6. MULTI-INTENT SENTENCES: Emit ALL distinct operations when one sentence contains multiple intentions.
-7. WHATSAPP/FORWARDED (${params.source === 'whatsapp' ? 'CURRENT SOURCE=WHATSAPP' : 'when forwarded'}): extract deadlines/events into reminder_add and facts into expenses/grocery/thoughts.
-8. CONCISE OUTPUT: reasoning = 1 short specific sentence. replyText = 1-2 short natural sentences, zero emojis.
-9. Language: ${getLanguageScriptRule(params.language)}`;
+RUNTIME CONTEXT:
+- Current UTC timestamp: ${nowIso}
+- User IANA timezone: ${tzName} (local date: ${todayDate}, local time: ${localTimeHm}, local clock: ${localClockStr}, offset_minutes: ${offsetMin})
+- Default currency: ${params.currency}
+- Source: ${params.source || 'voice'}
+- Language rule: ${getLanguageScriptRule(params.language)}
+- Also populate concise UI helper fields: transcript (clean verbatim text), reasoning (1 sentence, never mention AI/models), replyText (1-2 crisp sentences, zero emojis), conversationTitle (2-5 words).`;
 
   const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [
-    { text: `Workspace: ${params.workspaceSnapshot}` },
+    { text: `Workspace snapshot (for target_record_id and queries): ${params.workspaceSnapshot}` },
   ];
 
   if (params.knowledgeContext) {
     const kb = params.knowledgeContext;
     const compactKb = {
       normalizedText: kb.numberNormalizedText !== kb.normalizedText ? kb.numberNormalizedText : undefined,
-      matchedTerms: kb.matchedLexicon.slice(0, 10).map((l) => ({
+      matchedTerms: kb.matchedLexicon.slice(0, 12).map((l) => ({
         term: l.raw_term,
         type: l.entry_type,
         canonical: l.canonical_value,
         section: l.target_section,
         category: l.preferred_category || undefined,
       })),
-      examples: kb.matchedExamples.slice(0, 4).map((e) => ({
-        lang: e.language,
-        phrase: e.phrase,
-        intents: e.intent_summary,
+      multiActionExamples: (kb.matchedMultiActionExamples.length > 0
+        ? kb.matchedMultiActionExamples
+        : getV2MultiActionExamples().slice(0, 2)
+      ).map((ex) => ({
+        utterance: ex.utterance,
+        expected: ex.expected,
       })),
       correctionCues: kb.hasCorrectionCue
         ? kb.matchedCorrections.map((c) => `${c.language}: ${c.description}`)
         : undefined,
       ambiguityGuardrails: kb.ambiguityRules.map((r) => `${r.rule_key}: ${r.condition_summary}`),
     };
-    parts.push({ text: `KnowledgeBase: ${JSON.stringify(compactKb)}` });
+    parts.push({ text: `KnowledgeBaseV2: ${JSON.stringify(compactKb)}` });
   }
 
   if (params.recentContext) {
-    parts.push({ text: `History:\n${params.recentContext}` });
+    parts.push({ text: `Recent conversation context:\n${params.recentContext}` });
   }
 
   if (params.audioBase64 && params.audioMimeType) {
@@ -617,18 +835,16 @@ RULES:
     });
     parts.push({
       text: params.text
-        ? `Audio attached + note "${params.text}". Transcribe and act.`
-        : `Transcribe audio and act.`,
+        ? `Audio attached + note "${params.text}". Transcribe and return schema-valid v2 actions.`
+        : `Transcribe audio and return schema-valid v2 actions.`,
     });
   } else {
-    parts.push({ text: `User: ${params.text || ''}` });
+    parts.push({ text: `User utterance: ${params.text || ''}` });
   }
 
   const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayMs: number }> = [
-    { model: 'gemini-3.5-flash-lite', delayMs: 0 },
-    { model: 'gemini-flash-lite-latest', delayMs: 80 },
-    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 120 },
-    { model: 'gemini-flash-latest', delayMs: 150 },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 0 },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 80 },
   ];
 
   let responseText = '{}';
@@ -643,12 +859,12 @@ RULES:
       const config: {
         systemInstruction: string;
         responseMimeType: string;
-        responseSchema: typeof OPERATION_SCHEMA;
+        responseSchema: typeof AREYO_V2_GEMINI_SCHEMA;
         thinkingConfig?: { thinkingLevel: ThinkingLevel };
       } = {
         systemInstruction,
         responseMimeType: 'application/json',
-        responseSchema: OPERATION_SCHEMA,
+        responseSchema: AREYO_V2_GEMINI_SCHEMA,
       };
       if (attempt.thinkingLevel) {
         config.thinkingConfig = { thinkingLevel: attempt.thinkingLevel };
@@ -678,16 +894,36 @@ RULES:
     throw formatGeminiError(lastErr);
   }
 
-  const parsed = JSON.parse(responseText) as Partial<GeminiParsedPayload>;
+  const rawParsed = JSON.parse(responseText) as {
+    transcript?: string;
+    reasoning?: string;
+    replyText?: string;
+    conversationTitle?: string;
+    actions?: unknown[];
+    needs_clarification?: boolean;
+    clarification_question?: string | null;
+  };
+
+  const transcript = (rawParsed.transcript || params.text || '').trim();
+  const resolved = validateAndResolveV2Output({
+    rawOutput: rawParsed,
+    rawTranscript: transcript,
+    defaultCurrency: params.currency,
+    todayYmd: todayDate,
+    localTimeHm,
+    timezoneOffsetMinutes: offsetMin,
+    nowMs,
+  });
 
   return {
-    transcript: (parsed.transcript || params.text || '').trim(),
-    reasoning: (parsed.reasoning || '').trim(),
-    needsClarification: Boolean(parsed.needsClarification),
-    clarificationQuestion: (parsed.clarificationQuestion || '').trim(),
-    replyText: (parsed.replyText || '').trim(),
-    conversationTitle: (parsed.conversationTitle || 'New conversation').trim(),
-    operations: Array.isArray(parsed.operations) ? parsed.operations : [],
+    transcript,
+    reasoning: (rawParsed.reasoning || '').trim(),
+    needsClarification: resolved.needsClarification,
+    clarificationQuestion: resolved.clarificationQuestion,
+    replyText: (rawParsed.replyText || '').trim(),
+    conversationTitle: (rawParsed.conversationTitle || 'New conversation').trim(),
+    operations: resolved.operations,
+    v2Output: resolved.v2Output,
   };
 }
 
@@ -708,9 +944,8 @@ export async function transcribeAudioWithGemini35(params: {
 
   const attempts: Array<{ model: string; delayMs: number }> = [
     { model: 'gemini-3.5-transcribe', delayMs: 0 },
-    { model: 'gemini-3.5-flash-lite', delayMs: 100 },
-    { model: 'gemini-flash-lite-latest', delayMs: 150 },
-    { model: 'gemini-3.1-flash-lite', delayMs: 150 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 80 },
+    { model: 'gemini-4-hydrogen', delayMs: 120 },
   ];
   let lastErr: unknown = null;
 
@@ -745,7 +980,6 @@ function sanitizeOperations(
   const oneHourLaterIso = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const valid: ParsedOperation[] = [];
   for (const op of ops) {
-    // Deterministic unitPrice * unitQuantity arithmetic in TypeScript
     if (
       typeof op.unitPrice === 'number' &&
       Number.isFinite(op.unitPrice) &&
@@ -755,14 +989,16 @@ function sanitizeOperations(
       op.unitQuantity > 0
     ) {
       op.amount = Number((op.unitQuantity * op.unitPrice).toFixed(2));
+      op.amountPaise = Math.round(op.amount * 100);
     }
 
     if (op.type === 'expense_add') {
-      if (!op.item?.trim()) op.item = 'Expense';
+      if (!op.item?.trim()) op.item = 'Unspecified';
       if (typeof op.amount !== 'number' || !Number.isFinite(op.amount) || op.amount <= 0) {
         continue;
       }
       op.amount = Number(op.amount.toFixed(2));
+      op.amountPaise = op.amountPaise ?? Math.round(op.amount * 100);
       op.date = validateAndNormalizeDate(op.date, fallbackYmd);
     }
     if (op.type === 'expense_update' && op.date) {
@@ -773,6 +1009,7 @@ function sanitizeOperations(
         continue;
       }
       op.amount = Number(op.amount.toFixed(2));
+      op.amountPaise = op.amountPaise ?? Math.round(op.amount * 100);
       op.date = validateAndNormalizeDate(op.date, fallbackYmd);
     }
     if (op.type === 'money_lent_update' && op.date) {
@@ -880,6 +1117,7 @@ function executeOperationsInTx(params: {
   timezone: string;
   timezoneOffsetMinutes: number;
   rawInputText?: string;
+  idempotencyPrefix?: string;
 }): ExecutedActionRecord[] {
   const nowDate = new Date();
   const now = nowDate.toISOString();
@@ -888,32 +1126,65 @@ function executeOperationsInTx(params: {
   const executed: ExecutedActionRecord[] = [];
   const scheduledReminders: Array<{ id: number; dueAt: string }> = [];
 
+  const checkAndRecordIdempotency = (
+    idx: number,
+    section: ActionTargetSection,
+    recordId: number
+  ): void => {
+    if (!params.idempotencyPrefix) return;
+    db.prepare(
+      `INSERT OR IGNORE INTO action_idempotency (action_key, target_section, record_id, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(`${params.idempotencyPrefix}::${idx}`, section, recordId, now);
+  };
+
+  const isAlreadyCommitted = (idx: number): boolean => {
+    if (!params.idempotencyPrefix) return false;
+    const hit = db
+      .prepare(`SELECT record_id FROM action_idempotency WHERE action_key = ?`)
+      .get(`${params.idempotencyPrefix}::${idx}`) as { record_id: number } | undefined;
+    return Boolean(hit);
+  };
+
   const runTx = db.transaction(() => {
     for (let idx = 0; idx < params.operations.length; idx++) {
+      if (isAlreadyCommitted(idx)) continue;
       const op = params.operations[idx];
 
       if (op.type === 'expense_add' && op.item && op.amount) {
         const currency = (op.currency || params.defaultCurrency || 'INR').toUpperCase();
         const category = op.category?.trim() || 'Other';
         const date = validateAndNormalizeDate(op.date, today);
+        const expenseTime =
+          op.expense_time?.trim() || localNow.toISOString().slice(11, 16);
+        const amountPaise = op.amountPaise ?? Math.round(Number(op.amount) * 100);
+        const canonicalItem =
+          op.canonicalItem ??
+          (op.item.trim() === 'Unspecified' ? '' : op.item.trim().toLowerCase());
         const info = db
           .prepare(
-            `INSERT INTO expenses (conversation_id, message_id, item, amount, currency, category, date, notes, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO expenses (conversation_id, message_id, item, canonical_item, amount, amount_paise, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             params.conversationId,
             params.assistantMessageId,
             op.item.trim(),
+            canonicalItem,
             Number(op.amount),
+            amountPaise,
             currency,
             category,
+            typeof op.unitQuantity === 'number' ? op.unitQuantity : null,
+            op.unit || '',
             date,
+            expenseTime,
             op.notes?.trim() || '',
             now,
             now
           );
         const recordId = Number(info.lastInsertRowid);
+        checkAndRecordIdempotency(idx, 'expenses', recordId);
         const summary = `${op.item.trim()} (${currency} ${Number(op.amount).toFixed(2)})`;
         db.prepare(
           `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -939,20 +1210,28 @@ function executeOperationsInTx(params: {
         if (id) {
           const existing = db.prepare(`SELECT * FROM expenses WHERE id = ?`).get(id) as {
             item: string;
+            canonical_item: string;
             amount: number;
+            amount_paise: number | null;
             currency: string;
             category: string;
             date: string;
           };
           const nextItem = op.item?.trim() || existing.item;
+          const nextCanon = op.canonicalItem?.trim() || existing.canonical_item || nextItem.toLowerCase();
           const nextAmount =
             typeof op.amount === 'number' && op.amount > 0 ? Number(op.amount) : existing.amount;
+          const nextPaise =
+            typeof op.amountPaise === 'number' && op.amountPaise > 0
+              ? op.amountPaise
+              : Math.round(nextAmount * 100);
           const nextCurrency = (op.currency || existing.currency).toUpperCase();
           const nextCat = op.category?.trim() || existing.category;
           const nextDate = validateAndNormalizeDate(op.date, existing.date);
           db.prepare(
-            `UPDATE expenses SET item = ?, amount = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
-          ).run(nextItem, nextAmount, nextCurrency, nextCat, nextDate, now, id);
+            `UPDATE expenses SET item = ?, canonical_item = ?, amount = ?, amount_paise = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
+          ).run(nextItem, nextCanon, nextAmount, nextPaise, nextCurrency, nextCat, nextDate, now, id);
+          checkAndRecordIdempotency(idx, 'expenses', id);
           const summary = `Updated: ${nextItem} (${nextCurrency} ${nextAmount.toFixed(2)})`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1005,42 +1284,69 @@ function executeOperationsInTx(params: {
           });
         }
       } else if (op.type === 'reminder_add' && op.title && op.due_at) {
+        const cleanTitle = op.title.trim();
         const dueIso = new Date(op.due_at).toISOString();
-        const info = db
-          .prepare(
-            `INSERT INTO reminders (conversation_id, message_id, title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'upcoming', ?, ?, ?)`
-          )
-          .run(
-            params.conversationId,
-            params.assistantMessageId,
-            op.title.trim(),
-            dueIso,
-            params.timezone,
-            params.timezoneOffsetMinutes,
-            params.source,
-            now,
-            now
-          );
-        const recordId = Number(info.lastInsertRowid);
-        scheduledReminders.push({ id: recordId, dueAt: dueIso });
-        const summary = `${op.title.trim()}`;
-        db.prepare(
-          `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
-           VALUES (?, 'reminder_add', 'reminders', ?, ?, ?)`
-        ).run(params.source, recordId, summary, now);
 
-        executed.push({
-          id: `act-${params.assistantMessageId}-${idx}`,
-          actionType: 'reminder_add',
-          targetSection: 'reminders',
-          recordId,
-          summary,
-          editableFields: {
-            title: op.title.trim(),
-            due_at: dueIso,
-          },
-        });
+        // Duplicate prevention: match upcoming reminder with same title within ±90 seconds
+        const duplicate = db
+          .prepare(
+            `SELECT id, title, due_at FROM reminders
+             WHERE status = 'upcoming'
+               AND LOWER(TRIM(title)) = LOWER(TRIM(?))
+               AND ABS((julianday(due_at) - julianday(?)) * 86400.0) <= 90.0
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(cleanTitle, dueIso) as { id: number; title: string; due_at: string } | undefined;
+
+        if (duplicate) {
+          executed.push({
+            id: `act-${params.assistantMessageId}-${idx}`,
+            actionType: 'reminder_add',
+            targetSection: 'reminders',
+            recordId: duplicate.id,
+            summary: `${duplicate.title} (already scheduled)`,
+            editableFields: {
+              title: duplicate.title,
+              due_at: duplicate.due_at,
+            },
+          });
+        } else {
+          const info = db
+            .prepare(
+              `INSERT INTO reminders (conversation_id, message_id, title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'upcoming', ?, ?, ?)`
+            )
+            .run(
+              params.conversationId,
+              params.assistantMessageId,
+              cleanTitle,
+              dueIso,
+              params.timezone,
+              params.timezoneOffsetMinutes,
+              params.source,
+              now,
+              now
+            );
+          const recordId = Number(info.lastInsertRowid);
+          scheduledReminders.push({ id: recordId, dueAt: dueIso });
+          const summary = cleanTitle;
+          db.prepare(
+            `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+             VALUES (?, 'reminder_add', 'reminders', ?, ?, ?)`
+          ).run(params.source, recordId, summary, now);
+
+          executed.push({
+            id: `act-${params.assistantMessageId}-${idx}`,
+            actionType: 'reminder_add',
+            targetSection: 'reminders',
+            recordId,
+            summary,
+            editableFields: {
+              title: cleanTitle,
+              due_at: dueIso,
+            },
+          });
+        }
       } else if (op.type === 'reminder_update') {
         const id = findRecordId('reminders', op.targetId, op.matchQuery || op.title);
         if (id) {
@@ -1123,13 +1429,31 @@ function executeOperationsInTx(params: {
         }
       } else if (op.type === 'grocery_add' && op.item) {
         const qty = op.quantity?.trim() || '';
+        const neededDate = op.needed_date?.trim()
+          ? validateAndNormalizeDate(op.needed_date, today)
+          : null;
+        const category = op.category?.trim() || 'Groceries';
+        const canonicalItem = op.canonicalItem || op.item.trim().toLowerCase();
         const info = db
           .prepare(
-            `INSERT INTO groceries (conversation_id, message_id, item, quantity, completed, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 0, ?, ?)`
+            `INSERT INTO groceries (conversation_id, message_id, item, canonical_item, quantity, quantity_value, unit, needed_date, category, completed, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
           )
-          .run(params.conversationId, params.assistantMessageId, op.item.trim(), qty, now, now);
+          .run(
+            params.conversationId,
+            params.assistantMessageId,
+            op.item.trim(),
+            canonicalItem,
+            qty,
+            typeof op.quantityValue === 'number' ? op.quantityValue : null,
+            op.unit || '',
+            neededDate,
+            category,
+            now,
+            now
+          );
         const recordId = Number(info.lastInsertRowid);
+        checkAndRecordIdempotency(idx, 'grocery', recordId);
         const summary = qty ? `${op.item.trim()} (${qty})` : op.item.trim();
         db.prepare(
           `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1145,6 +1469,8 @@ function executeOperationsInTx(params: {
           editableFields: {
             item: op.item.trim(),
             quantity: qty,
+            needed_date: neededDate || undefined,
+            category,
           },
         });
       } else if (op.type === 'grocery_update') {
@@ -1232,16 +1558,18 @@ function executeOperationsInTx(params: {
       } else if (op.type === 'money_lent_add' && op.person && op.amount) {
         const currency = (op.currency || params.defaultCurrency || 'INR').toUpperCase();
         const date = op.date?.trim() || today;
+        const amountPaise = op.amountPaise ?? Math.round(Number(op.amount) * 100);
         const info = db
           .prepare(
-            `INSERT INTO money_lent (conversation_id, message_id, person, amount, currency, date, status, note, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+            `INSERT INTO money_lent (conversation_id, message_id, person, amount, amount_paise, currency, date, status, note, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
           )
           .run(
             params.conversationId,
             params.assistantMessageId,
             op.person.trim(),
             Number(op.amount),
+            amountPaise,
             currency,
             date,
             op.notes?.trim() || '',
@@ -1249,6 +1577,7 @@ function executeOperationsInTx(params: {
             now
           );
         const recordId = Number(info.lastInsertRowid);
+        checkAndRecordIdempotency(idx, 'money_lent', recordId);
         const summary = `${op.person.trim()} (${currency} ${Number(op.amount).toFixed(2)})`;
         db.prepare(
           `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1591,382 +1920,50 @@ function tryDeterministicCurrencyQuery(
     replyText: reply,
     conversationTitle: `${conv.from} to ${conv.to}`,
     operations: [],
+    v2Output: {
+      actions: [
+        {
+          intent: 'calculate',
+          entities: { expression: rawText },
+          source_span: rawText,
+          confidence: 0.96,
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      ],
+      needs_clarification: false,
+      clarification_question: null,
+    },
   };
 }
 
-function tryDeterministicReminderTime(
-  text: string,
-  timezoneOffsetMinutes: number
-): string | null {
-  const nowMs = Date.now();
-  const relMin = text.match(/\b(?:in\s+)?(\d+)\s*(?:minutes?|mins?)(?:\s+baad)?\b/i);
-  if (relMin && (/\bin\b/i.test(text) || /\bbaad\b/i.test(text))) {
-    const mins = Number(relMin[1]);
-    if (Number.isFinite(mins) && mins > 0 && mins <= 10080) {
-      return new Date(nowMs + mins * 60 * 1000).toISOString();
-    }
-  }
-  const relHr = text.match(/\b(?:in\s+)?(\d+)\s*(?:hours?|hrs?|ghante?)(?:\s+baad)?\b/i);
-  if (relHr && (/\bin\b/i.test(text) || /\bbaad\b/i.test(text))) {
-    const hrs = Number(relHr[1]);
-    if (Number.isFinite(hrs) && hrs > 0 && hrs <= 168) {
-      return new Date(nowMs + hrs * 60 * 60 * 1000).toISOString();
-    }
-  }
-
-  const timeMatch = text.match(
-    /(?:^|\s)(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje|o'clock|बजे|টায়|টায়|గంటలకు|ಗಂಟೆಗೆ)?(?=$|\s|[.,!?])/iu
-  );
-  if (!timeMatch) return null;
-  let hour = Number(timeMatch[1]);
-  const minute = timeMatch[2] ? Number(timeMatch[2]) : 0;
-  const meridiem = (timeMatch[3] || '').toLowerCase();
-  if (!Number.isFinite(hour) || hour > 23 || minute > 59) return null;
-  if (
-    !meridiem &&
-    !/(?:\b(?:at|baje|kal|tomorrow|subah|shaam|raat|morning|evening|night)\b|कल|सुबह|शाम|रात|बजे|কাল|সকাল|সন্ধ্যা|রাত|రేపు|ఉదయం|సాయంత్రం|రాత్రి|ನಾಳೆ|ಬೆಳಿಗ್ಗೆ|ಸಂಜೆ|ರಾತ್ರಿ)/iu.test(
-      text
+function getRecentActionHintsForConversation(
+  conversationId: number | null
+): RecentConversationActionHint[] {
+  if (!conversationId) return [];
+  const rows = db
+    .prepare(
+      `SELECT id, item, amount_paise, amount, date FROM expenses
+       WHERE conversation_id = ?
+       ORDER BY id DESC LIMIT 5`
     )
-  ) {
-    return null;
-  }
-
-  if (meridiem === 'pm' && hour < 12) hour += 12;
-  else if (meridiem === 'am' && hour === 12) hour = 0;
-  else if (!meridiem || ['baje', 'बजे', 'টায়', 'টায়', 'గంటలకు', 'ಗಂಟೆಗೆ'].includes(meridiem)) {
-    if (/(?:\b(?:shaam|evening|raat|night)\b|शाम|रात|সন্ধ্যা|রাত|సాయంత్రం|రాత్రి|ಸಂಜೆ|ರಾತ್ರಿ)/iu.test(text) && hour < 12) {
-      hour += 12;
-    } else if (/(?:\b(?:afternoon|dopahar)\b|दोपहर|দুপুর|మధ్యాహ్నం|ಮಧ್ಯಾಹ್ನ)/iu.test(text) && hour >= 1 && hour <= 6) {
-      hour += 12;
-    }
-  }
-
-  let dayOffset = 0;
-  if (/(?:\b(?:parson|day after tomorrow)\b|परसों|পরশু)/iu.test(text)) dayOffset = 2;
-  else if (/(?:\b(?:kal|tomorrow)\b|कल|কাল|రేపు|ನಾಳೆ)/iu.test(text)) dayOffset = 1;
-
-  // Local clock shifted by timezoneOffsetMinutes (JS getTimezoneOffset convention: UTC - local)
-  const localNow = new Date(nowMs - timezoneOffsetMinutes * 60 * 1000);
-  const localTargetUtcMs = Date.UTC(
-    localNow.getUTCFullYear(),
-    localNow.getUTCMonth(),
-    localNow.getUTCDate() + dayOffset,
-    hour,
-    minute,
-    0,
-    0
-  );
-  let targetUtcMs = localTargetUtcMs + timezoneOffsetMinutes * 60 * 1000;
-  if (dayOffset === 0 && targetUtcMs <= nowMs) {
-    targetUtcMs += 24 * 60 * 60 * 1000;
-  }
-  return new Date(targetUtcMs).toISOString();
+    .all(conversationId) as Array<{
+    id: number;
+    item: string;
+    amount_paise: number | null;
+    amount: number;
+    date: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    section: 'expenses' as const,
+    label: r.item,
+    amountPaise: r.amount_paise ?? Math.round((r.amount || 0) * 100),
+    date: r.date,
+  }));
 }
 
-function tryDeterministicCommand(params: {
-  rawText: string;
-  kb: RetrievedKnowledgeContext;
-  defaultCurrency: string;
-  todayYmd: string;
-  timezoneOffsetMinutes: number;
-}): { parsed: GeminiParsedPayload; ruleLabel: string } | null {
-  const raw = params.rawText.trim();
-  const normalized = params.kb.numberNormalizedText;
-  if (!raw || raw.length > 160) return null;
 
-  // Never shortcut corrections, questions, deletions, or complex multi-sentence mixes
-  if (params.kb.hasCorrectionCue) return null;
-  if (/\b(delete|remove|cancel|hata|badal|edit|update|change|repaid|settled|wapas|vapas|total|kitna|kitne|how much|what|who|kaun|kya)\b/i.test(raw)) {
-    return null;
-  }
-  if (raw.includes('?')) {
-    const currencyOnly = tryDeterministicCurrencyQuery(normalized, params.defaultCurrency);
-    return currencyOnly ? { parsed: currencyOnly, ruleLabel: 'currency_convert' } : null;
-  }
-
-  const currencyConv = tryDeterministicCurrencyQuery(normalized, params.defaultCurrency);
-  if (currencyConv) {
-    return { parsed: currencyConv, ruleLabel: 'currency_convert' };
-  }
-
-  // Bail on multi-sentence or multi-clause mixed commands
-  const sentenceCount = raw
-    .replace(/(\d)\.(\d)/g, '$1__D__$2')
-    .split(/[.!?\n;]+/)
-    .map((s) => s.trim())
-    .filter(Boolean).length;
-  if (sentenceCount > 1) return null;
-
-  const hasExpenseCue =
-    /(?:₹|rs\.?|rupaye|rupees?|inr|usd|spent|spend|paid|pay|bought|purchased|kharch(?:a|e)?|kharid[ai]|liya|liye|lag gaye|खर्च|खरीद[ाी]?|খরচ|কিনেছ[িে]?|ఖర్చు|కొన్న(?:ాను)?|ಖರ್ಚ(?:ು|ಾಯಿತು|ಾಗಿದೆ)?|ಕೊಂಡ(?:ೆ|ಿದ್ದೇನೆ)?)/iu.test(
-      normalized
-    );
-  const hasLentCue =
-    /(?:\blent\b|\bloaned\b|\budhaar\b|\budhar\b|\bkarza\b|उधार|ধার|అప్పు|ಸಾಲ)/i.test(normalized);
-  const hasReminderCue =
-    /(?:\bremind(?:er)?\b|\balarm\b|\byaad\s*dila|\byaad\s*rakhna\b|याद\s*दिला|মনে\s*করিয়ে|గుర్తు\s*చేయి|ನೆನಪಿಸು)/i.test(
-      normalized
-    );
-  const hasGroceryListCue =
-    /(?:\bgrocery\b|\bgroceries\b|\bshopping\s*list\b|\bto\s+(?:the\s+)?list\b|किराने\s*की\s*सूची|বাজারের\s*তালিকা|కిరాణా\s*లిస్ట్|ಗ್ರೋಸರಿ\s*ಪಟ್ಟಿ|\bchahiye\b|\bmangwana\b|\blana hai\b)/i.test(
-      normalized
-    );
-  const hasThoughtCue = /^(?:note|thought|idea)\s*[:\-]\s*(.+)$/i.test(raw);
-
-  const activeCategoryFlags = [
-    hasExpenseCue,
-    hasLentCue,
-    hasReminderCue,
-    hasGroceryListCue,
-    hasThoughtCue,
-  ].filter(Boolean).length;
-  if (activeCategoryFlags > 1) return null;
-
-  // 1) Thought shortcut ("Note: ...")
-  const thoughtMatch = raw.match(/^(?:note|thought|idea)\s*[:\-]\s*(.+)$/i);
-  if (thoughtMatch && thoughtMatch[1].trim().length >= 3) {
-    const content = thoughtMatch[1].trim();
-    return {
-      ruleLabel: 'thought_add',
-      parsed: {
-        transcript: raw,
-        reasoning: 'Saved note directly using deterministic prefix rule.',
-        needsClarification: false,
-        clarificationQuestion: '',
-        replyText: `Saved note: ${content}`,
-        conversationTitle: content.slice(0, 36),
-        operations: [{ type: 'thought_add', content, topic: 'General' }],
-      },
-    };
-  }
-
-  // 2) Clear Grocery list add ("Add milk and bread to grocery list", "Need milk and eggs")
-  if (
-    (hasGroceryListCue && !hasExpenseCue && !/\d+\s*(?:rupaye|rupees?|rs\.?|inr|₹|\$)/i.test(normalized)) ||
-    /^(?:add|buy|need)\s+(?!.*\b(?:spent|paid|rs|inr|rupaye|rupees|₹|\$)\b)([a-z\s,]+)$/i.test(
-      raw
-    )
-  ) {
-    const stripped = raw
-      .replace(/^(?:please\s+)?(?:add|buy|need|get)\s+/i, '')
-      .replace(/(?:\s+(?:to|in|into|on|mein|me)\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)?\s*(?:list|mein|me)?(?:\s+(?:add|daal|dal)\s*(?:kar\s*)?(?:do|karo))?)$/i, '')
-      .replace(/(?:\s+(?:chahiye|mangwana hai|lana hai))$/i, '')
-      .trim();
-
-    if (stripped && !/\d/.test(stripped)) {
-      const parts = stripped
-        .split(/(?:,|\band\b|\baur\b|&)/i)
-        .map((p) => p.trim())
-        .filter((p) => p.length >= 2 && p.length <= 40);
-
-      if (parts.length > 0 && parts.length <= 5) {
-        const ops: ParsedOperation[] = parts.map((p) => {
-          const lexHit = params.kb.matchedLexicon.find(
-            (l) => l.entry_type === 'grocery_alias' && l.normalized_term === p.toLowerCase()
-          );
-          const itemLabel = lexHit
-            ? lexHit.canonical_value
-            : p.charAt(0).toUpperCase() + p.slice(1);
-          return { type: 'grocery_add', item: itemLabel, quantity: '' };
-        });
-        return {
-          ruleLabel: 'grocery_add',
-          parsed: {
-            transcript: raw,
-            reasoning: `Matched ${ops.length} grocery item(s) directly via knowledge lexicon.`,
-            needsClarification: false,
-            clarificationQuestion: '',
-            replyText: `Added ${ops.map((o) => o.item).join(', ')} to your grocery list.`,
-            conversationTitle: `Grocery: ${ops[0].item}`,
-            operations: ops,
-          },
-        };
-      }
-    }
-  }
-
-  // 3) Clear single reminder with deterministic local time parsing
-  if (hasReminderCue && !hasExpenseCue && !hasLentCue) {
-    const dueIso = tryDeterministicReminderTime(normalized, params.timezoneOffsetMinutes);
-    if (dueIso) {
-      const cleanTitle = raw
-        .replace(/^(?:please\s+)?remind\s+me\s+(?:to\s+)?/i, '')
-        .replace(
-          /(?<![\p{L}\p{M}\p{N}])(?:in\s+\d+\s*(?:minutes?|mins?|hours?|hrs?)|tomorrow|today|kal|aaj|parson|subah|shaam|raat|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे|টায়|টায়|గంటలకు|ಗಂಟೆಗೆ)|yaad\s*dila(?:na|o|\s*dena)?|कल|सुबह|शाम|रात|याद\s*दिला(?:ना|ओ)?|কাল|সকাল|সন্ধ্যা|রাত|মনে\s*করিয়ে\s*দিও|రేపు|ఉదయం|సాయంత్రం|రాత్రి|గుర్తు\s*చేయి|ನಾಳೆ|ಬೆಳಿಗ್ಗೆ|ಸಂಜೆ|ರಾತ್ರಿ|ನೆನಪಿಸು)(?![\p{L}\p{M}\p{N}])/giu,
-          ''
-        )
-        .replace(/\b(?:to|for|ko)\b/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (cleanTitle.length >= 2) {
-        const title = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
-        return {
-          ruleLabel: 'reminder_add',
-          parsed: {
-            transcript: raw,
-            reasoning: 'Parsed clear reminder and validated local timestamp deterministically.',
-            needsClarification: false,
-            clarificationQuestion: '',
-            replyText: `Reminder set: ${title}.`,
-            conversationTitle: `Reminder: ${title}`.slice(0, 40),
-            operations: [{ type: 'reminder_add', title, due_at: dueIso }],
-          },
-        };
-      }
-    }
-  }
-
-  // 4) Clear single money_lent_add ("Lent Rahul 500", "Rahul ko 500 udhaar diye")
-  if (hasLentCue && !hasExpenseCue) {
-    const numMatches = [...normalized.matchAll(/\b(\d+(?:\.\d+)?)\b/g)];
-    if (numMatches.length === 1) {
-      const amount = Number(numMatches[0][1]);
-      if (Number.isFinite(amount) && amount > 0) {
-        const personMatch =
-          raw.match(/\b(?:lent|loaned)\s+([A-Za-z\u0900-\u0D7F]+)\b/i) ||
-          raw.match(/^([A-Za-z\u0900-\u0D7F]+)\s+(?:ko|को|কে|కు|ಗೆ)\b/i);
-        const person = personMatch?.[1]?.trim();
-        if (person && !/^(?:i|me|my|aaj|today|rupaye|rs)$/i.test(person)) {
-          const formattedPerson = person.charAt(0).toUpperCase() + person.slice(1);
-          const currency = params.kb.inferredCurrency || params.defaultCurrency;
-          return {
-            ruleLabel: 'money_lent_add',
-            parsed: {
-              transcript: raw,
-              reasoning: `Matched clear lending record for ${formattedPerson} deterministically.`,
-              needsClarification: false,
-              clarificationQuestion: '',
-              replyText: `Logged ${currency} ${amount.toFixed(2)} lent to ${formattedPerson}.`,
-              conversationTitle: `Lent ${formattedPerson}`,
-              operations: [
-                {
-                  type: 'money_lent_add',
-                  person: formattedPerson,
-                  amount,
-                  currency,
-                  date: params.todayYmd,
-                },
-              ],
-            },
-          };
-        }
-      }
-    }
-  }
-
-  // 5) Clear single expense_add (including unitPrice * unitQuantity or clear category alias + amount)
-  if (!hasLentCue && !hasReminderCue && !hasGroceryListCue) {
-    const unitMul = normalized.match(
-      /\b(\d+(?:\.\d+)?)\s*(?:kg|g|l|ltr|litres?|pcs?|pieces?|packets?|packs?|dozens?|cups?)\s+([a-z\u0900-\u0D7F]+)\s+(?:at|@|for)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d+(?:\.\d+)?)\s*(?:per\s+\w+|each|apiece)\b/i
-    );
-    if (unitMul) {
-      const qty = Number(unitMul[1]);
-      const rawItem = unitMul[2].trim();
-      const unitPrice = Number(unitMul[3]);
-      if (qty > 0 && unitPrice > 0 && rawItem) {
-        const itemLabel = rawItem.charAt(0).toUpperCase() + rawItem.slice(1);
-        const userVocab = lookupUserVocabularyCategory(itemLabel);
-        const category =
-          userVocab?.preferredCategory || params.kb.inferredCategory || 'Groceries';
-        const currency = params.kb.inferredCurrency || params.defaultCurrency;
-        const total = Number((qty * unitPrice).toFixed(2));
-        return {
-          ruleLabel: 'expense_unit_calc',
-          parsed: {
-            transcript: raw,
-            reasoning: `Computed ${qty} × ${unitPrice} = ${total} deterministically and categorized under ${category}.`,
-            needsClarification: false,
-            clarificationQuestion: '',
-            replyText: `Saved ${itemLabel} (${currency} ${total.toFixed(2)}) under ${category}.`,
-            conversationTitle: itemLabel,
-            operations: [
-              {
-                type: 'expense_add',
-                item: itemLabel,
-                unitQuantity: qty,
-                unitPrice,
-                amount: total,
-                currency,
-                category,
-                date: params.todayYmd,
-              },
-            ],
-          },
-        };
-      }
-    }
-
-    const nums = [...normalized.matchAll(/\b(\d+(?:\.\d+)?)\b/g)];
-    const hasCategoryAlias = params.kb.matchedLexicon.some(
-      (l) =>
-        l.entry_type === 'category_alias' ||
-        (l.entry_type === 'slang' && l.target_section === 'expenses' && Boolean(l.preferred_category)) ||
-        (l.entry_type === 'grocery_alias' && hasExpenseCue)
-    );
-    if (
-      nums.length === 1 &&
-      (hasExpenseCue || hasCategoryAlias) &&
-      !/(?:\b(?:plus|minus|into|multiply|divide)\b|\d\s*[+\-*/]\s*\d)/i.test(normalized)
-    ) {
-      const amount = Number(nums[0][1]);
-      if (Number.isFinite(amount) && amount > 0 && amount < 10000000) {
-        const matchedCatAlias = params.kb.matchedLexicon.find(
-          (l) =>
-            l.entry_type === 'category_alias' ||
-            (l.entry_type === 'slang' && l.target_section === 'expenses' && Boolean(l.preferred_category)) ||
-            l.entry_type === 'grocery_alias'
-        );
-        const strippedLabel = raw
-          .replace(/(?:₹|rs\.?|inr|usd|\$)\s*\d+(?:\.\d+)?/gi, '')
-          .replace(/(?<![\p{L}\p{M}\p{N}])\d+(?:\.\d+)?(?![\p{L}\p{M}\p{N}])/gu, '')
-          .replace(
-            /(?<![\p{L}\p{M}\p{N}])(?:aaj|today|spent|spend|paid|pay|bought|purchased|liya|liye|hue|hua|par|pe|mein|me|on|for|rupaye|rupees?|rs\.?|inr|dollars?|usd|kharch(?:a|e)?|kharid[ai]|ka|ki|ke|ko|आज|रुपये|रुपए|खर्च|खरीदा|हुए|पर|আজ|টাকা|খরচ|হয়েছে|জন্য|কিনেছি|ఈరోజు|రూపాయలు|ఖర్చు|అయింది|అయ్యాయి|కొన్నాను|ಇಂದು|ರೂಪಾಯಿ|ಖರ್ಚಾಯಿತು|ಖರ್ಚು|ಕೊಂಡೆ)(?![\p{L}\p{M}\p{N}])/giu,
-            ''
-          )
-          .replace(/[.,!]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .replace(/([\u0C80-\u0CFF]{2,})ಗೆ$/u, '$1')
-          .replace(/([\u0C00-\u0C7F]{2,})కు$/u, '$1');
-
-        const itemLabel =
-          matchedCatAlias?.canonical_value ||
-          (strippedLabel ? strippedLabel.charAt(0).toUpperCase() + strippedLabel.slice(1) : '');
-
-        // Ensure itemLabel is specific (avoid guessing if user only said "Spent 50")
-        if (itemLabel && itemLabel.length >= 2 && itemLabel.toLowerCase() !== 'expense') {
-          const userVocab = lookupUserVocabularyCategory(itemLabel);
-          const category =
-            userVocab?.preferredCategory || params.kb.inferredCategory || 'Other';
-          const currency = params.kb.inferredCurrency || params.defaultCurrency;
-          return {
-            ruleLabel: 'expense_add',
-            parsed: {
-              transcript: raw,
-              reasoning: `Matched clear single expense "${itemLabel}" via knowledge base (${category}) deterministically.`,
-              needsClarification: false,
-              clarificationQuestion: '',
-              replyText: `Saved ${itemLabel} (${currency} ${amount.toFixed(2)}) under ${category}.`,
-              conversationTitle: itemLabel,
-              operations: [
-                {
-                  type: 'expense_add',
-                  item: itemLabel,
-                  amount,
-                  currency,
-                  category,
-                  date: params.todayYmd,
-                },
-              ],
-            },
-          };
-        }
-      }
-    }
-  }
-
-  return null;
-}
 
 function tryDeterministicWorkspaceQuery(
   rawText: string,
@@ -2004,6 +2001,20 @@ function tryDeterministicWorkspaceQuery(
         replyText,
         conversationTitle: 'Money Lent Summary',
         operations: [],
+        v2Output: {
+          actions: [
+            {
+              intent: 'query_lent_money',
+              entities: {},
+              source_span: rawText,
+              confidence: 0.95,
+              needs_clarification: false,
+              clarification_question: null,
+            },
+          ],
+          needs_clarification: false,
+          clarification_question: null,
+        },
       },
     };
   }
@@ -2028,6 +2039,20 @@ function tryDeterministicWorkspaceQuery(
         replyText,
         conversationTitle: 'Grocery List',
         operations: [],
+        v2Output: {
+          actions: [
+            {
+              intent: 'query_grocery',
+              entities: {},
+              source_span: rawText,
+              confidence: 0.95,
+              needs_clarification: false,
+              clarification_question: null,
+            },
+          ],
+          needs_clarification: false,
+          clarification_question: null,
+        },
       },
     };
   }
@@ -2050,6 +2075,20 @@ function tryDeterministicWorkspaceQuery(
         replyText,
         conversationTitle: 'Upcoming Reminders',
         operations: [],
+        v2Output: {
+          actions: [
+            {
+              intent: 'query_reminders',
+              entities: {},
+              source_span: rawText,
+              confidence: 0.95,
+              needs_clarification: false,
+              clarification_question: null,
+            },
+          ],
+          needs_clarification: false,
+          clarification_question: null,
+        },
       },
     };
   }
@@ -2072,6 +2111,20 @@ function tryDeterministicWorkspaceQuery(
         replyText,
         conversationTitle: 'Expense Summary',
         operations: [],
+        v2Output: {
+          actions: [
+            {
+              intent: 'query_expenses',
+              entities: {},
+              source_span: rawText,
+              confidence: 0.95,
+              needs_clarification: false,
+              clarification_question: null,
+            },
+          ],
+          needs_clarification: false,
+          clarification_question: null,
+        },
       },
     };
   }
@@ -2084,11 +2137,21 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
   kb: RetrievedKnowledgeContext;
   defaultCurrency: string;
   todayYmd: string;
+  localTimeHm: string;
   timezoneOffsetMinutes: number;
   language: AppLanguage;
+  recentActions?: RecentConversationActionHint[];
 }): { parsed: GeminiParsedPayload; ruleLabel: string } | null {
   const raw = params.rawText.trim();
   if (!raw) return null;
+
+  const currencyHit = tryDeterministicCurrencyQuery(
+    params.kb.numberNormalizedText,
+    params.defaultCurrency
+  );
+  if (currencyHit) {
+    return { ruleLabel: 'currency_convert', parsed: currencyHit };
+  }
 
   // A) Direct workspace read queries
   const queryHit = tryDeterministicWorkspaceQuery(raw, params.defaultCurrency);
@@ -2117,17 +2180,35 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
           replyText: `Marked ${match.person} (${match.currency} ${Number(match.amount).toFixed(2)}) as repaid.`,
           conversationTitle: `Repaid: ${match.person}`,
           operations: [{ type: 'money_lent_repaid', targetId: match.id, person: match.person }],
+          v2Output: {
+            actions: [
+              {
+                intent: 'record_repayment',
+                entities: {
+                  person: match.person,
+                  amount_paise: Math.round(Number(match.amount) * 100),
+                  currency: match.currency,
+                  target_record_id: String(match.id),
+                },
+                source_span: raw,
+                confidence: 0.94,
+                needs_clarification: false,
+                clarification_question: null,
+              },
+            ],
+            needs_clarification: false,
+            clarification_question: null,
+          },
         },
       };
     }
   }
 
-  // C) Inline record update / correction ("Actually coffee was 150 not 120", "Auto ka kiraya 40 nahi 45 tha")
+  // C) Cross-turn record update / correction ("Actually coffee was 150 not 120", "Auto ka kiraya 40 nahi 45 tha")
   if (params.kb.hasCorrectionCue || /\b(?:update|change|instead|nahi|not)\b/i.test(raw)) {
     const numbers = [...params.kb.numberNormalizedText.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)].map(
       (m) => Number(m[1])
     );
-    // For "40 nahi 45" or "150 not 120" decide new amount
     const nahiPair = params.kb.numberNormalizedText.match(
       /(\d+(?:\.\d+)?)\s+(?:nahi|na)\s+(\d+(?:\.\d+)?)/i
     );
@@ -2166,53 +2247,36 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
                 targetId: matchedExp.id,
                 item: matchedExp.item,
                 amount: newAmount,
+                amountPaise: Math.round(newAmount * 100),
               },
             ],
+            v2Output: {
+              actions: [
+                {
+                  intent: 'update_expense',
+                  entities: {
+                    item_name: matchedExp.item,
+                    canonical_item: matchedExp.item.toLowerCase(),
+                    amount_paise: Math.round(newAmount * 100),
+                    currency: params.defaultCurrency,
+                    target_record_id: String(matchedExp.id),
+                  },
+                  source_span: raw,
+                  confidence: 0.92,
+                  needs_clarification: false,
+                  clarification_question: null,
+                },
+              ],
+              needs_clarification: false,
+              clarification_question: null,
+            },
           },
         };
       }
     }
   }
 
-  // D) Multi-clause splitting (e.g. "Aaj 60 rupaye aloo par kharch hue. Rahul ko 500 udhaar diye...")
-  const clauses = raw
-    .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
-    .split(/(?:[.!?\n;]+|\b(?:aur|and|then)\b)/i)
-    .map((c) => c.replace(/__DEC__/g, '.').trim())
-    .filter(Boolean);
-
-  if (clauses.length > 1) {
-    const collectedOps: ParsedOperation[] = [];
-    for (const clause of clauses) {
-      const subKb = retrieveKnowledgeContext(clause, params.language);
-      const hit = tryDeterministicCommand({
-        rawText: clause,
-        kb: subKb,
-        defaultCurrency: params.defaultCurrency,
-        todayYmd: params.todayYmd,
-        timezoneOffsetMinutes: params.timezoneOffsetMinutes,
-      });
-      if (hit && hit.parsed.operations.length > 0) {
-        collectedOps.push(...hit.parsed.operations);
-      }
-    }
-    if (collectedOps.length > 0) {
-      return {
-        ruleLabel: 'kb_multi_clause',
-        parsed: {
-          transcript: raw,
-          reasoning: `Extracted ${collectedOps.length} actions across multiple clauses using the knowledge base.`,
-          needsClarification: false,
-          clarificationQuestion: '',
-          replyText: `Done. Saved ${collectedOps.length} updates.`,
-          conversationTitle: `${collectedOps.length} Updates`,
-          operations: collectedOps,
-        },
-      };
-    }
-  }
-
-  // E) Ambiguity guardrails from areyo_intent_knowledge.db ("Rahul 500", "Aloo kharida", "Change milk")
+  // D) Ambiguity guardrail ("Rahul 500")
   const tokens = raw.split(/\s+/).filter(Boolean);
   if (tokens.length === 2 && /^[A-Za-z\u0900-\u0D7F]+$/u.test(tokens[0]) && /^\d+(?:\.\d+)?$/.test(tokens[1])) {
     const firstLower = tokens[0].toLowerCase();
@@ -2220,56 +2284,65 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
       (l) => l.normalized_term === firstLower && (l.entry_type === 'category_alias' || l.entry_type === 'grocery_alias')
     );
     if (!isKnownAlias && !params.kb.inferredCategory) {
+      const q = `Did you spend ${tokens[1]} on ${tokens[0]}, lend it to ${tokens[0]}, or receive repayment?`;
       return {
         ruleLabel: 'kb_ambiguity_clarify',
         parsed: {
           transcript: raw,
           reasoning: 'Matched ambiguity rule for person + amount without lending or spending verb.',
           needsClarification: true,
-          clarificationQuestion: `Did you spend ${tokens[1]} on ${tokens[0]}, lend it to ${tokens[0]}, or receive repayment?`,
-          replyText: `Did you spend ${tokens[1]} on ${tokens[0]}, lend it to ${tokens[0]}, or receive repayment?`,
+          clarificationQuestion: q,
+          replyText: q,
           conversationTitle: `Clarify: ${raw}`,
           operations: [],
+          v2Output: {
+            actions: [
+              {
+                intent: 'unknown_or_clarify',
+                entities: {
+                  person: tokens[0],
+                  amount_paise: Math.round(Number(tokens[1]) * 100),
+                  currency: params.defaultCurrency,
+                },
+                source_span: raw,
+                confidence: 0.65,
+                needs_clarification: true,
+                clarification_question: q,
+              },
+            ],
+            needs_clarification: true,
+            clarification_question: q,
+          },
         },
       };
     }
   }
 
-  // F) Short expense without verb ("Coffee 120", "120 coffee")
-  if (tokens.length >= 2 && tokens.length <= 4) {
-    const numMatch = raw.match(/(?:₹|rs\.?|inr|\$)?\s*(\d+(?:\.\d+)?)/i);
-    if (numMatch) {
-      const amount = Number(numMatch[1]);
-      const itemLabel = raw
-        .replace(/(?:₹|rs\.?|inr|\$)?\s*\d+(?:\.\d+)?/gi, '')
-        .replace(/\b(?:rupaye|rupees?|rs\.?|inr)\b/gi, '')
-        .trim();
-      if (amount > 0 && itemLabel.length >= 2 && !/\b(?:rahul|amit|priya)\b/i.test(itemLabel)) {
-        const cleanItem = itemLabel.charAt(0).toUpperCase() + itemLabel.slice(1);
-        const category = params.kb.inferredCategory || 'Other';
-        return {
-          ruleLabel: 'kb_short_expense',
-          parsed: {
-            transcript: raw,
-            reasoning: `Logged "${cleanItem}" expense (${category}) from knowledge base.`,
-            needsClarification: false,
-            clarificationQuestion: '',
-            replyText: `Saved ${cleanItem} (${params.defaultCurrency} ${amount.toFixed(2)}) under ${category}.`,
-            conversationTitle: cleanItem,
-            operations: [
-              {
-                type: 'expense_add',
-                item: cleanItem,
-                amount,
-                currency: params.kb.inferredCurrency || params.defaultCurrency,
-                category,
-                date: params.todayYmd,
-              },
-            ],
-          },
-        };
-      }
-    }
+  // E) Full v2 segmented parser pass (fallback for multi-action utterances)
+  const v2Retry = parseUtteranceV2Deterministically({
+    rawText: raw,
+    kb: params.kb,
+    defaultCurrency: params.defaultCurrency,
+    todayYmd: params.todayYmd,
+    localTimeHm: params.localTimeHm,
+    timezoneOffsetMinutes: params.timezoneOffsetMinutes,
+    language: params.language,
+    recentActions: params.recentActions,
+  });
+  if (v2Retry) {
+    return {
+      ruleLabel: v2Retry.ruleLabel,
+      parsed: {
+        transcript: v2Retry.transcript,
+        reasoning: v2Retry.reasoning,
+        needsClarification: v2Retry.needsClarification,
+        clarificationQuestion: v2Retry.clarificationQuestion,
+        replyText: v2Retry.replyText,
+        conversationTitle: v2Retry.conversationTitle,
+        operations: v2Retry.operations,
+        v2Output: v2Retry.v2Output,
+      },
+    };
   }
 
   return null;
@@ -2306,14 +2379,18 @@ export async function processAssistantCommand(params: {
   const profile = getProfile();
   const activeLanguage = params.language || profile.language || 'English';
   const defaultCurrency = profile.currency || 'INR';
-  const activeTimezone = params.timezone || 'UTC';
-  const activeOffsetMin =
-    typeof params.timezoneOffsetMinutes === 'number' ? params.timezoneOffsetMinutes : 0;
   const nowDate = new Date();
   const now = nowDate.toISOString();
-  const localTodayYmd = new Date(nowDate.getTime() - activeOffsetMin * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
+  const tzCtx = resolveTimezoneContext({
+    requestedTimezone: params.timezone,
+    requestedOffsetMinutes: params.timezoneOffsetMinutes,
+    profileTimezone: profile.timezone,
+    now: nowDate,
+  });
+  const activeTimezone = tzCtx.timezone;
+  const activeOffsetMin = tzCtx.timezoneOffsetMinutes;
+  const localTodayYmd = tzCtx.todayYmd;
+  const localTimeHm = tzCtx.localTimeHm;
   const processSteps: ProcessTraceStep[] = [];
 
   let effectiveText = params.text?.trim() || '';
@@ -2363,17 +2440,41 @@ export async function processAssistantCommand(params: {
   }
 
   let conversationId = params.conversationId || null;
+  const recentActionHints = getRecentActionHintsForConversation(conversationId);
   const knowledgeContext = retrieveKnowledgeContext(effectiveText, activeLanguage);
 
   const preCalc =
     !passAudioToParser && effectiveText
       ? parseLiveUtteranceDeterministically(effectiveText)
       : null;
+
+  const currencyOnlyMatch =
+    !passAudioToParser && effectiveText
+      ? tryDeterministicCurrencyQuery(knowledgeContext.numberNormalizedText, defaultCurrency)
+      : null;
+
+  const fastDeterministicMatch =
+    !passAudioToParser && !currencyOnlyMatch && effectiveText
+      ? parseUtteranceV2Deterministically({
+          rawText: effectiveText,
+          kb: knowledgeContext,
+          defaultCurrency,
+          todayYmd: localTodayYmd,
+          localTimeHm,
+          timezoneOffsetMinutes: activeOffsetMin,
+          nowMs: startedAt,
+          language: activeLanguage,
+          recentActions: recentActionHints,
+        })
+      : null;
+
   const FAST_MATH_BLOCK_RE =
-    /\b(expense|spent|spend|kharch|kharida|liya|liye|bought|paid|pay|rupaye|rupees|rs|inr|usd|eur|lent|udhaar|udhar|borrow|diya|diye|repaid|settled|wapas|remind|reminder|yaad|kal|tomorrow|today|aaj|baje|alarm|am|pm|schedule|grocery|groceries|list|milk|doodh|bread|sabzi|egg|eggs|thought|note|idea|total|how much|kitna|kitne|what|kaun|kya|change|edit|update|delete|remove|cancel|hata|badal|fix|typo|convert)\b/i;
+    /\b(expense|spent|spend|kharch|kharida|liya|li|liye|bought|paid|pay|rupaye|rupees|rs|inr|usd|eur|lent|udhaar|udhar|borrow|diya|diye|repaid|settled|wapas|remind|reminder|yaad|kal|tomorrow|today|aaj|baje|alarm|am|pm|schedule|grocery|groceries|list|milk|doodh|bread|sabzi|egg|eggs|thought|note|idea|total|how much|kitna|kitne|what|kaun|kya|change|edit|update|delete|remove|cancel|hata|badal|fix|typo|convert)\b/i;
 
   const useFastMathPath = Boolean(
-    preCalc &&
+    !currencyOnlyMatch &&
+      !fastDeterministicMatch &&
+      preCalc &&
       preCalc.mathSteps.length >= 1 &&
       preCalc.mathEquation !== null &&
       preCalc.items.length === 0 &&
@@ -2381,34 +2482,54 @@ export async function processAssistantCommand(params: {
       !FAST_MATH_BLOCK_RE.test(effectiveText)
   );
 
-  const deterministicMatch =
-    !passAudioToParser && !useFastMathPath && effectiveText
-      ? tryDeterministicCommand({
-          rawText: effectiveText,
-          kb: knowledgeContext,
-          defaultCurrency,
-          todayYmd: localTodayYmd,
-          timezoneOffsetMinutes: activeOffsetMin,
-        })
-      : null;
-
   const offlineFallbackMatch =
-    !passAudioToParser && !useFastMathPath && !deterministicMatch && effectiveText && !hasGeminiKey
+    !passAudioToParser &&
+    !currencyOnlyMatch &&
+    !useFastMathPath &&
+    !fastDeterministicMatch &&
+    effectiveText &&
+    !hasGeminiKey
       ? tryKnowledgeBaseMultiOrCorrectionFallback({
           rawText: effectiveText,
           kb: knowledgeContext,
           defaultCurrency,
           todayYmd: localTodayYmd,
+          localTimeHm,
           timezoneOffsetMinutes: activeOffsetMin,
           language: activeLanguage,
+          recentActions: recentActionHints,
         })
       : null;
 
   let parsed: GeminiParsedPayload;
+  let fastMathEquationOverride: string | null =
+    fastDeterministicMatch?.mathEquation ?? null;
 
-  if (useFastMathPath && preCalc && preCalc.mathResultPaise !== null) {
+  if (currencyOnlyMatch) {
+    processSteps.push({
+      content: 'Converted currency deterministically',
+      status: 'completed',
+    });
+    parsed = currencyOnlyMatch;
+  } else if (fastDeterministicMatch) {
+    processSteps.push({
+      content: `Segmented ${fastDeterministicMatch.v2Output.actions.length} v2 action(s) (${fastDeterministicMatch.ruleLabel})`,
+      status: 'completed',
+    });
+    parsed = {
+      transcript: fastDeterministicMatch.transcript,
+      reasoning: fastDeterministicMatch.reasoning,
+      needsClarification: fastDeterministicMatch.needsClarification,
+      clarificationQuestion: fastDeterministicMatch.clarificationQuestion,
+      replyText: fastDeterministicMatch.replyText,
+      conversationTitle: fastDeterministicMatch.conversationTitle,
+      operations: fastDeterministicMatch.operations,
+      v2Output: fastDeterministicMatch.v2Output,
+    };
+  } else if (useFastMathPath && preCalc && preCalc.mathResultPaise !== null) {
     const formattedResult = formatPaiseAmount(preCalc.mathResultPaise);
     const equation = preCalc.mathEquation || formattedResult;
+    fastMathEquationOverride = equation;
     processSteps.push({
       content: `Evaluated calculation: ${equation}`,
       status: 'completed',
@@ -2421,16 +2542,24 @@ export async function processAssistantCommand(params: {
       replyText: `${equation}`,
       conversationTitle: `Calc: ${formattedResult}`,
       operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'calculate',
+            entities: { expression: effectiveText },
+            source_span: effectiveText,
+            confidence: 0.98,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ],
+        needs_clarification: false,
+        clarification_question: null,
+      },
     };
-  } else if (deterministicMatch) {
-    processSteps.push({
-      content: `Matched deterministic rule (${deterministicMatch.ruleLabel})`,
-      status: 'completed',
-    });
-    parsed = deterministicMatch.parsed;
   } else if (offlineFallbackMatch) {
     processSteps.push({
-      content: `Matched knowledge-base rule (${offlineFallbackMatch.ruleLabel})`,
+      content: `Matched v2 knowledge-base rule (${offlineFallbackMatch.ruleLabel})`,
       status: 'completed',
     });
     parsed = offlineFallbackMatch.parsed;
@@ -2444,12 +2573,26 @@ export async function processAssistantCommand(params: {
       : 'Could not resolve this request unambiguously without AI parsing. Please phrase it clearly (for example: "Spent 120 on coffee", "100 + 50 - 20", "Remind me tomorrow at 8 am to take medicine", or "Add milk to grocery list").';
     parsed = {
       transcript: effectiveText || 'Voice audio',
-      reasoning: 'Evaluated with local knowledge base and deterministic rules (no AI key configured).',
+      reasoning: 'Evaluated with local v2 knowledge base and deterministic rules (no AI key configured).',
       needsClarification: true,
       clarificationQuestion: guidance,
       replyText: guidance,
       conversationTitle: effectiveText ? effectiveText.slice(0, 36) : 'Voice check',
       operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'unknown_or_clarify',
+            entities: {},
+            source_span: effectiveText || 'Voice audio',
+            confidence: 0.4,
+            needs_clarification: true,
+            clarification_question: guidance,
+          },
+        ],
+        needs_clarification: true,
+        clarification_question: guidance,
+      },
     };
   } else {
     let recentContext = '';
@@ -2460,7 +2603,7 @@ export async function processAssistantCommand(params: {
 
     const workspaceSnapshot = buildWorkspaceSnapshot(defaultCurrency);
     processSteps.push({
-      content: `Retrieved ${knowledgeContext.matchedLexicon.length} lexicon & ${knowledgeContext.matchedExamples.length} language cues`,
+      content: `Retrieved ${knowledgeContext.matchedLexicon.length} v2 lexicon & ${knowledgeContext.matchedMultiActionExamples.length} multi-action cues`,
       status: 'completed',
     });
 
@@ -2480,7 +2623,9 @@ export async function processAssistantCommand(params: {
       });
 
       processSteps.push({
-        content: parsed.reasoning || 'Understood intent, corrections & categories',
+        content:
+          parsed.reasoning ||
+          `Segmented ${parsed.v2Output.actions.length} v2 action(s) with schema validation`,
         status: 'completed',
       });
     } catch (geminiErr) {
@@ -2491,13 +2636,15 @@ export async function processAssistantCommand(params: {
               kb: knowledgeContext,
               defaultCurrency,
               todayYmd: localTodayYmd,
+              localTimeHm,
               timezoneOffsetMinutes: activeOffsetMin,
               language: activeLanguage,
+              recentActions: recentActionHints,
             })
           : null;
       if (kbEmergencyHit) {
         processSteps.push({
-          content: `Matched knowledge-base rule (${kbEmergencyHit.ruleLabel})`,
+          content: `Matched v2 knowledge-base fallback (${kbEmergencyHit.ruleLabel})`,
           status: 'completed',
         });
         parsed = kbEmergencyHit.parsed;
@@ -2508,9 +2655,13 @@ export async function processAssistantCommand(params: {
   }
 
   const safeOperations = sanitizeOperations(parsed.operations, localTodayYmd);
-  const needsClarification = Boolean(parsed.needsClarification && safeOperations.length === 0);
+  // Rule 17: Clear actions execute even if another action in the same turn requires clarification
+  const needsClarification = Boolean(parsed.needsClarification || parsed.v2Output?.needs_clarification);
   const clarificationQuestion = needsClarification
-    ? parsed.clarificationQuestion || parsed.replyText || 'Could you please clarify?'
+    ? parsed.clarificationQuestion ||
+      parsed.v2Output?.clarification_question ||
+      parsed.replyText ||
+      'Could you please clarify?'
     : null;
 
   if (!conversationId) {
@@ -2565,6 +2716,9 @@ export async function processAssistantCommand(params: {
       timezone: activeTimezone,
       timezoneOffsetMinutes: activeOffsetMin,
       rawInputText: finalUserTranscript,
+      idempotencyPrefix: cleanIdempotencyKey
+        ? `idem:${cleanIdempotencyKey}`
+        : `msg:${conversationId}:${assistantMessageId}`,
     });
 
     for (const act of executedActions) {
@@ -2584,9 +2738,25 @@ export async function processAssistantCommand(params: {
     });
   }
 
-  // Persist structured intent tracking & integer-paise calculation entries
+  // Persist structured v2 intent tracking & integer-paise calculation entries
   const recordIntentAndCalcTx = db.transaction(() => {
-    if (executedActions.length > 0) {
+    const v2ActionsToPersist = parsed.v2Output?.actions || [];
+    if (v2ActionsToPersist.length > 0) {
+      const insertIntent = db.prepare(
+        `INSERT INTO recognized_intents (conversation_id, message_id, intent_type, entities_json, confidence, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      );
+      for (const act of v2ActionsToPersist) {
+        insertIntent.run(
+          conversationId,
+          assistantMessageId,
+          act.intent,
+          JSON.stringify(act.entities),
+          act.confidence ?? 1.0,
+          now
+        );
+      }
+    } else if (executedActions.length > 0) {
       const insertIntent = db.prepare(
         `INSERT INTO recognized_intents (conversation_id, message_id, intent_type, entities_json, confidence, created_at)
          VALUES (?, ?, ?, ?, 1.0, ?)`
@@ -2603,7 +2773,7 @@ export async function processAssistantCommand(params: {
     } else if (deterministicCalc.mathSteps.length > 0 && !needsClarification) {
       db.prepare(
         `INSERT INTO recognized_intents (conversation_id, message_id, intent_type, entities_json, confidence, created_at)
-         VALUES (?, ?, 'calculation', ?, 1.0, ?)`
+         VALUES (?, ?, 'calculate', ?, 1.0, ?)`
       ).run(
         conversationId,
         assistantMessageId,
@@ -2654,7 +2824,9 @@ export async function processAssistantCommand(params: {
     defaultCurrency,
     geminiReply: parsed.replyText,
     language: activeLanguage,
-    mathEquation: deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null,
+    mathEquation:
+      fastMathEquationOverride ||
+      (deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null),
     needsClarification,
     clarificationQuestion,
   });
@@ -2701,6 +2873,7 @@ export async function processAssistantCommand(params: {
     needsClarification,
     clarificationQuestion,
     actions: executedActions,
+    v2Actions: parsed.v2Output?.actions,
     processSteps,
     reasoning: finalReasoning,
     thinkingMs,
@@ -2729,6 +2902,7 @@ export function updateExistingActionRecord(params: {
     title?: string;
     due_at?: string;
     quantity?: string;
+    needed_date?: string;
     person?: string;
     content?: string;
     topic?: string;
@@ -2781,23 +2955,29 @@ export function updateExistingActionRecord(params: {
       updatedFields.title = nextTitle;
       updatedFields.due_at = nextDue;
     } else if (params.targetSection === 'grocery') {
-      const existing = db.prepare(`SELECT * FROM groceries WHERE id = ?`).get(params.recordId) as
-        | { item: string; quantity: string }
+      const existing = db
+        .prepare(`SELECT item, quantity, needed_date, category FROM groceries WHERE id = ?`)
+        .get(params.recordId) as
+        | { item: string; quantity: string; needed_date: string | null; category: string }
         | undefined;
       if (!existing) throw new Error('Grocery record not found.');
       const nextItem = params.updates.item?.trim() || existing.item;
       const nextQty =
         params.updates.quantity !== undefined ? params.updates.quantity.trim() : existing.quantity;
+      const nextNeededDate =
+        params.updates.needed_date !== undefined
+          ? params.updates.needed_date.trim() || null
+          : existing.needed_date;
+      const nextCategory = params.updates.category?.trim() || existing.category || 'Groceries';
 
-      db.prepare(`UPDATE groceries SET item = ?, quantity = ?, updated_at = ? WHERE id = ?`).run(
-        nextItem,
-        nextQty,
-        now,
-        params.recordId
-      );
+      db.prepare(
+        `UPDATE groceries SET item = ?, quantity = ?, needed_date = ?, category = ?, updated_at = ? WHERE id = ?`
+      ).run(nextItem, nextQty, nextNeededDate, nextCategory, now, params.recordId);
       updatedSummary = nextQty ? `${nextItem} (${nextQty})` : nextItem;
       updatedFields.item = nextItem;
       updatedFields.quantity = nextQty;
+      updatedFields.needed_date = nextNeededDate || undefined;
+      updatedFields.category = nextCategory;
     } else if (params.targetSection === 'money_lent') {
       const existing = db.prepare(`SELECT * FROM money_lent WHERE id = ?`).get(params.recordId) as
         | { person: string; amount: number; currency: string; date: string }
@@ -2907,4 +3087,122 @@ export function updateExistingActionRecord(params: {
 
   runTx();
   return { updatedSummary, updatedFields };
+}
+
+export function executeLiveToolOperations(params: {
+  operations: ParsedOperation[];
+  conversationId?: number | null;
+  userText?: string;
+  replyText?: string;
+  language?: AppLanguage;
+  timezone?: string;
+  timezoneOffsetMinutes?: number;
+}): {
+  conversationId: number;
+  assistantMessageId: number;
+  executedActions: ExecutedActionRecord[];
+  confirmationText: string;
+} {
+  initKnowledgeBase();
+  const profile = getProfile();
+  const activeLanguage = params.language || profile.language || 'English';
+  const defaultCurrency = profile.currency || 'INR';
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const tzCtx = resolveTimezoneContext({
+    requestedTimezone: params.timezone,
+    requestedOffsetMinutes: params.timezoneOffsetMinutes,
+    profileTimezone: profile.timezone,
+    now: nowDate,
+  });
+
+  let conversationId = params.conversationId || null;
+  if (!conversationId) {
+    const convTitle = (params.userText || 'Live Talk').slice(0, 40);
+    const info = db
+      .prepare(
+        `INSERT INTO conversations (title, language, created_at, updated_at) VALUES (?, ?, ?, ?)`
+      )
+      .run(convTitle, activeLanguage, now, now);
+    conversationId = Number(info.lastInsertRowid);
+  } else {
+    db.prepare(`UPDATE conversations SET updated_at = ? WHERE id = ?`).run(now, conversationId);
+  }
+
+  if (params.userText?.trim()) {
+    db.prepare(
+      `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, created_at)
+       VALUES (?, 'user', 'voice', ?, ?, 0, NULL, '[]', '[]', ?)`
+    ).run(conversationId, params.userText.trim(), activeLanguage, now);
+  }
+
+  const assistantMsgInfo = db
+    .prepare(
+      `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, created_at)
+       VALUES (?, 'assistant', 'voice', '', ?, 0, NULL, '[]', '[]', ?)`
+    )
+    .run(conversationId, activeLanguage, now);
+  const assistantMessageId = Number(assistantMsgInfo.lastInsertRowid);
+
+  const safeOperations = sanitizeOperations(params.operations || [], tzCtx.todayYmd);
+  const executedActions =
+    safeOperations.length > 0
+      ? executeOperationsInTx({
+          operations: safeOperations,
+          conversationId,
+          assistantMessageId,
+          source: 'voice',
+          defaultCurrency,
+          timezone: tzCtx.timezone,
+          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+          rawInputText: params.userText,
+        })
+      : [];
+
+  if (executedActions.length > 0) {
+    const insertIntent = db.prepare(
+      `INSERT INTO recognized_intents (conversation_id, message_id, intent_type, entities_json, confidence, created_at)
+       VALUES (?, ?, ?, ?, 1.0, ?)`
+    );
+    for (const act of executedActions) {
+      insertIntent.run(
+        conversationId,
+        assistantMessageId,
+        act.actionType,
+        JSON.stringify(act.editableFields),
+        now
+      );
+    }
+  }
+
+  const confirmationText = buildConfirmedReplyText({
+    executedActions,
+    defaultCurrency,
+    geminiReply: params.replyText || '',
+    language: activeLanguage,
+  });
+
+  db.prepare(`UPDATE messages SET raw_text = ?, actions_json = ? WHERE id = ?`).run(
+    confirmationText,
+    JSON.stringify(executedActions),
+    assistantMessageId
+  );
+
+  appendConversationContextCache(conversationId, [
+    ...(params.userText?.trim()
+      ? [{ role: 'user', raw_text: params.userText.trim(), actions_json: '[]' }]
+      : []),
+    {
+      role: 'assistant',
+      raw_text: confirmationText,
+      actions_json: JSON.stringify(executedActions),
+    },
+  ]);
+
+  return {
+    conversationId,
+    assistantMessageId,
+    executedActions,
+    confirmationText,
+  };
 }

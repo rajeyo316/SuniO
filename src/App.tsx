@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from './lib/api';
 import { ExpensesView } from './components/ExpensesView';
 import { GroceryView } from './components/GroceryView';
+import { HelloLoader } from './components/HelloLoader';
 import { HomeAssistant } from './components/HomeAssistant';
 import { HomeView } from './components/HomeView';
 import { InboxView } from './components/InboxView';
@@ -37,6 +38,7 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 export default function App() {
+  const [showHelloLoader, setShowHelloLoader] = useState(true);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('home');
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -163,77 +165,128 @@ export default function App() {
     }
   }, [enableWebPush]);
 
-  // Poll due reminders for active browser desktop notification when permission granted
+  // Poll & stream due reminders for active browser desktop notification when permission granted
+  const handleDeliveredDueReminders = useCallback(
+    async (dueReminders: ReminderRecord[]) => {
+      if (!dueReminders || dueReminders.length === 0) return;
+      if (notificationPermission === 'granted') {
+        const reg =
+          'serviceWorker' in navigator
+            ? await navigator.serviceWorker.getRegistration('/sw.js')
+            : undefined;
+
+        for (const rem of dueReminders) {
+          try {
+            if (!pushSubscribed) {
+              if (reg) {
+                await reg.showNotification('AreyO Reminder', {
+                  body: rem.title,
+                  tag: `areyo-reminder-${rem.id}`,
+                  data: { section: 'reminders', targetId: rem.id },
+                });
+              } else {
+                const notif = new Notification('AreyO Reminder', {
+                  body: rem.title,
+                  tag: `areyo-reminder-${rem.id}`,
+                });
+                notif.onclick = () => {
+                  window.focus();
+                  setActiveSection('reminders');
+                  setHighlightId(rem.id);
+                };
+              }
+            }
+            await api.ackNotification({ reminderId: rem.id, delivered: true }).catch(() => {});
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : 'Browser notification failed.';
+            await api
+              .ackNotification({ reminderId: rem.id, delivered: false, error: msg })
+              .catch(() => {});
+          }
+        }
+      } else {
+        const reason =
+          notificationPermission === 'denied'
+            ? 'Browser notifications blocked by user.'
+            : notificationPermission === 'unsupported'
+            ? 'Browser notifications unsupported.'
+            : 'Browser notification permission not granted yet.';
+        for (const rem of dueReminders) {
+          await api
+            .ackNotification({ reminderId: rem.id, delivered: false, error: reason })
+            .catch(() => {});
+        }
+      }
+      const [updatedRem, updatedInbox] = await Promise.all([
+        api.listReminders(),
+        api.listInbox(),
+      ]);
+      setReminders(updatedRem);
+      setInboxData(updatedInbox);
+    },
+    [notificationPermission, pushSubscribed]
+  );
+
   useEffect(() => {
     const checkDue = async () => {
       try {
         const { dueReminders } = await api.checkDueReminders();
         if (dueReminders.length > 0) {
-          if (notificationPermission === 'granted') {
-            const reg =
-              'serviceWorker' in navigator
-                ? await navigator.serviceWorker.getRegistration('/sw.js')
-                : undefined;
-
-            for (const rem of dueReminders) {
-              try {
-                if (!pushSubscribed) {
-                  if (reg) {
-                    await reg.showNotification('AreyO Reminder', {
-                      body: rem.title,
-                      tag: `areyo-reminder-${rem.id}`,
-                      data: { section: 'reminders', targetId: rem.id },
-                    });
-                  } else {
-                    const notif = new Notification('AreyO Reminder', {
-                      body: rem.title,
-                      tag: `areyo-reminder-${rem.id}`,
-                    });
-                    notif.onclick = () => {
-                      window.focus();
-                      setActiveSection('reminders');
-                      setHighlightId(rem.id);
-                    };
-                  }
-                }
-                await api.ackNotification({ reminderId: rem.id, delivered: true }).catch(() => {});
-              } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : 'Browser notification failed.';
-                await api
-                  .ackNotification({ reminderId: rem.id, delivered: false, error: msg })
-                  .catch(() => {});
-              }
-            }
-          } else {
-            const reason =
-              notificationPermission === 'denied'
-                ? 'Browser notifications blocked by user.'
-                : notificationPermission === 'unsupported'
-                ? 'Browser notifications unsupported.'
-                : 'Browser notification permission not granted yet.';
-            for (const rem of dueReminders) {
-              await api
-                .ackNotification({ reminderId: rem.id, delivered: false, error: reason })
-                .catch(() => {});
-            }
-          }
-          const [updatedRem, updatedInbox] = await Promise.all([
-            api.listReminders(),
-            api.listInbox(),
-          ]);
-          setReminders(updatedRem);
-          setInboxData(updatedInbox);
+          await handleDeliveredDueReminders(dueReminders);
         }
       } catch {
         // ignore transient polling failure
       }
     };
 
+    void checkDue();
     const interval = setInterval(() => {
       void checkDue();
     }, 15000);
-    return () => clearInterval(interval);
-  }, [notificationPermission, pushSubscribed]);
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const connectEventsWs = () => {
+      if (disposed || typeof window === 'undefined') return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data as string) as {
+            type?: string;
+            reminders?: ReminderRecord[];
+          };
+          if (msg.type === 'reminder_due' && Array.isArray(msg.reminders)) {
+            void handleDeliveredDueReminders(msg.reminders);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (!disposed) {
+          reconnectTimer = setTimeout(connectEventsWs, 4000);
+        }
+      };
+    };
+
+    connectEventsWs();
+
+    return () => {
+      disposed = true;
+      clearInterval(interval);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [handleDeliveredDueReminders]);
 
   const handleSelectSection = (section: WorkspaceSection, targetHighlightId?: number) => {
     setActiveSection(section);
@@ -302,6 +355,7 @@ export default function App() {
     name?: string;
     language?: AppLanguage;
     currency?: string;
+    timezone?: string;
   }) => {
     const updated = await api.updateProfile(payload);
     setProfile(updated);
@@ -310,6 +364,7 @@ export default function App() {
 
   return (
     <div className="min-h-[100dvh] bg-[#000000] text-white">
+      {showHelloLoader && <HelloLoader onComplete={() => setShowHelloLoader(false)} />}
       {/* Mobile Top Bar */}
       <header className="md:hidden h-14 px-4 border-b border-[#1f1f1f] bg-[#000000] flex items-center justify-between sticky top-0 z-30">
         <button
@@ -334,7 +389,6 @@ export default function App() {
         activeConversationId={activeConversationId}
         onSelectConversation={(id) => void handleSelectConversation(id)}
         onDeleteConversation={(id) => void handleDeleteConversation(id)}
-        inboxUnreadCount={inboxData.unreadCount}
         profile={profile}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
@@ -357,6 +411,8 @@ export default function App() {
             moneyLentPendingTotal={moneyLentData.pendingTotal}
             moneyLentItems={moneyLentData.items}
             thoughts={thoughts}
+            inboxItems={inboxData.items}
+            inboxUnreadCount={inboxData.unreadCount}
             onNavigateSection={handleSelectSection}
           />
         )}

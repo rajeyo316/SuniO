@@ -42,7 +42,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getProfile: () => requestJson<UserProfile>('/api/profile'),
-  updateProfile: (payload: { name?: string; language?: AppLanguage; currency?: string }) =>
+  updateProfile: (payload: {
+    name?: string;
+    language?: AppLanguage;
+    currency?: string;
+    timezone?: string;
+  }) =>
     requestJson<UserProfile>('/api/profile', {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -184,12 +189,26 @@ export const api = {
     requestJson<ReminderRecord[]>(`/api/reminders/${id}`, { method: 'DELETE' }),
 
   listGroceries: () => requestJson<GroceryRecord[]>('/api/grocery'),
-  addGrocery: (payload: { item: string; quantity?: string }) =>
+  addGrocery: (payload: {
+    item: string;
+    quantity?: string;
+    needed_date?: string;
+    category?: string;
+  }) =>
     requestJson<GroceryRecord[]>('/api/grocery', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateGrocery: (id: number, payload: { completed?: boolean; item?: string; quantity?: string }) =>
+  updateGrocery: (
+    id: number,
+    payload: {
+      completed?: boolean;
+      item?: string;
+      quantity?: string;
+      needed_date?: string;
+      category?: string;
+    }
+  ) =>
     requestJson<GroceryRecord[]>(`/api/grocery/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),

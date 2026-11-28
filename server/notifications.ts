@@ -13,6 +13,30 @@ let activeVapidPublicKey = ENV_VAPID_PUBLIC_KEY;
 let activeVapidPrivateKey = ENV_VAPID_PRIVATE_KEY;
 let vapidInitialized = false;
 let inFlightDueRun: Promise<ReminderRecord[]> | null = null;
+const dueListeners = new Set<(reminders: ReminderRecord[]) => void>();
+
+export function onDueReminderBroadcast(listener: (reminders: ReminderRecord[]) => void): () => void {
+  dueListeners.add(listener);
+  return () => {
+    dueListeners.delete(listener);
+  };
+}
+
+export function getPendingBrowserAlerts(): ReminderRecord[] {
+  const cutoffIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  return db
+    .prepare(
+      `SELECT DISTINCT r.*
+       FROM reminders r
+       JOIN notification_schedules ns ON ns.reminder_id = r.id
+       WHERE r.status = 'upcoming'
+         AND r.notified_at IS NOT NULL
+         AND datetime(r.notified_at) >= datetime(?)
+         AND ns.status IN ('pending_browser_permission', 'failed')
+       ORDER BY r.due_at ASC`
+    )
+    .all(cutoffIso) as ReminderRecord[];
+}
 
 function ensureVapidKeys(): boolean {
   if (vapidInitialized) {
@@ -340,6 +364,14 @@ async function runProcessDueReminders(): Promise<ReminderRecord[]> {
       relatedId: reminder.id,
       deliveryStatus: finalStatus,
     });
+  }
+
+  for (const listener of dueListeners) {
+    try {
+      listener(claimedReminders);
+    } catch (err) {
+      console.error('[AreyO Notifications] Due listener error:', err);
+    }
   }
 
   return claimedReminders;

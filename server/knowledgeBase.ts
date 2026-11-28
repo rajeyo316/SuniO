@@ -1,13 +1,69 @@
 import Database from 'better-sqlite3';
+import fs from 'fs';
 import path from 'path';
 import type { AppLanguage } from '../src/types.ts';
 
 const KB_PATH =
-  process.env.AREYO_KNOWLEDGE_DB_PATH ||
-  path.resolve(process.cwd(), 'areyo_intent_knowledge.db');
+  process.env.AREYO_KNOWLEDGE_DB_PATH?.trim() ||
+  path.resolve(process.cwd(), 'areyo_intent_knowledge_v2.db');
 
 export const knowledgeDb = new Database(KB_PATH);
 knowledgeDb.pragma('journal_mode = WAL');
+
+let cachedV2SystemPrompt: string | null = null;
+let cachedV2OutputSchema: Record<string, unknown> | null = null;
+let cachedV2MultiActionExamples: Array<{
+  utterance: string;
+  language: string;
+  expected: Record<string, unknown>;
+}> | null = null;
+
+export function getV2ParserSystemPrompt(): string {
+  if (cachedV2SystemPrompt !== null) return cachedV2SystemPrompt;
+  const p = path.resolve(process.cwd(), 'server/v2/AREYO_V2_PARSER_SYSTEM_PROMPT.txt');
+  cachedV2SystemPrompt = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+  return cachedV2SystemPrompt;
+}
+
+export function getV2OutputSchema(): Record<string, unknown> {
+  if (cachedV2OutputSchema !== null) return cachedV2OutputSchema;
+  const p = path.resolve(process.cwd(), 'server/v2/areyo_intent_output.schema.json');
+  cachedV2OutputSchema = fs.existsSync(p)
+    ? (JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>)
+    : {};
+  return cachedV2OutputSchema;
+}
+
+export function getV2MultiActionExamples(): Array<{
+  utterance: string;
+  language: string;
+  expected: Record<string, unknown>;
+}> {
+  if (cachedV2MultiActionExamples !== null) return cachedV2MultiActionExamples;
+  const p = path.resolve(process.cwd(), 'server/v2/areyo_v2_multi_action_examples.jsonl');
+  if (!fs.existsSync(p)) {
+    cachedV2MultiActionExamples = [];
+    return cachedV2MultiActionExamples;
+  }
+  const lines = fs
+    .readFileSync(p, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const parsed: Array<{ utterance: string; language: string; expected: Record<string, unknown> }> =
+    [];
+  for (const line of lines) {
+    try {
+      parsed.push(
+        JSON.parse(line) as { utterance: string; language: string; expected: Record<string, unknown> }
+      );
+    } catch {
+      // ignore malformed line
+    }
+  }
+  cachedV2MultiActionExamples = parsed;
+  return cachedV2MultiActionExamples;
+}
 
 export interface IntentDefinitionRow {
   intent_name: string;
@@ -65,6 +121,11 @@ export interface RetrievedKnowledgeContext {
   numberNormalizedText: string;
   matchedLexicon: LexiconEntryRow[];
   matchedExamples: SpeechExampleRow[];
+  matchedMultiActionExamples: Array<{
+    utterance: string;
+    language: string;
+    expected: Record<string, unknown>;
+  }>;
   matchedIntents: IntentDefinitionRow[];
   matchedCorrections: CorrectionPatternRow[];
   ambiguityRules: AmbiguityRuleRow[];
@@ -1061,6 +1122,153 @@ function seedKnowledgeBaseIfNeeded(): void {
       }
     })();
   }
+
+  // Incremental seed additions for grocery aliases & Indian household staples across 6 languages
+  const EXTRA_VOCAB_TUPLES: LexSeedTuple[] = [
+    ['matar', 'Hinglish', 'grocery_alias', 'Peas', 'grocery', 'Groceries', 10],
+    ['hare matar', 'Hinglish', 'grocery_alias', 'Peas', 'grocery', 'Groceries', 9],
+    ['मटर', 'Hindi', 'grocery_alias', 'Peas', 'grocery', 'Groceries', 10],
+    ['মটরশুঁটি', 'Bengali', 'grocery_alias', 'Peas', 'grocery', 'Groceries', 9],
+    ['బఠానీ', 'Telugu', 'grocery_alias', 'Peas', 'grocery', 'Groceries', 9],
+    ['ಬಟಾಣಿ', 'Kannada', 'grocery_alias', 'Peas', 'grocery', 'Groceries', 9],
+    ['garam masala', 'Hinglish', 'grocery_alias', 'Garam masala', 'grocery', 'Groceries', 10],
+    ['गरम मसाला', 'Hindi', 'grocery_alias', 'Garam masala', 'grocery', 'Groceries', 10],
+    ['গরম মশলা', 'Bengali', 'grocery_alias', 'Garam masala', 'grocery', 'Groceries', 9],
+    ['గరం మసాలా', 'Telugu', 'grocery_alias', 'Garam masala', 'grocery', 'Groceries', 9],
+    ['ಗರಂ ಮಸಾಲಾ', 'Kannada', 'grocery_alias', 'Garam masala', 'grocery', 'Groceries', 9],
+    ['dhaniya', 'Hinglish', 'grocery_alias', 'Coriander', 'grocery', 'Groceries', 9],
+    ['dhania', 'Hinglish', 'grocery_alias', 'Coriander', 'grocery', 'Groceries', 9],
+    ['haldi', 'Hinglish', 'grocery_alias', 'Turmeric', 'grocery', 'Groceries', 9],
+    ['jeera', 'Hinglish', 'grocery_alias', 'Cumin', 'grocery', 'Groceries', 9],
+    ['adrak', 'Hinglish', 'grocery_alias', 'Ginger', 'grocery', 'Groceries', 9],
+    ['lahsun', 'Hinglish', 'grocery_alias', 'Garlic', 'grocery', 'Groceries', 9],
+    ['gajar', 'Hinglish', 'grocery_alias', 'Carrots', 'grocery', 'Groceries', 9],
+    ['shimla mirch', 'Hinglish', 'grocery_alias', 'Capsicum', 'grocery', 'Groceries', 9],
+    ['bhindi', 'Hinglish', 'grocery_alias', 'Okra', 'grocery', 'Groceries', 9],
+    ['baingan', 'Hinglish', 'grocery_alias', 'Eggplant', 'grocery', 'Groceries', 9],
+    ['palak', 'Hinglish', 'grocery_alias', 'Spinach', 'grocery', 'Groceries', 9],
+    ['gobhi', 'Hinglish', 'grocery_alias', 'Cauliflower', 'grocery', 'Groceries', 9],
+    ['poha', 'Hinglish', 'grocery_alias', 'Poha', 'grocery', 'Groceries', 8],
+    ['suji', 'Hinglish', 'grocery_alias', 'Semolina', 'grocery', 'Groceries', 8],
+    ['besan', 'Hinglish', 'grocery_alias', 'Gram flour', 'grocery', 'Groceries', 8],
+    ['chana', 'Hinglish', 'grocery_alias', 'Chickpeas', 'grocery', 'Groceries', 8],
+    ['rajma', 'Hinglish', 'grocery_alias', 'Kidney beans', 'grocery', 'Groceries', 8],
+    ['kela', 'Hinglish', 'grocery_alias', 'Bananas', 'grocery', 'Groceries', 9],
+    ['seb', 'Hinglish', 'grocery_alias', 'Apples', 'grocery', 'Groceries', 9],
+    ['dahi', 'Hinglish', 'grocery_alias', 'Curd', 'grocery', 'Groceries', 9],
+    ['makhan', 'Hinglish', 'grocery_alias', 'Butter', 'grocery', 'Groceries', 9],
+    ['cheeni', 'Hinglish', 'grocery_alias', 'Sugar', 'grocery', 'Groceries', 9],
+    ['namak', 'Hinglish', 'grocery_alias', 'Salt', 'grocery', 'Groceries', 9],
+    ['chai patti', 'Hinglish', 'grocery_alias', 'Tea leaves', 'grocery', 'Groceries', 9],
+    ['mirch', 'Hinglish', 'grocery_alias', 'Chillies', 'grocery', 'Groceries', 8],
+    ['nimbu', 'Hinglish', 'grocery_alias', 'Lemons', 'grocery', 'Groceries', 9],
+    ['chocolate', 'English', 'grocery_alias', 'Chocolate', 'grocery', 'Groceries', 10],
+    ['chocolates', 'English', 'grocery_alias', 'Chocolate', 'grocery', 'Groceries', 9],
+    ['coffee', 'English', 'category_alias', 'Coffee', 'expenses', 'Food & Dining', 9],
+    ['chai', 'Hinglish', 'category_alias', 'Tea', 'expenses', 'Food & Dining', 9],
+    ['bread', 'English', 'grocery_alias', 'Bread', 'grocery', 'Groceries', 9],
+    ['eggs', 'English', 'grocery_alias', 'Eggs', 'grocery', 'Groceries', 9],
+    ['ande', 'Hinglish', 'grocery_alias', 'Eggs', 'grocery', 'Groceries', 9],
+    ['li', 'Hinglish', 'intent_cue', 'expense_add', 'expenses', '', 9],
+    ['lena hai', 'Hinglish', 'intent_cue', 'grocery_add', 'grocery', '', 10],
+    ['leni hai', 'Hinglish', 'intent_cue', 'grocery_add', 'grocery', '', 9],
+    ['lene hain', 'Hinglish', 'intent_cue', 'grocery_add', 'grocery', '', 9],
+    ['list se hatao', 'Hinglish', 'intent_cue', 'grocery_remove', 'grocery', '', 10],
+    ['list se tick', 'Hinglish', 'intent_cue', 'grocery_complete', 'grocery', '', 10],
+    ['paav', 'Hinglish', 'slang', '0.25', 'grocery', '', 9],
+    ['dedh', 'Hinglish', 'slang', '1.5', 'grocery', '', 9],
+    ['dhai', 'Hinglish', 'slang', '2.5', 'grocery', '', 9],
+    ['sava', 'Hinglish', 'slang', '1.25', 'grocery', '', 8],
+    ['khoroch', 'Bengali', 'intent_cue', 'expense_add', 'expenses', '', 9],
+    ['kharchu', 'Telugu', 'intent_cue', 'expense_add', 'expenses', '', 9],
+    ['kharchu', 'Kannada', 'intent_cue', 'expense_add', 'expenses', '', 9],
+  ];
+
+  const insertExtraLex = knowledgeDb.prepare(
+    `INSERT OR IGNORE INTO vocabulary_lexicon
+     (normalized_term, raw_term, language, entry_type, canonical_value, target_section, preferred_category, frequency_weight)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const insertExtraLexFts = knowledgeDb.prepare(
+    `INSERT INTO vocabulary_lexicon_fts (lex_id, normalized_term, raw_term, language, canonical_value, preferred_category)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  );
+
+  knowledgeDb.transaction(() => {
+    for (const [rawTerm, lang, entryType, canonical, targetSec, prefCat, weight] of EXTRA_VOCAB_TUPLES) {
+      const norm = normalizeTextForLookup(rawTerm);
+      const info = insertExtraLex.run(
+        norm,
+        rawTerm,
+        lang,
+        entryType,
+        canonical,
+        targetSec,
+        prefCat,
+        weight
+      );
+      if (info.changes > 0) {
+        insertExtraLexFts.run(
+          Number(info.lastInsertRowid),
+          norm,
+          rawTerm,
+          lang,
+          canonical,
+          prefCat
+        );
+      }
+    }
+  })();
+
+  // Seed v2 schema multi-action examples & segmentation cues
+  const v2Examples = getV2MultiActionExamples();
+  if (v2Examples.length > 0) {
+    const insertMulti = knowledgeDb.prepare(
+      `INSERT OR IGNORE INTO multi_action_examples (utterance, normalized_utterance, language, expected_json)
+       VALUES (?, ?, ?, ?)`
+    );
+    const insertMultiEx = knowledgeDb.prepare(
+      `INSERT OR IGNORE INTO speech_examples (language, phrase, normalized_phrase, intent_summary, intent_tags, is_mixed)
+       VALUES (?, ?, ?, ?, ?, 1)`
+    );
+    const insertMultiExFts = knowledgeDb.prepare(
+      `INSERT INTO speech_examples_fts (example_id, language, normalized_phrase, intent_summary, intent_tags)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+    knowledgeDb.transaction(() => {
+      for (const ex of v2Examples) {
+        const norm = normalizeTextForLookup(ex.utterance);
+        insertMulti.run(ex.utterance, norm, ex.language, JSON.stringify(ex.expected));
+        const acts = Array.isArray((ex.expected as { actions?: unknown[] }).actions)
+          ? ((ex.expected as { actions: Array<{ intent?: string }> }).actions)
+          : [];
+        const tags = [...new Set(acts.map((a) => a.intent || '').filter(Boolean))].join(',');
+        const summary = JSON.stringify(acts).slice(0, 320);
+        const info = insertMultiEx.run(
+          ex.language === 'hi-Latn' ? 'Hinglish' : ex.language,
+          ex.utterance,
+          norm,
+          summary,
+          tags
+        );
+        if (info.changes > 0) {
+          insertMultiExFts.run(
+            Number(info.lastInsertRowid),
+            ex.language === 'hi-Latn' ? 'Hinglish' : ex.language,
+            norm,
+            summary,
+            tags
+          );
+        }
+      }
+    })();
+  }
+
+  knowledgeDb
+    .prepare(
+      `INSERT OR REPLACE INTO kb_metadata (key, value) VALUES ('version', '2.0.0'), ('segmentation_first', 'true')`
+    )
+    .run();
 }
 
 function hydrateInMemoryCaches(): void {
@@ -1196,6 +1404,19 @@ export function initKnowledgeBase(): void {
       condition_summary TEXT NOT NULL,
       action_policy TEXT NOT NULL,
       example_prompt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS multi_action_examples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      utterance TEXT NOT NULL UNIQUE,
+      normalized_utterance TEXT NOT NULL,
+      language TEXT NOT NULL,
+      expected_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_metadata (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
     );
   `);
 
@@ -1374,11 +1595,19 @@ export function retrieveKnowledgeContext(
     }
   }
 
+  const multiExamples = getV2MultiActionExamples()
+    .filter((ex) => {
+      const exTokens = normalizeTextForLookup(ex.utterance).split(/\s+/);
+      return tokens.some((t) => t.length >= 3 && exTokens.includes(t));
+    })
+    .slice(0, 3);
+
   return {
     normalizedText,
     numberNormalizedText: replacedTokens.join(' '),
     matchedLexicon: matchedLexicon.slice(0, 14),
     matchedExamples: [...exampleMap.values()],
+    matchedMultiActionExamples: multiExamples.length > 0 ? multiExamples : getV2MultiActionExamples().slice(0, 2),
     matchedIntents: [...relevantIntents].slice(0, 19),
     matchedCorrections,
     ambiguityRules: ambiguityRuleCache,
@@ -1390,10 +1619,12 @@ export function retrieveKnowledgeContext(
 }
 
 export function getKnowledgeBaseStats(): {
+  version: string;
   dbPath: string;
   intentCount: number;
   vocabularyCount: number;
   examplesCount: number;
+  multiActionExamplesCount: number;
   numberWordsCount: number;
   correctionPatternsCount: number;
   ambiguityRulesCount: number;
@@ -1405,13 +1636,54 @@ export function getKnowledgeBaseStats(): {
       ?.count || 0;
 
   return {
+    version: '2.0.0',
     dbPath: KB_PATH,
     intentCount: countTable('intent_definitions'),
     vocabularyCount: countTable('vocabulary_lexicon'),
     examplesCount: countTable('speech_examples'),
+    multiActionExamplesCount: countTable('multi_action_examples'),
     numberWordsCount: countTable('number_words'),
     correctionPatternsCount: countTable('correction_patterns'),
     ambiguityRulesCount: countTable('ambiguity_rules'),
     cachedFrequentTerms: frequentLexiconCache.length,
   };
+}
+
+export function lookupCanonicalGrocery(term: string): { item: string; category: string } | null {
+  initKnowledgeBase();
+  const norm = normalizeTextForLookup(term);
+  if (!norm) return null;
+  const hits = lexiconExactCache.get(norm);
+  if (hits) {
+    const groceryHit = hits.find(
+      (h) => h.entry_type === 'grocery_alias' || h.target_section === 'grocery'
+    );
+    if (groceryHit) {
+      return {
+        item: groceryHit.canonical_value,
+        category: groceryHit.preferred_category || 'Groceries',
+      };
+    }
+  }
+  return null;
+}
+
+export function lookupLexiconCategory(term: string): string | null {
+  initKnowledgeBase();
+  const norm = normalizeTextForLookup(term);
+  if (!norm) return null;
+  const hits = lexiconExactCache.get(norm);
+  if (hits) {
+    const withCat = hits.find((h) => Boolean(h.preferred_category));
+    if (withCat) return withCat.preferred_category;
+  }
+  const tokens = norm.split(/\s+/);
+  for (const tok of tokens) {
+    const tokHits = lexiconExactCache.get(tok);
+    if (tokHits) {
+      const withCat = tokHits.find((h) => Boolean(h.preferred_category));
+      if (withCat) return withCat.preferred_category;
+    }
+  }
+  return null;
 }

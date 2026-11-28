@@ -3,7 +3,6 @@ import {
   Bell,
   HandCoins,
   Home,
-  Inbox,
   Lightbulb,
   MessageSquare,
   MessageSquarePlus,
@@ -29,7 +28,6 @@ interface SidebarProps {
   activeConversationId: number | null;
   onSelectConversation: (id: number) => void;
   onDeleteConversation: (id: number) => void;
-  inboxUnreadCount: number;
   profile: UserProfile | null;
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -47,7 +45,6 @@ const SCROLLABLE_NAV_ITEMS: Array<{
   { id: 'grocery', label: 'Grocery', icon: ShoppingBasket },
   { id: 'money_lent', label: 'Money Lent', icon: HandCoins },
   { id: 'thoughts', label: 'Thoughts', icon: Lightbulb },
-  { id: 'inbox', label: 'Inbox', icon: Inbox },
 ];
 
 export function Sidebar({
@@ -58,7 +55,6 @@ export function Sidebar({
   activeConversationId,
   onSelectConversation,
   onDeleteConversation,
-  inboxUnreadCount,
   profile,
   collapsed,
   onToggleCollapse,
@@ -77,7 +73,6 @@ export function Sidebar({
     isCompact: boolean
   ) => {
     const isActive = activeSection === id;
-    const badgeCount = id === 'inbox' ? inboxUnreadCount : 0;
     return (
       <button
         key={id}
@@ -98,20 +93,9 @@ export function Sidebar({
               isActive ? 'text-[#2F6BFF]' : 'text-current group-hover:text-white'
             }`}
           />
-          {isCompact && badgeCount > 0 && (
-            <span
-              aria-label={`${badgeCount} unread`}
-              className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-[#2F6BFF]"
-            />
-          )}
         </div>
         {!isCompact && (
           <span className="flex-1 text-left text-[13.5px] font-medium truncate">{label}</span>
-        )}
-        {!isCompact && badgeCount > 0 && (
-          <span className="text-[11.5px] font-medium text-[#87CEFA] tabular-nums">
-            {badgeCount > 99 ? '99+' : badgeCount}
-          </span>
         )}
         {isActive && (
           <span

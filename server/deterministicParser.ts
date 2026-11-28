@@ -1,0 +1,1966 @@
+import {
+  lookupCanonicalGrocery,
+  lookupLexiconCategory,
+  type RetrievedKnowledgeContext,
+} from './knowledgeBase.ts';
+import {
+  formatPaiseAmount,
+  parseLiveUtteranceDeterministically,
+} from '../src/lib/liveCalculator.ts';
+import type { AppLanguage } from '../src/types.ts';
+
+export type AreyoV2Intent =
+  | 'record_expense'
+  | 'create_reminder'
+  | 'add_grocery_item'
+  | 'remove_grocery_item'
+  | 'complete_grocery_item'
+  | 'lend_money'
+  | 'record_repayment'
+  | 'save_thought'
+  | 'calculate'
+  | 'query_expenses'
+  | 'query_reminders'
+  | 'query_grocery'
+  | 'query_lent_money'
+  | 'update_expense'
+  | 'delete_expense'
+  | 'complete_reminder'
+  | 'undo_last_action'
+  | 'general_chat'
+  | 'unknown_or_clarify';
+
+export type AreyoV2Category =
+  | 'Groceries'
+  | 'Food'
+  | 'Shopping'
+  | 'Travel'
+  | 'Bills'
+  | 'Education'
+  | 'Health'
+  | 'Other';
+
+export interface AreyoV2ActionEntities {
+  item_name?: string | null;
+  canonical_item?: string | null;
+  amount_paise?: number | null;
+  currency?: string | null;
+  category?: AreyoV2Category | null;
+  quantity?: number | null;
+  unit?: string | null;
+  needed_on_local_date?: string | null;
+  title?: string | null;
+  due_at_local?: string | null;
+  relative_minutes?: number | null;
+  person?: string | null;
+  content?: string | null;
+  expression?: string | null;
+  target_record_id?: string | null;
+  correction_of_action_index?: number | null;
+}
+
+export interface AreyoV2Action {
+  intent: AreyoV2Intent;
+  entities: AreyoV2ActionEntities;
+  source_span: string;
+  confidence: number;
+  needs_clarification: boolean;
+  clarification_question?: string | null;
+}
+
+export interface AreyoV2ParserOutput {
+  actions: AreyoV2Action[];
+  needs_clarification: boolean;
+  clarification_question: string | null;
+}
+
+export interface DeterministicOperation {
+  type:
+    | 'expense_add'
+    | 'expense_update'
+    | 'expense_delete'
+    | 'reminder_add'
+    | 'reminder_complete'
+    | 'reminder_update'
+    | 'reminder_delete'
+    | 'grocery_add'
+    | 'grocery_remove'
+    | 'grocery_complete'
+    | 'grocery_update'
+    | 'money_lent_add'
+    | 'money_lent_repaid'
+    | 'money_lent_update'
+    | 'money_lent_delete'
+    | 'thought_add'
+    | 'thought_update'
+    | 'thought_delete';
+  targetId?: number;
+  matchQuery?: string;
+  item?: string;
+  canonicalItem?: string;
+  amount?: number;
+  amountPaise?: number;
+  unitPrice?: number;
+  unitQuantity?: number;
+  quantityValue?: number;
+  unit?: string;
+  currency?: string;
+  category?: string;
+  date?: string;
+  expense_time?: string;
+  title?: string;
+  due_at?: string;
+  quantity?: string;
+  needed_date?: string;
+  person?: string;
+  content?: string;
+  topic?: string;
+  notes?: string;
+}
+
+export interface DeterministicParseResult {
+  ruleLabel: string;
+  transcript: string;
+  reasoning: string;
+  needsClarification: boolean;
+  clarificationQuestion: string;
+  replyText: string;
+  conversationTitle: string;
+  operations: DeterministicOperation[];
+  v2Output: AreyoV2ParserOutput;
+  mathEquation?: string | null;
+}
+
+export interface RecentConversationActionHint {
+  id: number;
+  section: 'expenses' | 'reminders' | 'grocery' | 'money_lent' | 'thoughts';
+  label: string;
+  amountPaise?: number;
+  date?: string;
+}
+
+const DEFAULT_INDIAN_TIMEZONE = 'Asia/Kolkata';
+
+const CANONICAL_ITEM_MAP: Record<
+  string,
+  { display: string; canonical: string; category: AreyoV2Category }
+> = {
+  aloo: { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  alu: { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  potato: { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  potatoes: { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  'आलू': { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  'আলু': { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  'బంగాళాదుంప': { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  'ಆಲೂಗಡ್ಡೆ': { display: 'Potato', canonical: 'potato', category: 'Groceries' },
+  matar: { display: 'Peas', canonical: 'peas', category: 'Groceries' },
+  peas: { display: 'Peas', canonical: 'peas', category: 'Groceries' },
+  'मटर': { display: 'Peas', canonical: 'peas', category: 'Groceries' },
+  'মটরশুঁটি': { display: 'Peas', canonical: 'peas', category: 'Groceries' },
+  'బఠానీ': { display: 'Peas', canonical: 'peas', category: 'Groceries' },
+  'ಬಟಾಣಿ': { display: 'Peas', canonical: 'peas', category: 'Groceries' },
+  tamatar: { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  tomato: { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  tomatoes: { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  'टमाटर': { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  'টমেটো': { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  'టమాటా': { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  'ಟೊಮೆಟೊ': { display: 'Tomato', canonical: 'tomato', category: 'Groceries' },
+  pyaaz: { display: 'Onion', canonical: 'onion', category: 'Groceries' },
+  pyaz: { display: 'Onion', canonical: 'onion', category: 'Groceries' },
+  kanda: { display: 'Onion', canonical: 'onion', category: 'Groceries' },
+  onion: { display: 'Onion', canonical: 'onion', category: 'Groceries' },
+  onions: { display: 'Onion', canonical: 'onion', category: 'Groceries' },
+  'प्याज': { display: 'Onion', canonical: 'onion', category: 'Groceries' },
+  doodh: { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  dudh: { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  milk: { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  'दूध': { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  'দুধ': { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  'పాలు': { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  'ಹಾಲು': { display: 'Milk', canonical: 'milk', category: 'Groceries' },
+  chocolate: { display: 'Chocolate', canonical: 'chocolate', category: 'Groceries' },
+  chocolates: { display: 'Chocolate', canonical: 'chocolate', category: 'Groceries' },
+  'चॉकलेट': { display: 'Chocolate', canonical: 'chocolate', category: 'Groceries' },
+  bread: { display: 'Bread', canonical: 'bread', category: 'Groceries' },
+  'ब्रेड': { display: 'Bread', canonical: 'bread', category: 'Groceries' },
+  'রুটি': { display: 'Bread', canonical: 'bread', category: 'Groceries' },
+  'బ్రెడ్': { display: 'Bread', canonical: 'bread', category: 'Groceries' },
+  'ಬ್ರೆಡ್': { display: 'Bread', canonical: 'bread', category: 'Groceries' },
+  ande: { display: 'Eggs', canonical: 'eggs', category: 'Groceries' },
+  eggs: { display: 'Eggs', canonical: 'eggs', category: 'Groceries' },
+  egg: { display: 'Eggs', canonical: 'eggs', category: 'Groceries' },
+  chawal: { display: 'Rice', canonical: 'rice', category: 'Groceries' },
+  rice: { display: 'Rice', canonical: 'rice', category: 'Groceries' },
+  atta: { display: 'Wheat flour', canonical: 'wheat flour', category: 'Groceries' },
+  aata: { display: 'Wheat flour', canonical: 'wheat flour', category: 'Groceries' },
+  cheeni: { display: 'Sugar', canonical: 'sugar', category: 'Groceries' },
+  chini: { display: 'Sugar', canonical: 'sugar', category: 'Groceries' },
+  sugar: { display: 'Sugar', canonical: 'sugar', category: 'Groceries' },
+  namak: { display: 'Salt', canonical: 'salt', category: 'Groceries' },
+  salt: { display: 'Salt', canonical: 'salt', category: 'Groceries' },
+  tel: { display: 'Cooking oil', canonical: 'cooking oil', category: 'Groceries' },
+  oil: { display: 'Cooking oil', canonical: 'cooking oil', category: 'Groceries' },
+  ghee: { display: 'Ghee', canonical: 'ghee', category: 'Groceries' },
+  butter: { display: 'Butter', canonical: 'butter', category: 'Groceries' },
+  makhan: { display: 'Butter', canonical: 'butter', category: 'Groceries' },
+  paneer: { display: 'Paneer', canonical: 'paneer', category: 'Groceries' },
+  dahi: { display: 'Curd', canonical: 'curd', category: 'Groceries' },
+  curd: { display: 'Curd', canonical: 'curd', category: 'Groceries' },
+  'garam masala': { display: 'Garam masala', canonical: 'garam masala', category: 'Groceries' },
+  masala: { display: 'Masala', canonical: 'masala', category: 'Groceries' },
+  dhaniya: { display: 'Coriander', canonical: 'coriander', category: 'Groceries' },
+  dhania: { display: 'Coriander', canonical: 'coriander', category: 'Groceries' },
+  haldi: { display: 'Turmeric', canonical: 'turmeric', category: 'Groceries' },
+  jeera: { display: 'Cumin', canonical: 'cumin', category: 'Groceries' },
+  adrak: { display: 'Ginger', canonical: 'ginger', category: 'Groceries' },
+  lahsun: { display: 'Garlic', canonical: 'garlic', category: 'Groceries' },
+  gobhi: { display: 'Cauliflower', canonical: 'cauliflower', category: 'Groceries' },
+  palak: { display: 'Spinach', canonical: 'spinach', category: 'Groceries' },
+  bhindi: { display: 'Okra', canonical: 'okra', category: 'Groceries' },
+  baingan: { display: 'Eggplant', canonical: 'eggplant', category: 'Groceries' },
+  gajar: { display: 'Carrots', canonical: 'carrots', category: 'Groceries' },
+  'shimla mirch': { display: 'Capsicum', canonical: 'capsicum', category: 'Groceries' },
+  mirch: { display: 'Chillies', canonical: 'chillies', category: 'Groceries' },
+  nimbu: { display: 'Lemons', canonical: 'lemons', category: 'Groceries' },
+  kela: { display: 'Bananas', canonical: 'bananas', category: 'Groceries' },
+  seb: { display: 'Apples', canonical: 'apples', category: 'Groceries' },
+  'chai patti': { display: 'Tea leaves', canonical: 'tea leaves', category: 'Groceries' },
+  sabzi: { display: 'Vegetables', canonical: 'vegetables', category: 'Groceries' },
+  sabji: { display: 'Vegetables', canonical: 'vegetables', category: 'Groceries' },
+  chai: { display: 'Tea', canonical: 'tea', category: 'Food' },
+  tea: { display: 'Tea', canonical: 'tea', category: 'Food' },
+  coffee: { display: 'Coffee', canonical: 'coffee', category: 'Food' },
+  kapde: { display: 'Clothes', canonical: 'clothes', category: 'Shopping' },
+  kapda: { display: 'Clothes', canonical: 'clothes', category: 'Shopping' },
+  clothes: { display: 'Clothes', canonical: 'clothes', category: 'Shopping' },
+  dawai: { display: 'Medicine', canonical: 'medicine', category: 'Health' },
+  dava: { display: 'Medicine', canonical: 'medicine', category: 'Health' },
+  medicine: { display: 'Medicine', canonical: 'medicine', category: 'Health' },
+  petrol: { display: 'Petrol', canonical: 'petrol', category: 'Travel' },
+  diesel: { display: 'Diesel', canonical: 'diesel', category: 'Travel' },
+  auto: { display: 'Auto', canonical: 'auto', category: 'Travel' },
+  cab: { display: 'Cab', canonical: 'cab', category: 'Travel' },
+  metro: { display: 'Metro', canonical: 'metro', category: 'Travel' },
+};
+
+const EXPENSE_CATEGORY_MAP: Array<{ re: RegExp; category: AreyoV2Category }> = [
+  {
+    re: /\b(?:petrol|diesel|fuel|auto|cab|taxi|uber|ola|rapido|metro|bus|train|ticket|toll|parking|rickshaw|kiraya)\b/i,
+    category: 'Travel',
+  },
+  {
+    re: /\b(?:chocolate|chocolates|milk|doodh|dudh|bread|egg|eggs|ande|aloo|alu|potato|potatoes|tomato|tomatoes|tamatar|matar|peas|onion|onions|pyaaz|pyaz|sabzi|sabji|grocery|groceries|rice|chawal|atta|aata|sugar|cheeni|salt|namak|oil|ghee|paneer|curd|dahi|butter|fruits?|vegetables?|masala|kirana|चॉकलेट|दूध|আलू|আলু|দুধ|রুটি|পাలు|బ్రెడ్|ಹಾಲು|ಬ್ರೆಡ್)\b/iu,
+    category: 'Groceries',
+  },
+  {
+    re: /\b(?:coffee|chai|tea|snacks?|biscuit|cake|pizza|burger|biryani|lunch|dinner|breakfast|nashta|samosa|momos|juice|water|ice cream|sweet|mithai|restaurant|hotel|zomato|swiggy|khana|food)\b/i,
+    category: 'Food',
+  },
+  {
+    re: /\b(?:medicine|dawai|dava|tablet|doctor|clinic|hospital|pharmacy|chemist|checkup|health)\b/i,
+    category: 'Health',
+  },
+  {
+    re: /\b(?:bill|electricity|bijli|water bill|gas|cylinder|recharge|wifi|internet|broadband|rent|maintenance|mobile)\b/i,
+    category: 'Bills',
+  },
+  {
+    re: /\b(?:book|books|notebook|pen|course|tuition|fees|school|college|exam|assignment)\b/i,
+    category: 'Education',
+  },
+  {
+    re: /\b(?:shirt|shoes|clothes|kapde|kapda|dress|shopping|amazon|flipkart|myntra|bag|watch)\b/i,
+    category: 'Shopping',
+  },
+];
+
+export function normalizeV2Category(rawCategory?: string | null): AreyoV2Category {
+  const lower = (rawCategory || '').trim().toLowerCase();
+  if (!lower) return 'Other';
+  if (lower === 'groceries' || lower === 'grocery') return 'Groceries';
+  if (lower === 'food' || lower === 'food & dining') return 'Food';
+  if (lower === 'shopping') return 'Shopping';
+  if (lower === 'travel' || lower === 'transport') return 'Travel';
+  if (lower === 'bills' || lower === 'utilities') return 'Bills';
+  if (lower === 'education') return 'Education';
+  if (lower === 'health') return 'Health';
+  return 'Other';
+}
+
+export function mapV2CategoryToUiCategory(cat?: string | null): string {
+  const v2 = normalizeV2Category(cat);
+  switch (v2) {
+    case 'Food':
+      return 'Food & Dining';
+    case 'Travel':
+      return 'Transport';
+    case 'Bills':
+      return 'Utilities';
+    case 'Education':
+      return 'Other';
+    default:
+      return v2;
+  }
+}
+
+function inferExpenseCategoryV2(item: string | null, kbCategory?: string | null): AreyoV2Category {
+  if (!item) return 'Other';
+  for (const rule of EXPENSE_CATEGORY_MAP) {
+    if (rule.re.test(item)) return rule.category;
+  }
+  const canonicalHit = CANONICAL_ITEM_MAP[item.trim().toLowerCase()];
+  if (canonicalHit) return canonicalHit.category;
+  const lexCat = lookupLexiconCategory(item);
+  if (lexCat) return normalizeV2Category(lexCat);
+  if (kbCategory) return normalizeV2Category(kbCategory);
+  return 'Other';
+}
+
+function titleCase(str: string): string {
+  const clean = str.trim().replace(/\s+/g, ' ');
+  if (!clean) return '';
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+function normalizeIndicDigits(text: string): string {
+  const ranges: Array<[number, number]> = [
+    [0x0966, 0x096f], // Devanagari
+    [0x09e6, 0x09ef], // Bengali
+    [0x0c66, 0x0c6f], // Telugu
+    [0x0ce6, 0x0cef], // Kannada
+  ];
+  let out = '';
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    let replaced = ch;
+    for (const [start, end] of ranges) {
+      if (code >= start && code <= end) {
+        replaced = String(code - start);
+        break;
+      }
+    }
+    out += replaced;
+  }
+  return out;
+}
+
+export function replaceNumberWords(text: string): string {
+  const withDigits = normalizeIndicDigits(text).replace(
+    /(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)\s*k(?![\p{L}\p{M}\p{N}])/giu,
+    (_, n) => String(Math.round(Number(n) * 1000))
+  );
+  const map: Record<string, string> = {
+    ek: '1',
+    one: '1',
+    do: '2',
+    two: '2',
+    teen: '3',
+    three: '3',
+    char: '4',
+    chaar: '4',
+    four: '4',
+    paanch: '5',
+    panch: '5',
+    five: '5',
+    chhe: '6',
+    che: '6',
+    six: '6',
+    saat: '7',
+    seven: '7',
+    aath: '8',
+    eight: '8',
+    nau: '9',
+    nine: '9',
+    das: '10',
+    ten: '10',
+    gyarah: '11',
+    eleven: '11',
+    barah: '12',
+    twelve: '12',
+    pandrah: '15',
+    fifteen: '15',
+    bees: '20',
+    twenty: '20',
+    pachees: '25',
+    tees: '30',
+    thirty: '30',
+    chalis: '40',
+    pachas: '50',
+    sau: '100',
+    एक: '1',
+    दो: '2',
+    तीन: '3',
+    চার: '4',
+    পাঁচ: '5',
+    দশ: '10',
+    একটা: '1',
+    একটি: '1',
+    ఒక: '1',
+    రెండు: '2',
+    ಒಂದು: '1',
+    ಎರಡು: '2',
+  };
+  return withDigits.replace(
+    /(?<![\p{L}\p{M}\p{N}])([\p{L}\p{M}]+)(?![\p{L}\p{M}\p{N}])/gu,
+    (w) => {
+      const lower = w.toLowerCase();
+      return map[lower] ?? w;
+    }
+  );
+}
+
+export function getTimezoneOffsetMinutes(timezone: string, atDate: Date = new Date()): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(atDate);
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value || '0');
+    let hour = get('hour');
+    if (hour === 24) hour = 0;
+    const wallUtcMs = Date.UTC(
+      get('year'),
+      get('month') - 1,
+      get('day'),
+      hour,
+      get('minute'),
+      get('second')
+    );
+    return Math.round((atDate.getTime() - wallUtcMs) / 60000);
+  } catch {
+    return -330;
+  }
+}
+
+export function resolveTimezoneContext(params: {
+  requestedTimezone?: string;
+  requestedOffsetMinutes?: number;
+  profileTimezone?: string;
+  now?: Date;
+}): {
+  timezone: string;
+  timezoneOffsetMinutes: number;
+  todayYmd: string;
+  localTimeHm: string;
+} {
+  const now = params.now || new Date();
+  const reqTz = params.requestedTimezone?.trim();
+  const profTz = params.profileTimezone?.trim() || DEFAULT_INDIAN_TIMEZONE;
+
+  const candidateTz =
+    reqTz && reqTz.toUpperCase() !== 'UTC'
+      ? reqTz
+      : profTz.toUpperCase() !== 'UTC'
+      ? profTz
+      : DEFAULT_INDIAN_TIMEZONE;
+
+  let timezone = candidateTz;
+  let validIana = false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(now);
+    validIana = true;
+  } catch {
+    timezone = DEFAULT_INDIAN_TIMEZONE;
+    validIana = true;
+  }
+
+  const timezoneOffsetMinutes = validIana
+    ? getTimezoneOffsetMinutes(timezone, now)
+    : typeof params.requestedOffsetMinutes === 'number'
+    ? params.requestedOffsetMinutes
+    : -330;
+
+  const localDate = new Date(now.getTime() - timezoneOffsetMinutes * 60 * 1000);
+  const todayYmd = localDate.toISOString().slice(0, 10);
+  const localTimeHm = localDate.toISOString().slice(11, 16);
+
+  return { timezone, timezoneOffsetMinutes, todayYmd, localTimeHm };
+}
+
+export function shiftLocalYmd(todayYmd: string, dayOffset: number): string {
+  const [y, m, d] = todayYmd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + dayOffset));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function resolveLocalDateTimeToIso(
+  dueAtLocal: string,
+  timezoneOffsetMinutes: number,
+  nowMs: number = Date.now()
+): string | null {
+  const raw = dueAtLocal.trim();
+  if (!raw) return null;
+  const localNow = new Date(nowMs - timezoneOffsetMinutes * 60 * 1000);
+  const todayYmd = localNow.toISOString().slice(0, 10);
+
+  const relWord = raw.match(/^(today|tomorrow|kal|aaj|parson)\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/i);
+  if (relWord) {
+    const dayWord = relWord[1].toLowerCase();
+    let hour = Number(relWord[2]);
+    const min = Number(relWord[3]);
+    const mer = (relWord[4] || '').toLowerCase();
+    if (mer === 'pm' && hour < 12) hour += 12;
+    if (mer === 'am' && hour === 12) hour = 0;
+    const offset =
+      dayWord === 'tomorrow' || dayWord === 'kal' ? 1 : dayWord === 'parson' ? 2 : 0;
+    const targetYmd = shiftLocalYmd(todayYmd, offset);
+    const [y, m, d] = targetYmd.split('-').map(Number);
+    const utcMs = Date.UTC(y, m - 1, d, hour, min, 0, 0) + timezoneOffsetMinutes * 60 * 1000;
+    return new Date(utcMs).toISOString();
+  }
+
+  const ymdTime = raw.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (ymdTime) {
+    const [y, m, d] = ymdTime[1].split('-').map(Number);
+    const hour = Number(ymdTime[2]);
+    const min = Number(ymdTime[3]);
+    const sec = ymdTime[4] ? Number(ymdTime[4]) : 0;
+    const utcMs = Date.UTC(y, m - 1, d, hour, min, sec, 0) + timezoneOffsetMinutes * 60 * 1000;
+    return new Date(utcMs).toISOString();
+  }
+
+  const parsedMs = Date.parse(raw);
+  if (!Number.isNaN(parsedMs)) {
+    return new Date(parsedMs).toISOString();
+  }
+  return null;
+}
+
+export function parseSmartReminderTime(
+  text: string,
+  timezoneOffsetMinutes: number,
+  nowMs: number = Date.now()
+): string | null {
+  const details = parseSmartReminderDetails(text, timezoneOffsetMinutes, nowMs);
+  return details ? details.dueIso : null;
+}
+
+function parseSmartReminderDetails(
+  text: string,
+  timezoneOffsetMinutes: number,
+  nowMs: number = Date.now()
+): { dueIso: string; dueAtLocal: string; relativeMinutes: number | null } | null {
+  const normalized = replaceNumberWords(text);
+
+  const relSec = normalized.match(
+    /(?:(?:after|in)\s+)?(\d+(?:\.\d+)?)\s*(?:seconds?|secs?)(?:\s+(?:baad|later|from\s+now|mein|me))?/i
+  );
+  if (
+    relSec &&
+    (/(?:\b(?:after|in|later|baad|from\s+now)\b)/i.test(normalized) ||
+      /(?:बाद|পরে|తర్వాత|ನಂತರ)/u.test(normalized))
+  ) {
+    const secs = Number(relSec[1]);
+    if (Number.isFinite(secs) && secs >= 5 && secs <= 86400) {
+      const targetMs = nowMs + Math.round(secs * 1000);
+      const localDt = new Date(targetMs - timezoneOffsetMinutes * 60 * 1000);
+      return {
+        dueIso: new Date(targetMs).toISOString(),
+        dueAtLocal: localDt.toISOString().slice(0, 16).replace('T', ' '),
+        relativeMinutes: Math.max(1, Math.round(secs / 60)),
+      };
+    }
+  }
+
+  const relMin = normalized.match(
+    /(?:(?:after|in)\s+)?(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|मिनट|মিনিট|నిమిష|ನಿಮಿಷ)(?:\s+(?:baad|later|from\s+now|mein|me|बाद|পরে|తర్వాత|ನಂತರ))?/iu
+  );
+  if (
+    relMin &&
+    (/(?:\b(?:after|in|later|baad|from\s+now)\b)/i.test(normalized) ||
+      /(?:बाद|পরে|తర్వాత|ನಂತರ)/u.test(normalized))
+  ) {
+    const mins = Number(relMin[1]);
+    if (Number.isFinite(mins) && mins > 0 && mins <= 10080) {
+      const targetMs = nowMs + Math.round(mins * 60 * 1000);
+      const localDt = new Date(targetMs - timezoneOffsetMinutes * 60 * 1000);
+      return {
+        dueIso: new Date(targetMs).toISOString(),
+        dueAtLocal: localDt.toISOString().slice(0, 16).replace('T', ' '),
+        relativeMinutes: Math.round(mins),
+      };
+    }
+  }
+
+  const relHr = normalized.match(
+    /(?:(?:after|in)\s+)?(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|ghante?|ghanta|घंटे|घंटा|ঘণ্টা|గంట|ಗಂಟೆ)(?:\s+(?:baad|later|from\s+now|mein|me|बाद|পরে|తర్వాత|ನಂತರ))?/iu
+  );
+  if (
+    relHr &&
+    (/(?:\b(?:after|in|later|baad|from\s+now)\b)/i.test(normalized) ||
+      /(?:बाद|পরে|తర్వాత|ನಂತರ)/u.test(normalized))
+  ) {
+    const hrs = Number(relHr[1]);
+    if (Number.isFinite(hrs) && hrs > 0 && hrs <= 168) {
+      const mins = Math.round(hrs * 60);
+      const targetMs = nowMs + mins * 60 * 1000;
+      const localDt = new Date(targetMs - timezoneOffsetMinutes * 60 * 1000);
+      return {
+        dueIso: new Date(targetMs).toISOString(),
+        dueAtLocal: localDt.toISOString().slice(0, 16).replace('T', ' '),
+        relativeMinutes: mins,
+      };
+    }
+  }
+
+  if (/\b(?:aadha|half)\s+(?:ghanta|hour)\s*(?:baad|later)?\b/i.test(normalized)) {
+    const targetMs = nowMs + 30 * 60 * 1000;
+    const localDt = new Date(targetMs - timezoneOffsetMinutes * 60 * 1000);
+    return {
+      dueIso: new Date(targetMs).toISOString(),
+      dueAtLocal: localDt.toISOString().slice(0, 16).replace('T', ' '),
+      relativeMinutes: 30,
+    };
+  }
+
+  // Reject quantity/weight/currency numbers from being mistaken for clock hours ("1 kilo", "20 rupaye")
+  const cleanedForClock = normalized.replace(
+    /\b\d+(?:\.\d+)?\s*(?:kilo|kilograms?|kgs?|grams?|gm|g|litres?|liters?|ltrs?|packets?|packs?|pieces?|pcs?|dozens?|bottles?|rupaye|rupees?|rs\.?|inr|usd|किलो|ग्राम|लीटर|पैकेट|रुपये|টাকা|రూపాయలు|ರೂಪಾಯಿ)\b/giu,
+    ' '
+  );
+
+  const timeMatch = cleanedForClock.match(
+    /(?:^|\s)(?:(at|subah|shaam|sham|raat|dopahar|morning|evening|night|afternoon|सुबह|शाम|रात|সকাল|সন্ধ্যা|রাত|ఉదయం|సాయంత్రం|రాత్రి|ಬೆಳಿಗ್ಗೆ|ಸಂಜೆ|ರಾತ್ರಿ)\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje|o'clock|बजे|টায়|টায়|గంటలకు|ಗಂಟೆಗೆ)?(?=$|\s|[.,!?।])/iu
+  );
+  if (!timeMatch) return null;
+
+  const preCue = (timeMatch[1] || '').toLowerCase();
+  let hour = Number(timeMatch[2]);
+  const minute = timeMatch[3] ? Number(timeMatch[3]) : 0;
+  const meridiem = (timeMatch[4] || '').toLowerCase();
+  if (!Number.isFinite(hour) || hour > 23 || minute > 59) return null;
+
+  const hasExplicitTimeIndicator = Boolean(meridiem) || Boolean(preCue) || Boolean(timeMatch[3]);
+  if (!hasExplicitTimeIndicator) return null;
+
+  if (meridiem === 'pm' && hour < 12) hour += 12;
+  else if (meridiem === 'am' && hour === 12) hour = 0;
+  else if (!meridiem || ['baje', 'बजे', 'টায়', 'টায়', 'గంటలకు', 'ಗಂಟೆಗೆ'].includes(meridiem)) {
+    if (
+      /(?:\b(?:shaam|sham|evening|raat|night)\b|शाम|रात|সন্ধ্যা|রাত|సాయంత్రం|రాత్రి|ಸಂಜೆ|ರಾತ್ರಿ)/iu.test(
+        normalized
+      ) &&
+      hour < 12
+    ) {
+      hour += 12;
+    } else if (
+      /(?:\b(?:afternoon|dopahar)\b|दोपहर|দুপুর|మధ్యాహ్నం|ಮಧ್ಯಾಹ್ನ)/iu.test(normalized) &&
+      hour >= 1 &&
+      hour <= 6
+    ) {
+      hour += 12;
+    }
+  }
+
+  let dayOffset = 0;
+  if (/(?:\b(?:parson|day after tomorrow)\b|परसों|পরশু)/iu.test(normalized)) dayOffset = 2;
+  else if (/(?:\b(?:kal|tomorrow)\b|कल|কাল|రేపు|ನಾಳೆ)/iu.test(normalized)) dayOffset = 1;
+
+  const localNow = new Date(nowMs - timezoneOffsetMinutes * 60 * 1000);
+  const localTargetUtcMs = Date.UTC(
+    localNow.getUTCFullYear(),
+    localNow.getUTCMonth(),
+    localNow.getUTCDate() + dayOffset,
+    hour,
+    minute,
+    0,
+    0
+  );
+  let targetUtcMs = localTargetUtcMs + timezoneOffsetMinutes * 60 * 1000;
+  if (dayOffset === 0 && targetUtcMs <= nowMs) {
+    targetUtcMs += 24 * 60 * 60 * 1000;
+  }
+  const localResult = new Date(targetUtcMs - timezoneOffsetMinutes * 60 * 1000);
+  return {
+    dueIso: new Date(targetUtcMs).toISOString(),
+    dueAtLocal: localResult.toISOString().slice(0, 16).replace('T', ' '),
+    relativeMinutes: null,
+  };
+}
+
+function cleanReminderTitle(raw: string): string {
+  let cleaned = replaceNumberWords(raw)
+    .replace(/^(?:please\s+)?(?:areyo\s+)?remind\s+me\s+(?:to\s+)?/i, '')
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(?:(?:after|in)\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|ghante?|ghanta)\s*(?:baad|later|mein|me)?)(?![\p{L}\p{M}\p{N}])/giu,
+      ''
+    )
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(?:at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|o'clock|बजे|টায়|টায়|గంటలకు|ಗಂಟೆಗೆ))(?![\p{L}\p{M}\p{N}])/giu,
+      ''
+    )
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(?:tomorrow|today|day after tomorrow|kal|aaj|parson|subah|shaam|sham|raat|dopahar|morning|evening|night|afternoon|baad|mujhe|mujhko|yaad\s*dila\s*dena|yaad\s*dilana|yaad\s*dilao|yaad\s*karana|yaad\s*rakhna|leni\s*hai|lena\s*hai|karna\s*hai|karni\s*hai|hai|dena|कल|आज|सुबह|शाम|रात|याद\s*दिला(?:ना|ओ|\s*देना)?|কাল|আজ|সকাল|সন্ধ্যা|রাত|মনে\s*করিয়ে\s*দিও|రేపు|ఈరోజు|ఉదయం|సాయంత్రం|రాత్రి|గుర్తు\s*చేయి|ನಾಳೆ|ಇಂದು|ಬೆಳಿಗ್ಗೆ|ಸಂಜೆ|ರಾತ್ರಿ|ನೆನಪಿಸು)(?![\p{L}\p{M}\p{N}])/giu,
+      ''
+    )
+    .replace(/\b(?:to|for|ko|mein|me|pe|par)\b/gi, ' ')
+    .replace(/[.,!?;:।]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const lower = cleaned.toLowerCase();
+  if (lower === 'medicine' || lower === 'dawai' || lower === 'dava' || lower === 'दवाई' || lower === 'ওষুধ' || lower === 'మందు' || lower === 'ಔಷಧಿ') {
+    cleaned = 'Take medicine';
+  } else if (lower === 'assignment submit' || lower === 'submit assignment') {
+    cleaned = 'Submit assignment';
+  } else if (lower === 'call' || lower === 'call karna' || lower === 'make call' || lower === 'make a call') {
+    cleaned = 'Make a call';
+  } else if (lower === 'uthna' || lower === 'uthne' || lower === 'wake' || lower === 'wake up') {
+    cleaned = 'Wake up';
+  }
+
+  if (cleaned.length < 2) {
+    return 'Reminder';
+  }
+  return titleCase(cleaned);
+}
+
+function canonicalizeItem(rawName: string): {
+  display: string;
+  canonical: string;
+  category: AreyoV2Category;
+} {
+  const clean = rawName
+    .trim()
+    .replace(/^(?:of|ka|ki|ke)\s+/i, '')
+    .replace(/\s+(?:bhi|also|please)$/i, '')
+    .replace(/[.,!?;:।]+$/g, '')
+    .trim();
+  const lower = clean.toLowerCase();
+  const mapHit = CANONICAL_ITEM_MAP[lower];
+  if (mapHit) return mapHit;
+
+  const kbHit = lookupCanonicalGrocery(lower);
+  if (kbHit) {
+    const normalizedDisplay =
+      kbHit.item === 'Potatoes'
+        ? 'Potato'
+        : kbHit.item === 'Tomatoes'
+        ? 'Tomato'
+        : kbHit.item === 'Onions'
+        ? 'Onion'
+        : kbHit.item;
+    return {
+      display: normalizedDisplay,
+      canonical: normalizedDisplay.toLowerCase(),
+      category: normalizeV2Category(kbHit.category),
+    };
+  }
+
+  const display = titleCase(clean);
+  return {
+    display,
+    canonical: clean.toLowerCase(),
+    category: inferExpenseCategoryV2(display),
+  };
+}
+
+function extractQuantityAndItemFromGrocerySegment(seg: string): {
+  quantity: number | null;
+  unit: string | null;
+  quantityText: string;
+  itemText: string;
+} {
+  let working = replaceNumberWords(seg).trim();
+  let quantity: number | null = null;
+  let unit: string | null = null;
+  let quantityText = '';
+
+  if (/\b(?:aadha|adha|half)\s*(?:kilo|kg|kilogram|kilograms|litre|liter|ltr|l)?\b/i.test(working)) {
+    const isLitre = /\b(?:aadha|adha|half)\s*(?:litre|liter|ltr|l)\b/i.test(working);
+    const isKg = /\b(?:aadha|adha|half)\s*(?:kilo|kg|kilogram|kilograms)\b/i.test(working);
+    quantity = 0.5;
+    unit = isLitre ? 'L' : isKg ? 'kg' : null;
+    quantityText = unit ? `0.5 ${unit}` : '0.5';
+    working = working.replace(
+      /\b(?:aadha|adha|half)\s*(?:kilo|kg|kilogram|kilograms|litre|liter|ltr|l)?\b/i,
+      ''
+    );
+  } else if (/\b(?:paav|pav|pao|quarter)\s*(?:kilo|kg)?\b/i.test(working)) {
+    quantity = 0.25;
+    unit = 'kg';
+    quantityText = '0.25 kg';
+    working = working.replace(/\b(?:paav|pav|pao|quarter)\s*(?:kilo|kg)?\b/i, '');
+  } else if (/\b(?:dedh)\s*(?:kilo|kg|litre|liter|ltr|packet|pack)?\b/i.test(working)) {
+    const isLitre = /\bdedh\s*(?:litre|liter|ltr)\b/i.test(working);
+    quantity = 1.5;
+    unit = isLitre ? 'L' : 'kg';
+    quantityText = `${quantity} ${unit}`;
+    working = working.replace(/\bdedh\s*(?:kilo|kg|litre|liter|ltr|packet|pack)?\b/i, '');
+  } else if (/\b(?:dhai)\s*(?:kilo|kg|litre|liter|ltr)?\b/i.test(working)) {
+    const isLitre = /\bdhai\s*(?:litre|liter|ltr)\b/i.test(working);
+    quantity = 2.5;
+    unit = isLitre ? 'L' : 'kg';
+    quantityText = `${quantity} ${unit}`;
+    working = working.replace(/\bdhai\s*(?:kilo|kg|litre|liter|ltr)?\b/i, '');
+  } else if (/\b(?:sava)\s*(?:kilo|kg)?\b/i.test(working)) {
+    quantity = 1.25;
+    unit = 'kg';
+    quantityText = '1.25 kg';
+    working = working.replace(/\bsava\s*(?:kilo|kg)?\b/i, '');
+  } else if (/\b(?:thoda\s*sa|thoda|thodi\s*si|a\s+little|some)\b/i.test(working)) {
+    quantityText = 'a little';
+    working = working.replace(/\b(?:thoda\s*sa|thoda|thodi\s*si|a\s+little|some)\b/i, '');
+  } else {
+    const qtyUnitMatch = working.match(
+      /(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)\s*(kilo|kilograms?|kgs?|grams?|gm|g|litres?|liters?|ltrs?|l|packets?|packs?|pieces?|pcs?|pc|dozens?|dz|bottles?|boxes?|cans?|bunches?|किलो|ग्राम|लीटर|पैकेट|কেজি|গ্রাম|লিটার|প্যাকেট|కిలో|గ్రాములు|లీటర్|ಕೆಜಿ|ಗ್ರಾಂ|ಲೀಟರ್)(?![\p{L}\p{M}\p{N}])/iu
+    );
+    if (qtyUnitMatch) {
+      const val = Number(qtyUnitMatch[1]);
+      const rawUnit = qtyUnitMatch[2].toLowerCase();
+      const unitMap: Record<string, string> = {
+        kilo: 'kg',
+        kilogram: 'kg',
+        kilograms: 'kg',
+        kg: 'kg',
+        kgs: 'kg',
+        'किलो': 'kg',
+        'কেজি': 'kg',
+        'కిలో': 'kg',
+        'ಕೆಜಿ': 'kg',
+        gram: 'g',
+        grams: 'g',
+        gm: 'g',
+        g: 'g',
+        'ग्राम': 'g',
+        'গ্রাম': 'g',
+        'గ్రాములు': 'g',
+        'ಗ್ರಾಂ': 'g',
+        litre: 'L',
+        litres: 'L',
+        liter: 'L',
+        liters: 'L',
+        ltr: 'L',
+        ltrs: 'L',
+        l: 'L',
+        'लीटर': 'L',
+        'লিটার': 'L',
+        'లీటర్': 'L',
+        'ಲೀಟರ್': 'L',
+        packet: 'packet',
+        packets: 'packets',
+        pack: 'pack',
+        packs: 'packs',
+        'पैकेट': 'packet',
+        'প্যাকেট': 'packet',
+        piece: 'pcs',
+        pieces: 'pcs',
+        pc: 'pcs',
+        pcs: 'pcs',
+        dozen: 'dozen',
+        dozens: 'dozen',
+        dz: 'dozen',
+        bottle: 'bottle',
+        bottles: 'bottles',
+        box: 'box',
+        boxes: 'boxes',
+        can: 'can',
+        cans: 'cans',
+        bunch: 'bunch',
+        bunches: 'bunches',
+      };
+      const unitLabel = unitMap[rawUnit] || rawUnit;
+      quantity = Number.isFinite(val) ? val : null;
+      unit = unitLabel;
+      quantityText = `${qtyUnitMatch[1]} ${unitLabel}`;
+      working = working.replace(qtyUnitMatch[0], '');
+    } else {
+      const bareNum = working.match(/^\s*(\d+(?:\.\d+)?)\s+/);
+      if (bareNum) {
+        const val = Number(bareNum[1]);
+        quantity = Number.isFinite(val) ? val : null;
+        quantityText = bareNum[1];
+        working = working.slice(bareNum[0].length);
+      }
+    }
+  }
+
+  working = working.replace(/\s+/g, ' ').trim();
+  return { quantity, unit, quantityText, itemText: working };
+}
+
+function parseGroceryManagementSpan(
+  span: string,
+  todayYmd: string,
+  inheritedNeededDate?: string | null
+): { actions: AreyoV2Action[]; neededDate: string | null } | null {
+  const normalized = replaceNumberWords(span);
+  const lower = normalized.toLowerCase();
+
+  // 1) Grocery removal: "Aloo list se hatao", "Remove bread from grocery list"
+  const isRemove =
+    /(?:\b(?:list\s+se\s+hata(?:o|do)?|hata\s*do|hatao)\b|सूची\s+से\s+हटा)/iu.test(lower) ||
+    (/\b(?:remove|delete)\b/i.test(lower) &&
+      /\b(?:grocery|groceries|list)\b/i.test(lower));
+  if (isRemove) {
+    let body = span
+      .replace(/\b(?:please|from|the|my|grocery|groceries|shopping|list|se|mein|me|remove|delete|hatao|hata\s*do|hata|kar\s*do|karo|bhi)\b/gi, ' ')
+      .replace(/[.,!?;:।]+/g, ',')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const parts = body
+      .split(/(?:\s*,\s*|\s+\baur\b\s+|\s+\band\b\s+|\s*&\s*)/i)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    if (parts.length === 0) return null;
+    const actions: AreyoV2Action[] = parts.map((p) => {
+      const canon = canonicalizeItem(p);
+      return {
+        intent: 'remove_grocery_item',
+        entities: {
+          item_name: canon.display,
+          canonical_item: canon.canonical,
+          category: 'Groceries',
+        },
+        source_span: p,
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    });
+    return { actions, neededDate: null };
+  }
+
+  // 2) Grocery completion / tick: "Aloo le liya, list se tick kar do", "Mark bread bought on list"
+  const isComplete =
+    /(?:\b(?:list\s+se\s+(?:tick|complete|cut|done|hatana)|tick\s+kar\s*do|check\s*off|bought\s+from\s+list)\b)/i.test(
+      lower
+    ) ||
+    (/\b(?:tick|complete|checked|done)\b/i.test(lower) &&
+      /\b(?:grocery|groceries|list)\b/i.test(lower));
+  if (isComplete) {
+    let body = span
+      .replace(/\b(?:please|from|on|in|the|my|grocery|groceries|shopping|list|se|mein|me|le\s+liya|le\s+li|kharid\s+liya|bought|tick|complete|check\s*off|mark|done|kar\s*do|karo|bhi)\b/gi, ' ')
+      .replace(/[.,!?;:।]+/g, ',')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const parts = body
+      .split(/(?:\s*,\s*|\s+\baur\b\s+|\s+\band\b\s+|\s*&\s*)/i)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    if (parts.length === 0) return null;
+    const actions: AreyoV2Action[] = parts.map((p) => {
+      const canon = canonicalizeItem(p);
+      return {
+        intent: 'complete_grocery_item',
+        entities: {
+          item_name: canon.display,
+          canonical_item: canon.canonical,
+          category: 'Groceries',
+        },
+        source_span: p,
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    });
+    return { actions, neededDate: null };
+  }
+
+  // 3) Future / planned grocery add
+  const hasGroceryVerb =
+    /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|lani\s*hai|mangwana|chahiye|grocery|groceries|shopping\s*list|bazaar|sabzi\s*list)\b|किराने|खरीदना|लेना\s*है|लेनी\s*है|বাজার|কিনতে\s*হবে|আনতে\s*হবে|కిరాణా|కొనాలి|ಗ್ರೋಸರಿ|ಕೊಳ್ಳಬೇಕು)/iu.test(
+      lower
+    ) ||
+    /^(?:please\s+)?(?:add|buy|need|get)\s+(?!.*\b(?:rupaye|rupees?|rs\.?|inr|usd|\$|₹|spent|paid|kharch|liya|li)\b)/i.test(
+      lower
+    );
+
+  const hasMoneyOrPastPurchase =
+    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|kharch|spent|paid|liya|li|liye|diye|diya|udhaar|udhar|था|थी)\b)/iu.test(
+      lower
+    );
+  const hasClockTime =
+    /\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)\b|\b(?:minute|min|hour|hr|ghante)\s*baad\b|\bafter\s+\d+\s*(?:minute|min|hour|hr)\b/iu.test(
+      lower
+    );
+
+  if (!hasGroceryVerb || hasMoneyOrPastPurchase || hasClockTime) return null;
+
+  let neededDate: string | null = inheritedNeededDate ?? null;
+  if (/(?:\b(?:parson|day after tomorrow)\b|परसों|পরশু)/iu.test(lower)) {
+    neededDate = shiftLocalYmd(todayYmd, 2);
+  } else if (/(?:\b(?:kal|tomorrow)\b|कल|কাল|రేపు|ನಾಳೆ)/iu.test(lower)) {
+    neededDate = shiftLocalYmd(todayYmd, 1);
+  } else if (/(?:\b(?:aaj|today)\b|आज|আজ|ఈరోజు|ಇಂದು)/iu.test(lower)) {
+    neededDate = todayYmd;
+  }
+
+  const body = span
+    .replace(/^(?:please\s+)?(?:add|buy|need|get)\s+/i, '')
+    .replace(
+      /(?:\s+(?:to|in|into|on|mein|me)\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)\s*(?:list)?(?:\s+(?:add|daal|dal)\s*(?:kar\s*)?(?:do|karo))?)/gi,
+      ''
+    )
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(?:kal|tomorrow|aaj|today|parson|bhi|lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|lani\s*hai|chahiye|mangwana\s*hai|mangwana|कल|आज|परसों|लेना\s*है|लेनी\s*है|কাল|আজ|কিনতে\s*হবে|আনতে\s*হবে|రేపు|ఈరోజు|కొనాలి|ನಾಳೆ|ಇಂದು|ಕೊಳ್ಳಬೇಕು)(?![\p{L}\p{M}\p{N}])/giu,
+      ' '
+    )
+    .replace(/[.,!?;।]+/g, ',')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!body) return null;
+
+  const segments = body
+    .split(/(?:\s*,\s*|\s+\baur\b\s+|\s+\band\b\s+|\s+(?:और|এবং|আর|మరియు|ಮತ್ತು)\s+|\s*&\s*)/iu)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  const actions: AreyoV2Action[] = [];
+  for (const seg of segments) {
+    const parsedQty = extractQuantityAndItemFromGrocerySegment(seg);
+    if (!parsedQty.itemText || parsedQty.itemText.length < 2) continue;
+    const canon = canonicalizeItem(parsedQty.itemText);
+    if (!canon.display) continue;
+    actions.push({
+      intent: 'add_grocery_item',
+      entities: {
+        item_name: canon.display,
+        canonical_item: canon.canonical,
+        quantity: parsedQty.quantity,
+        unit: parsedQty.unit,
+        needed_on_local_date: neededDate,
+        category: 'Groceries',
+      },
+      source_span: seg,
+      confidence: 0.96,
+      needs_clarification: false,
+      clarification_question: null,
+    });
+  }
+
+  return actions.length > 0 ? { actions, neededDate } : null;
+}
+
+const EXPENSE_NOISE_RE =
+  /(?<![\p{L}\p{M}\p{N}])(?:aaj|today|yesterday|kal|spent|spend|paid|pay|bought|purchased|actually|sorry|i\s+mean|wait|nahi|nai|na|not|instead|matlab|liya|li|liye|hue|hua|hui|tha|thi|the|kiya|kiye|par|pe|mein|me|on|for|of|the|a|an|i|my|maine|main|mujhe|ne|bhi|rupaye|rupay|rupees?|rs\.?|inr|dollars?|usd|kharch(?:a|e)?|kharid[ai]|ka|ki|ke|ko|आज|रुपये|रुपए|खर्च|खरीदा|खरीदी|हुए|पर|लिया|ली|लिए|था|थी|किया|किए|मैंने|का|की|नहीं|के|আজ|টাকা|খরচ|হয়েছে|জন্য|কিনেছি|আসলে|না|ఈరోజు|రూపాయలు|ఖర్చు|అయింది|అయ్యాయి|కొన్నాను|నేను|నిజానికి|కాదు|ఇಂದು|ಇಂದು|ರೂಪಾಯಿ|ಖರ್ಚಾಯಿತು|ಖರ್ಚು|ಕೊಂಡೆ|ನಾನು|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)(?![\p{L}\p{M}\p{N}])/giu;
+
+function cleanExpenseItemLabel(rawClause: string): string | null {
+  const stripped = replaceNumberWords(rawClause)
+    .replace(/(?:₹|rs\.?|inr|usd|\$)\s*\d+(?:\.\d+)?/gi, '')
+    .replace(/(?<![\p{L}\p{M}\p{N}])\d+(?:\.\d+)?(?![\p{L}\p{M}\p{N}])/gu, '')
+    .replace(EXPENSE_NOISE_RE, ' ')
+    .replace(/[.,!?;:।]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/([\u0C80-\u0CFF]{2,})ಗೆ$/u, '$1')
+    .replace(/([\u0C00-\u0C7F]{2,})కు$/u, '$1');
+
+  if (!stripped || stripped.length < 2) return null;
+  if (/^(?:expense|money|amount|total|spending|spent|paid|kharch|kharcha|i\s+spent)$/i.test(stripped)) {
+    return null;
+  }
+  return stripped;
+}
+
+function parseSingleExpenseSubClause(params: {
+  clause: string;
+  inheritedExpenseVerb: boolean;
+  inheritedDateYmd: string;
+  defaultCurrency: string;
+  kb: RetrievedKnowledgeContext;
+}): AreyoV2Action | null {
+  const { clause, inheritedExpenseVerb, inheritedDateYmd, defaultCurrency, kb } = params;
+  const norm = replaceNumberWords(clause).trim();
+  const lower = norm.toLowerCase();
+
+  if (
+    /\b(?:lent|loaned|udhaar|udhar|karza|wapas|vapas|repaid|remind|yaad|lena\s*hai|leni\s*hai|chahiye)\b/i.test(
+      lower
+    )
+  ) {
+    return null;
+  }
+
+  // Unit price multiplication: "2 kg aloo at 30 per kg"
+  const unitMul = norm.match(
+    /\b(\d+(?:\.\d+)?)\s*(kg|g|l|ltr|litres?|pcs?|pieces?|packets?|packs?|dozens?|cups?)\s+([a-z\u0900-\u0D7F ]{2,24})\s+(?:at|@|for)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d+(?:\.\d+)?)\s*(?:per\s+\w+|each|apiece)\b/i
+  );
+  if (unitMul) {
+    const qty = Number(unitMul[1]);
+    const rawUnit = unitMul[2].toLowerCase();
+    const rawItem = unitMul[3].trim();
+    const unitPrice = Number(unitMul[4]);
+    if (qty > 0 && unitPrice > 0 && rawItem) {
+      const canon = canonicalizeItem(rawItem);
+      const totalPaise = Math.round(qty * unitPrice * 100);
+      const cat = inferExpenseCategoryV2(canon.display, kb.inferredCategory);
+      return {
+        intent: 'record_expense',
+        entities: {
+          item_name: canon.display,
+          canonical_item: canon.canonical,
+          amount_paise: totalPaise,
+          currency: kb.inferredCurrency || defaultCurrency,
+          category: cat,
+          quantity: qty,
+          unit: rawUnit,
+        },
+        source_span: clause.trim(),
+        confidence: 0.96,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
+  const nums = [...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)];
+  if (nums.length === 0) {
+    // Bought/spent with item but missing amount: e.g., "Aloo kharida"
+    const hasExplicitPurchaseVerb =
+      /(?:\b(?:spent|spend|paid|bought|purchased|kharch|kharida|kharidi|liya|li|liye)\b|खर्च|खरीदा|खरीदी|कিনেছি|కొన్నాను|ಕೊಂಡೆ)/iu.test(
+        lower
+      );
+    const maybeItem = cleanExpenseItemLabel(clause);
+    if (hasExplicitPurchaseVerb && maybeItem) {
+      const canon = canonicalizeItem(maybeItem);
+      return {
+        intent: 'unknown_or_clarify',
+        entities: {
+          item_name: canon.display,
+          canonical_item: canon.canonical,
+        },
+        source_span: clause.trim(),
+        confidence: 0.6,
+        needs_clarification: true,
+        clarification_question: `How much did you spend on ${canon.display}?`,
+      };
+    }
+    return null;
+  }
+
+  if (nums.length !== 1) return null;
+  const amount = Number(nums[0][1]);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 10000000) return null;
+
+  const hasCurrencyOrVerb =
+    inheritedExpenseVerb ||
+    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|pay|bought|purchased|kharch(?:a|e)?|kharid[ai]|liya|li|liye|lag\s*gaye|tha|thi|ka|ki|ke)\b|खर्च|खरीद[ाी]?|रुपये|रुपए|लिया|ली|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+      lower
+    );
+
+  const rawItem = cleanExpenseItemLabel(clause);
+  if (!rawItem) {
+    // e.g., "I spent 100 rupees" -> NO invented product name! item_name = null
+    if (!hasCurrencyOrVerb) return null;
+    return {
+      intent: 'record_expense',
+      entities: {
+        item_name: null,
+        canonical_item: null,
+        amount_paise: Math.round(amount * 100),
+        currency: kb.inferredCurrency || defaultCurrency,
+        category: 'Other',
+      },
+      source_span: clause.trim(),
+      confidence: 0.9,
+      needs_clarification: false,
+      clarification_question: null,
+    };
+  }
+
+  const canon = canonicalizeItem(rawItem);
+  const category = inferExpenseCategoryV2(canon.display, kb.inferredCategory);
+  if (!hasCurrencyOrVerb && category === 'Other') {
+    return null;
+  }
+
+  return {
+    intent: 'record_expense',
+    entities: {
+      item_name: canon.display,
+      canonical_item: canon.canonical,
+      amount_paise: Math.round(amount * 100),
+      currency: kb.inferredCurrency || defaultCurrency,
+      category,
+    },
+    source_span: clause.trim(),
+    confidence: 0.96,
+    needs_clarification: false,
+    clarification_question: null,
+  };
+}
+
+function parseInlineCorrectionSpan(params: {
+  span: string;
+  defaultCurrency: string;
+  kb: RetrievedKnowledgeContext;
+  recentActions?: RecentConversationActionHint[];
+}): AreyoV2Action[] | null {
+  const { span, defaultCurrency, kb, recentActions } = params;
+  const norm = replaceNumberWords(span);
+  const hasCorrectionCue =
+    kb.hasCorrectionCue ||
+    /(?:\b(?:actually|sorry|i\s*mean|wait|nahi|nai|na|not|instead|matlab)\b|नहीं|আসলে|না|నిజానికి|కాదు|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)/iu.test(
+      norm
+    );
+  if (!hasCorrectionCue) return null;
+
+  if (/\b(?:plus|minus|multiply|into|divide)\b|\d\s*[+\-*/]\s*\d/i.test(norm)) {
+    return null;
+  }
+
+  const nums = [
+    ...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
+  ].map((m) => Number(m[1]));
+
+  // Cross-turn correction: only 1 number in current turn ("Nahi 35 ka tha", "Actually 35")
+  if (nums.length === 1 && recentActions && recentActions.length > 0) {
+    const newAmt = nums[0];
+    if (Number.isFinite(newAmt) && newAmt > 0) {
+      const cleanedItem = cleanExpenseItemLabel(span);
+      const targetCanon = cleanedItem ? canonicalizeItem(cleanedItem) : null;
+      const recentExp =
+        (targetCanon
+          ? recentActions.find(
+              (a) =>
+                a.section === 'expenses' &&
+                (a.label.toLowerCase() === targetCanon.display.toLowerCase() ||
+                  a.label.toLowerCase() === targetCanon.canonical)
+            )
+          : undefined) || recentActions.find((a) => a.section === 'expenses');
+
+      if (recentExp) {
+        const display = targetCanon?.display || recentExp.label;
+        const cat = inferExpenseCategoryV2(display, kb.inferredCategory);
+        return [
+          {
+            intent: 'update_expense',
+            entities: {
+              item_name: display,
+              canonical_item: display.toLowerCase(),
+              amount_paise: Math.round(newAmt * 100),
+              currency: kb.inferredCurrency || defaultCurrency,
+              category: cat,
+              target_record_id: String(recentExp.id),
+            },
+            source_span: span.trim(),
+            confidence: 0.94,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ];
+      }
+    }
+  }
+
+  if (nums.length < 2) return null;
+
+  const fwdMatch = norm.match(
+    /(\d+(?:\.\d+)?).*?(?:\b(?:actually|sorry|i\s*mean|nahi|nai|na|instead|matlab)\b|नहीं|আসলে|না|నిజానికి|కాదు|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ).*?(\d+(?:\.\d+)?)/iu
+  );
+  const revMatch = norm.match(
+    /(?:\b(?:actually|sorry|i\s*mean)\b).*?(\d+(?:\.\d+)?)\s+\bnot\b\s+(\d+(?:\.\d+)?)/i
+  );
+
+  const finalAmount = revMatch
+    ? Number(revMatch[1])
+    : fwdMatch
+    ? Number(fwdMatch[2])
+    : nums[nums.length - 1];
+
+  if (!Number.isFinite(finalAmount) || finalAmount <= 0) return null;
+
+  // Lending correction
+  if (/\b(?:lent|loaned|udhaar|udhar|karza)\b|उधार|ধার|అప్పు|ಸಾಲ/iu.test(norm)) {
+    const personMatch =
+      span.match(/\b(?:lent|loaned|to)\s+([A-Za-z\u0900-\u0D7F]+)\b/i) ||
+      span.match(/^([A-Za-z\u0900-\u0D7F]+)\s+(?:ko|को|কে|కు|ಗೆ)\b/i);
+    const person = personMatch?.[1] ? titleCase(personMatch[1]) : null;
+    if (person) {
+      return [
+        {
+          intent: 'lend_money',
+          entities: {
+            person,
+            amount_paise: Math.round(finalAmount * 100),
+            currency: kb.inferredCurrency || defaultCurrency,
+          },
+          source_span: span.trim(),
+          confidence: 0.94,
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      ];
+    }
+  }
+
+  const strippedItem = cleanExpenseItemLabel(span);
+  const canon = strippedItem ? canonicalizeItem(strippedItem) : null;
+  const cat = inferExpenseCategoryV2(canon?.display || null, kb.inferredCategory);
+
+  return [
+    {
+      intent: 'record_expense',
+      entities: {
+        item_name: canon ? canon.display : null,
+        canonical_item: canon ? canon.canonical : null,
+        amount_paise: Math.round(finalAmount * 100),
+        currency: kb.inferredCurrency || defaultCurrency,
+        category: cat,
+      },
+      source_span: span.trim(),
+      confidence: 0.95,
+      needs_clarification: false,
+      clarification_question: null,
+    },
+  ];
+}
+
+function parseLendingOrAmbiguousSpan(
+  span: string,
+  defaultCurrency: string,
+  kb: RetrievedKnowledgeContext
+): AreyoV2Action | null {
+  const norm = replaceNumberWords(span).trim();
+  const lower = norm.toLowerCase();
+
+  // Repayment cue
+  if (/\b(?:repaid|returned|wapas|vapas|settled|paid\s+back)\b/i.test(lower)) {
+    const personMatch =
+      span.match(/\b([A-Za-z\u0900-\u0D7F]+)\s+(?:ne|repaid|returned|settled|paid\s+back)\b/i) ||
+      span.match(/\bfrom\s+([A-Za-z\u0900-\u0D7F]+)\b/i);
+    const person = personMatch?.[1]?.trim();
+    if (person && !/^(?:i|me|my|aaj|today|rupaye|rs|money)$/i.test(person)) {
+      const nums = [
+        ...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
+      ];
+      const amount = nums.length === 1 ? Number(nums[0][1]) : null;
+      return {
+        intent: 'record_repayment',
+        entities: {
+          person: titleCase(person),
+          amount_paise: amount && amount > 0 ? Math.round(amount * 100) : null,
+          currency: kb.inferredCurrency || defaultCurrency,
+        },
+        source_span: span.trim(),
+        confidence: 0.93,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
+  // Rule 10: Clear lending cues ONLY ("udhaar", "udhar", "karza", "lent", "loaned", "loan")
+  const hasExplicitLoanCue =
+    /(?:\b(?:lent|loaned|loan|udhaar|udhar|karza)\b|उधार|कर्ज|উধার|ধার|అప్పు|ಸಾಲ)/iu.test(lower);
+  const hasTransferVerb =
+    /(?:\b(?:diye|diya|given|gave)\b|दिए|दिया|দিয়েছি|ఇచ్చాను|ಕೊಟ್ಟೆ)/iu.test(lower);
+
+  if (!hasExplicitLoanCue && !hasTransferVerb) return null;
+
+  const nums = [...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)];
+  const personMatch =
+    span.match(/\b(?:lent|loaned|gave)\s+(?:to\s+)?([A-Za-z\u0900-\u0D7F]+)/i) ||
+    span.match(/\b([A-Za-z\u0900-\u0D7F]+)\s+(?:ko|को|কে|కు|ಗೆ)\b/iu) ||
+    span.match(/\b(?:to)\s+([A-Za-z\u0900-\u0D7F]+)\b/i);
+
+  const person = personMatch?.[1]?.trim();
+  const validPerson =
+    person && !/^(?:i|me|my|aaj|today|rupaye|rs|money|someone|shop|dost)$/i.test(person)
+      ? titleCase(person)
+      : null;
+
+  if (!validPerson) return null;
+
+  if (nums.length !== 1) {
+    if (hasExplicitLoanCue) {
+      return {
+        intent: 'unknown_or_clarify',
+        entities: { person: validPerson },
+        source_span: span.trim(),
+        confidence: 0.65,
+        needs_clarification: true,
+        clarification_question: `How much did you lend to ${validPerson}?`,
+      };
+    }
+    return null;
+  }
+
+  const amount = Number(nums[0][1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+
+  if (!hasExplicitLoanCue) {
+    // Rule 10: "Rahul ko 500 diye" without udhaar/loan context -> ask loan vs payment
+    return {
+      intent: 'unknown_or_clarify',
+      entities: {
+        person: validPerson,
+        amount_paise: Math.round(amount * 100),
+        currency: kb.inferredCurrency || defaultCurrency,
+      },
+      source_span: span.trim(),
+      confidence: 0.72,
+      needs_clarification: true,
+      clarification_question: `Was ${amount} to ${validPerson} a loan (udhaar) or a payment/expense?`,
+    };
+  }
+
+  return {
+    intent: 'lend_money',
+    entities: {
+      person: validPerson,
+      amount_paise: Math.round(amount * 100),
+      currency: kb.inferredCurrency || defaultCurrency,
+    },
+    source_span: span.trim(),
+    confidence: 0.97,
+    needs_clarification: false,
+    clarification_question: null,
+  };
+}
+
+function parseReminderSpan(
+  span: string,
+  timezoneOffsetMinutes: number,
+  nowMs: number
+): AreyoV2Action | null {
+  const details = parseSmartReminderDetails(span, timezoneOffsetMinutes, nowMs);
+  if (!details) return null;
+
+  const explicitReminder =
+    /(?:\b(?:remind(?:er)?|alarm|yaad|alert|schedule)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
+      span
+    );
+  const impliedReminder =
+    /(?:\b(?:leni\s*hai|lena\s*hai|karna\s*hai|karni\s*hai|uthna|submit|medicine|dawai|call|meeting|appointment|wake)\b|लेनी\s*है|करना\s*है|दवाई)/iu.test(
+      span
+    );
+
+  if (!explicitReminder && !impliedReminder) return null;
+  if (
+    /(?:\b(?:kharch|spent|paid|rupaye|rupees?|rs\.?|inr)\b|₹)/i.test(span) &&
+    !explicitReminder
+  ) {
+    return null;
+  }
+
+  const title = cleanReminderTitle(span);
+  return {
+    intent: 'create_reminder',
+    entities: {
+      title,
+      due_at_local: details.dueAtLocal,
+      relative_minutes: details.relativeMinutes,
+    },
+    source_span: span.trim(),
+    confidence: 0.96,
+    needs_clarification: false,
+    clarification_question: null,
+  };
+}
+
+function parseThoughtSpan(span: string): AreyoV2Action | null {
+  const m = span.trim().match(/^(?:note|thought|idea)\s*[:\-]\s*(.+)$/i);
+  if (m && m[1].trim().length >= 3) {
+    return {
+      intent: 'save_thought',
+      entities: { content: m[1].trim() },
+      source_span: span.trim(),
+      confidence: 0.95,
+      needs_clarification: false,
+      clarification_question: null,
+    };
+  }
+  return null;
+}
+
+function splitMajorSemanticSpans(rawText: string): string[] {
+  const protectedDecimals = rawText.replace(/(\d)\.(\d)/g, '$1__DEC__$2');
+  const sentences = protectedDecimals
+    .split(/[.!?\n;।]+/)
+    .map((s) => s.replace(/__DEC__/g, '.').trim())
+    .filter(Boolean);
+
+  const majorSpans: string[] = [];
+
+  for (const sentence of sentences) {
+    const tokens = sentence
+      .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+      .split(/(\s*,\s*(?:aur|and|और|এবং|আর|మరియు|ಮತ್ತು)?\s*|\s+\b(?:aur|and)\b\s+|\s+(?:और|এবং|আর|మరియు|ಮತ್ತು)\s+)/iu);
+
+    if (tokens.length === 1) {
+      majorSpans.push(sentence);
+      continue;
+    }
+
+    let current = tokens[0].replace(/__DEC__/g, '.').trim();
+    for (let i = 1; i < tokens.length; i += 2) {
+      const sep = tokens[i];
+      const nextPart = (tokens[i + 1] || '').replace(/__DEC__/g, '.').trim();
+      if (!nextPart) continue;
+
+      const nextStartsWithCorrection =
+        /^(?:nahi|nai|na|actually|sorry|i\s+mean|matlab|instead|not|नहीं|আসলে|না|నిజానికి|కాదు|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)\b/iu.test(
+          nextPart
+        );
+      if (nextStartsWithCorrection) {
+        current = `${current}${sep}${nextPart}`;
+        continue;
+      }
+
+      const leftHasExpenseVerb =
+        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|tha|thi)\b|लिया|ली|खर्च|खरीदा|কিনেছি|ఖర్చు|కొన్నాను|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+          current
+        );
+      const leftHasReminderCue =
+        /(?:\b(?:remind(?:er)?|yaad\s*dila|yaad\s*rakhna|alarm)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
+          current
+        );
+      const leftHasGroceryCue =
+        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|list\s+se\s+hata|list\s+se\s+tick)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
+          current
+        );
+      const leftHasLentCue =
+        /(?:\b(?:udhaar|udhar|karza|lent|loaned|repaid|wapas|vapas|diye|diya)\b|उधार|ধার|అప్పు|ಸಾಲ)/iu.test(
+          current
+        );
+      const leftComplete =
+        leftHasExpenseVerb || leftHasReminderCue || leftHasGroceryCue || leftHasLentCue;
+
+      const rightIsBareListDirective =
+        /^(?:(?:grocery|shopping)\s+list\s+(?:se|mein|me)|list\s+(?:se|mein|me))\s+(?:tick|complete|cut|done|hata|hatao|remove|delete|add|daal|dal)/iu.test(
+          nextPart
+        );
+      if (rightIsBareListDirective) {
+        current = `${current}${sep}${nextPart}`;
+        continue;
+      }
+
+      const rightHasReminderCue =
+        /(?:\b(?:remind(?:er)?|yaad\s*dila|yaad\s*rakhna|alarm)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
+          nextPart
+        ) ||
+        (/\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)|(?:minute|min|hour|hr|ghante)\s*baad|after\s+\d+)\b/iu.test(
+          nextPart
+        ) &&
+          !/(?:\b(?:rupaye|rupees?|rs\.?|inr|kharch|spent|liya|li)\b|₹)/i.test(nextPart));
+
+      const rightHasGroceryCue =
+        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|list\s+se\s+hata|list\s+se\s+tick|grocery\s+list)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
+          nextPart
+        );
+      const rightHasLentCue =
+        /(?:\b(?:udhaar|udhar|karza|lent|loaned|repaid|wapas|vapas|diye|diya)\b|उधार|ধার|అప్పు|ಸಾಲ)/iu.test(
+          nextPart
+        );
+      const rightHasExpenseCue =
+        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|ka|ki|ke|rupaye|rupees?|rs\.?|inr)\b|₹|\$)/iu.test(
+          nextPart
+        );
+
+      const shouldSplit =
+        rightHasReminderCue ||
+        rightHasLentCue ||
+        (rightHasGroceryCue && leftComplete) ||
+        (leftComplete && rightHasExpenseCue) ||
+        (leftHasReminderCue && (rightHasExpenseCue || rightHasGroceryCue));
+
+      if (shouldSplit) {
+        if (current.trim()) majorSpans.push(current.trim());
+        current = nextPart;
+      } else {
+        current = `${current}${sep}${nextPart}`;
+      }
+    }
+    if (current.trim()) majorSpans.push(current.trim());
+  }
+
+  return majorSpans;
+}
+
+function parseExpenseGroupSpan(params: {
+  span: string;
+  kb: RetrievedKnowledgeContext;
+  defaultCurrency: string;
+  todayYmd: string;
+  recentActions?: RecentConversationActionHint[];
+}): AreyoV2Action[] | null {
+  const { span, kb, defaultCurrency, todayYmd, recentActions } = params;
+
+  const correctionActions = parseInlineCorrectionSpan({
+    span,
+    defaultCurrency,
+    kb,
+    recentActions,
+  });
+  if (correctionActions) return correctionActions;
+
+  const subClauses = span
+    .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+    .split(/(?:\s*,\s*(?:aur|and|और|এবং|আর|మరియు|ಮತ್ತು)?\s*|\s+\b(?:aur|and)\b\s+|\s+(?:और|এবং|আর|మరియు|ಮತ್ತು)\s+)/iu)
+    .map((c) => c.replace(/__DEC__/g, '.').trim())
+    .filter(Boolean);
+
+  const wholeHasExpenseVerb =
+    /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|tha|thi|rupaye|rupees?|rs\.?|inr)\b|₹|\$|लिया|ली|खर्च|खरीदा|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+      span
+    );
+  const groupIsYesterday = /(?:\b(?:yesterday)\b|बीता\s*कल)/i.test(span);
+  const inheritedDateYmd = groupIsYesterday ? shiftLocalYmd(todayYmd, -1) : todayYmd;
+
+  const actions: AreyoV2Action[] = [];
+  for (const sub of subClauses) {
+    const act = parseSingleExpenseSubClause({
+      clause: sub,
+      inheritedExpenseVerb: wholeHasExpenseVerb,
+      inheritedDateYmd,
+      defaultCurrency,
+      kb,
+    });
+    if (act) actions.push(act);
+  }
+
+  return actions.length > 0 ? actions : null;
+}
+
+export function convertV2ActionsToOperations(params: {
+  actions: AreyoV2Action[];
+  defaultCurrency: string;
+  todayYmd: string;
+  localTimeHm: string;
+  timezoneOffsetMinutes: number;
+  nowMs?: number;
+}): DeterministicOperation[] {
+  const {
+    actions,
+    defaultCurrency,
+    todayYmd,
+    localTimeHm,
+    timezoneOffsetMinutes,
+    nowMs = Date.now(),
+  } = params;
+  const ops: DeterministicOperation[] = [];
+
+  for (const act of actions) {
+    const e = act.entities || {};
+    if (act.intent === 'record_expense') {
+      const paise = typeof e.amount_paise === 'number' ? Math.round(e.amount_paise) : 0;
+      if (paise <= 0) continue;
+      const amount = Number((paise / 100).toFixed(2));
+      const itemDisplay = e.item_name?.trim() || 'Unspecified';
+      ops.push({
+        type: 'expense_add',
+        item: itemDisplay,
+        canonicalItem: e.canonical_item?.trim() || (e.item_name ? e.item_name.trim().toLowerCase() : ''),
+        amount,
+        amountPaise: paise,
+        unitQuantity: typeof e.quantity === 'number' ? e.quantity : undefined,
+        unit: e.unit?.trim() || undefined,
+        currency: (e.currency || defaultCurrency || 'INR').toUpperCase(),
+        category: mapV2CategoryToUiCategory(e.category),
+        date: todayYmd,
+        expense_time: localTimeHm,
+      });
+    } else if (act.intent === 'update_expense') {
+      const paise = typeof e.amount_paise === 'number' ? Math.round(e.amount_paise) : undefined;
+      ops.push({
+        type: 'expense_update',
+        targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
+        matchQuery: e.item_name?.trim() || e.canonical_item?.trim() || undefined,
+        item: e.item_name?.trim() || undefined,
+        canonicalItem: e.canonical_item?.trim() || undefined,
+        amount: paise && paise > 0 ? Number((paise / 100).toFixed(2)) : undefined,
+        amountPaise: paise,
+        category: e.category ? mapV2CategoryToUiCategory(e.category) : undefined,
+        currency: e.currency?.trim().toUpperCase() || undefined,
+      });
+    } else if (act.intent === 'delete_expense') {
+      ops.push({
+        type: 'expense_delete',
+        targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
+        matchQuery: e.item_name?.trim() || undefined,
+        item: e.item_name?.trim() || undefined,
+      });
+    } else if (act.intent === 'create_reminder') {
+      const title = e.title?.trim() || 'Reminder';
+      let dueIso: string | null = null;
+      if (typeof e.relative_minutes === 'number' && Number.isFinite(e.relative_minutes) && e.relative_minutes > 0) {
+        dueIso = new Date(nowMs + Math.round(e.relative_minutes * 60 * 1000)).toISOString();
+      } else if (e.due_at_local) {
+        dueIso = resolveLocalDateTimeToIso(e.due_at_local, timezoneOffsetMinutes, nowMs);
+      }
+      if (!dueIso) {
+        dueIso = new Date(nowMs + 60 * 60 * 1000).toISOString();
+      }
+      ops.push({
+        type: 'reminder_add',
+        title,
+        due_at: dueIso,
+      });
+    } else if (act.intent === 'complete_reminder') {
+      ops.push({
+        type: 'reminder_complete',
+        targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
+        title: e.title?.trim() || undefined,
+        matchQuery: e.title?.trim() || undefined,
+      });
+    } else if (act.intent === 'add_grocery_item') {
+      const item = e.item_name?.trim();
+      if (!item) continue;
+      const qtyVal = typeof e.quantity === 'number' && Number.isFinite(e.quantity) ? e.quantity : undefined;
+      const unitStr = e.unit?.trim() || '';
+      const qtyDisplay =
+        qtyVal !== undefined ? (unitStr ? `${qtyVal} ${unitStr}` : String(qtyVal)) : unitStr;
+      let neededDate: string | undefined;
+      if (e.needed_on_local_date) {
+        const rawNeed = e.needed_on_local_date.trim().toLowerCase();
+        if (rawNeed === 'tomorrow' || rawNeed === 'kal') {
+          neededDate = shiftLocalYmd(todayYmd, 1);
+        } else if (rawNeed === 'today' || rawNeed === 'aaj') {
+          neededDate = todayYmd;
+        } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawNeed)) {
+          neededDate = rawNeed;
+        }
+      }
+      ops.push({
+        type: 'grocery_add',
+        item,
+        canonicalItem: e.canonical_item?.trim() || item.toLowerCase(),
+        quantity: qtyDisplay,
+        quantityValue: qtyVal,
+        unit: unitStr || undefined,
+        needed_date: neededDate,
+        category: 'Groceries',
+      });
+    } else if (act.intent === 'remove_grocery_item') {
+      const item = e.item_name?.trim();
+      if (!item) continue;
+      ops.push({
+        type: 'grocery_remove',
+        targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
+        item,
+        matchQuery: e.canonical_item?.trim() || item,
+      });
+    } else if (act.intent === 'complete_grocery_item') {
+      const item = e.item_name?.trim();
+      if (!item) continue;
+      ops.push({
+        type: 'grocery_complete',
+        targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
+        item,
+        matchQuery: e.canonical_item?.trim() || item,
+      });
+    } else if (act.intent === 'lend_money') {
+      const paise = typeof e.amount_paise === 'number' ? Math.round(e.amount_paise) : 0;
+      const person = e.person?.trim();
+      if (!person || paise <= 0) continue;
+      ops.push({
+        type: 'money_lent_add',
+        person,
+        amount: Number((paise / 100).toFixed(2)),
+        amountPaise: paise,
+        currency: (e.currency || defaultCurrency || 'INR').toUpperCase(),
+        date: todayYmd,
+      });
+    } else if (act.intent === 'record_repayment') {
+      const person = e.person?.trim();
+      if (!person && !e.target_record_id) continue;
+      ops.push({
+        type: 'money_lent_repaid',
+        targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
+        person,
+        matchQuery: person,
+      });
+    } else if (act.intent === 'save_thought') {
+      const content = e.content?.trim();
+      if (!content) continue;
+      ops.push({
+        type: 'thought_add',
+        content,
+        topic: 'General',
+      });
+    }
+  }
+
+  return ops;
+}
+
+export function parseUtteranceV2Deterministically(params: {
+  rawText: string;
+  kb: RetrievedKnowledgeContext;
+  defaultCurrency: string;
+  todayYmd: string;
+  localTimeHm: string;
+  timezoneOffsetMinutes: number;
+  nowMs?: number;
+  language: AppLanguage;
+  recentActions?: RecentConversationActionHint[];
+}): DeterministicParseResult | null {
+  const raw = params.rawText.trim();
+  const nowMs = params.nowMs ?? Date.now();
+  if (!raw || raw.length > 600) return null;
+
+  // Defer explicit open-ended workspace questions & ambiguous multi-record edits when not cleanly matched
+  if (raw.includes('?')) return null;
+  if (/\b(?:total|kitna|kitne|how much|what|who|kaun|kya)\b/i.test(raw)) {
+    return null;
+  }
+
+  const spans = splitMajorSemanticSpans(raw);
+  if (spans.length === 0) return null;
+
+  const actions: AreyoV2Action[] = [];
+  let mathEquation: string | null = null;
+  let sharedGroceryDate: string | null = null;
+  let resolvedSpanCount = 0;
+
+  for (const span of spans) {
+    // 1) Pure calculation span
+    const hasActionCue =
+      /(?:\b(?:expense|spent|spend|kharch|kharida|kharidi|liya|li|liye|bought|paid|pay|rupaye|rupees?|rs\.?|inr|usd|lent|loaned|udhaar|udhar|diya|diye|remind|yaad|kal|tomorrow|aaj|baje|minute|hour|grocery|groceries|milk|doodh|bread|aloo|matar|tamatar|chocolate|petrol|list)\b|₹|\$)/iu.test(
+        span
+      );
+    if (!hasActionCue) {
+      const preCalc = parseLiveUtteranceDeterministically(span);
+      if (
+        preCalc &&
+        preCalc.mathSteps.length >= 1 &&
+        preCalc.mathEquation &&
+        preCalc.mathResultPaise !== null &&
+        preCalc.items.length === 0
+      ) {
+        mathEquation = preCalc.mathEquation;
+        actions.push({
+          intent: 'calculate',
+          entities: { expression: span },
+          source_span: span,
+          confidence: 0.98,
+          needs_clarification: false,
+          clarification_question: null,
+        });
+        resolvedSpanCount += 1;
+        continue;
+      }
+    }
+
+    // 2) Thought / note span
+    const thought = parseThoughtSpan(span);
+    if (thought) {
+      actions.push(thought);
+      resolvedSpanCount += 1;
+      continue;
+    }
+
+    // 3) Reminder span
+    const rem = parseReminderSpan(span, params.timezoneOffsetMinutes, nowMs);
+    if (rem) {
+      actions.push(rem);
+      resolvedSpanCount += 1;
+      continue;
+    }
+
+    // 4) Lending / repayment / ambiguous transfer span
+    const lentOrClarify = parseLendingOrAmbiguousSpan(
+      span,
+      params.defaultCurrency,
+      params.kb
+    );
+    if (lentOrClarify) {
+      actions.push(lentOrClarify);
+      resolvedSpanCount += 1;
+      continue;
+    }
+
+    // 5) Grocery add / remove / complete span
+    const groceryResult = parseGroceryManagementSpan(span, params.todayYmd, sharedGroceryDate);
+    if (groceryResult && groceryResult.actions.length > 0) {
+      if (groceryResult.neededDate) sharedGroceryDate = groceryResult.neededDate;
+      actions.push(...groceryResult.actions);
+      resolvedSpanCount += 1;
+      continue;
+    }
+
+    // 6) Expense group / product-level / inline correction span
+    const expActions = parseExpenseGroupSpan({
+      span,
+      kb: params.kb,
+      defaultCurrency: params.defaultCurrency,
+      todayYmd: params.todayYmd,
+      recentActions: params.recentActions,
+    });
+    if (expActions && expActions.length > 0) {
+      actions.push(...expActions);
+      resolvedSpanCount += 1;
+      continue;
+    }
+  }
+
+  if (resolvedSpanCount !== spans.length || actions.length === 0) {
+    return null;
+  }
+
+  const clarifyActions = actions.filter(
+    (a) => a.needs_clarification || a.intent === 'unknown_or_clarify'
+  );
+  const needsClarification = clarifyActions.length > 0;
+  const clarificationQuestion =
+    clarifyActions.find((a) => a.clarification_question)?.clarification_question || '';
+
+  const v2Output: AreyoV2ParserOutput = {
+    actions,
+    needs_clarification: needsClarification,
+    clarification_question: needsClarification ? clarificationQuestion || null : null,
+  };
+
+  const operations = convertV2ActionsToOperations({
+    actions,
+    defaultCurrency: params.defaultCurrency,
+    todayYmd: params.todayYmd,
+    localTimeHm: params.localTimeHm,
+    timezoneOffsetMinutes: params.timezoneOffsetMinutes,
+    nowMs,
+  });
+
+  const firstTitle =
+    actions[0]?.entities.item_name ||
+    actions[0]?.entities.title ||
+    actions[0]?.entities.person ||
+    actions[0]?.entities.content ||
+    (mathEquation ? `Calc: ${mathEquation}` : 'Update');
+
+  const count = operations.length;
+  const replyText =
+    count > 0 && needsClarification
+      ? `Saved ${count} clear update${count === 1 ? '' : 's'}. ${clarificationQuestion}`
+      : needsClarification
+      ? clarificationQuestion
+      : count > 0
+      ? `Done. ${count} ${count === 1 ? 'update' : 'updates'} saved.`
+      : mathEquation || 'Done.';
+
+  return {
+    ruleLabel: actions.length > 1 ? 'v2_multi_action_segmented' : `v2_${actions[0].intent}`,
+    transcript: raw,
+    reasoning: `Segmented into ${actions.length} independent v2 action(s).`,
+    needsClarification,
+    clarificationQuestion,
+    replyText,
+    conversationTitle: String(firstTitle).slice(0, 40),
+    operations,
+    v2Output,
+    mathEquation,
+  };
+}
+
+export function tryFastDeterministicPipeline(params: {
+  rawText: string;
+  kb: RetrievedKnowledgeContext;
+  defaultCurrency: string;
+  todayYmd: string;
+  localTimeHm: string;
+  timezoneOffsetMinutes: number;
+  nowMs?: number;
+  language: AppLanguage;
+  recentActions?: RecentConversationActionHint[];
+}): DeterministicParseResult | null {
+  return parseUtteranceV2Deterministically(params);
+}

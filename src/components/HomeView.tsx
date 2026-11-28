@@ -1,9 +1,8 @@
 import { useMemo } from 'react';
 import {
   Bell,
-  CheckCircle2,
-  Circle,
   HandCoins,
+  Inbox,
   Lightbulb,
   Receipt,
   ShoppingBasket,
@@ -12,6 +11,7 @@ import type {
   AppLanguage,
   ExpenseRecord,
   GroceryRecord,
+  InboxEventRecord,
   MoneyLentRecord,
   ReminderRecord,
   ThoughtRecord,
@@ -20,8 +20,7 @@ import type {
 } from '../types';
 import { SplitHeading } from './Two26Motion';
 import { GreetingText } from './GreetingText';
-import { BentoCard, BentoGrid } from './ui/bento-grid';
-import { Marquee } from './ui/marquee';
+import MagicBento, { type MagicBentoItem } from './MagicBento';
 
 interface HomeViewProps {
   profile: UserProfile | null;
@@ -32,15 +31,43 @@ interface HomeViewProps {
   moneyLentPendingTotal: number;
   moneyLentItems: MoneyLentRecord[];
   thoughts: ThoughtRecord[];
+  inboxItems: InboxEventRecord[];
+  inboxUnreadCount: number;
   onNavigateSection: (section: WorkspaceSection, highlightId?: number) => void;
+}
+
+function toLocalDateKey(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 function getLocalDatePrefix(): { today: string; month: string } {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return { today: `${y}-${m}-${d}`, month: `${y}-${m}` };
+  const today = toLocalDateKey(now);
+  return { today, month: today.slice(0, 7) };
+}
+
+function getLast7DayTotals(expenses: ExpenseRecord[]): number[] {
+  const now = new Date();
+  const dayBuckets: string[] = [];
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(now);
+    d.setDate(now.getDate() - i);
+    dayBuckets.push(toLocalDateKey(d));
+  }
+
+  const totalsByDay = new Map<string, number>();
+  for (const key of dayBuckets) totalsByDay.set(key, 0);
+
+  for (const exp of expenses) {
+    if (totalsByDay.has(exp.date)) {
+      totalsByDay.set(exp.date, (totalsByDay.get(exp.date) || 0) + (Number(exp.amount) || 0));
+    }
+  }
+
+  return dayBuckets.map((key) => totalsByDay.get(key) || 0);
 }
 
 function formatShortDue(iso: string): string {
@@ -63,6 +90,8 @@ export function HomeView({
   moneyLentPendingTotal,
   moneyLentItems,
   thoughts,
+  inboxItems,
+  inboxUnreadCount,
   onNavigateSection,
 }: HomeViewProps) {
   const currency = profile?.currency || 'INR';
@@ -77,76 +106,326 @@ export function HomeView({
       if (exp.date.startsWith(month)) monthExpenses += amt;
     }
 
+    const weeklyTotals = getLast7DayTotals(expenses);
+    const maxWeeklyTotal = Math.max(...weeklyTotals, 0);
+
     const pendingReminders = reminders.filter((r) => r.status === 'upcoming');
+    const completedReminders = reminders.filter((r) => r.status === 'completed');
+    const visibleReminders = [...pendingReminders, ...completedReminders].slice(0, 4);
+
     const remainingGrocery = groceries.filter((g) => !g.completed);
+    const completedGrocery = groceries.filter((g) => Boolean(g.completed));
+    const visibleGroceries = [...remainingGrocery, ...completedGrocery].slice(0, 4);
+
     const activeDebtors = moneyLentItems.filter((m) => m.status === 'pending');
 
     return {
-      pendingReminders,
       pendingRemindersCount: pendingReminders.length,
       nextReminder: pendingReminders[0] || null,
-      recentExpenses: expenses.slice(0, 6),
+      visibleReminders,
       moneyLentTotal: moneyLentPendingTotal,
       activeDebtors,
       remainingGrocery,
+      completedGroceryCount: completedGrocery.length,
+      visibleGroceries,
       todayExpenses: Number(todayExpenses.toFixed(2)),
       monthExpenses: Number(monthExpenses.toFixed(2)),
+      weeklyTotals,
+      maxWeeklyTotal,
       thoughtsCount: thoughts.length,
       latestThought: thoughts[0] || null,
-      recentThoughts: thoughts.slice(0, 6),
+      latestInbox: inboxItems[0] || null,
     };
-  }, [expenses, reminders, groceries, moneyLentPendingTotal, moneyLentItems, thoughts]);
+  }, [
+    expenses,
+    reminders,
+    groceries,
+    moneyLentPendingTotal,
+    moneyLentItems,
+    thoughts,
+    inboxItems,
+  ]);
 
-  const expenseMarqueeItems =
-    overview.recentExpenses.length > 0
-      ? overview.recentExpenses.map((e) => ({
-          title: e.item,
-          subtitle: `${e.category} · ${e.date}`,
-          amount: `${e.currency || currency} ${Number(e.amount).toFixed(2)}`,
-        }))
-      : [
-          { title: 'Food & Dining', subtitle: 'Meals, chai & coffee', amount: `${currency} 0.00` },
-          { title: 'Transport', subtitle: 'Auto, metro & fuel', amount: `${currency} 0.00` },
-          { title: 'Groceries', subtitle: 'Daily essentials', amount: `${currency} 0.00` },
-          { title: 'Utilities', subtitle: 'Bills & recharges', amount: `${currency} 0.00` },
-        ];
+  const bentoItems = useMemo<MagicBentoItem[]>(() => {
+    const hasExpenseActivity = overview.maxWeeklyTotal > 0;
 
-  const reminderFeedItems =
-    overview.pendingReminders.length > 0
-      ? overview.pendingReminders.slice(0, 3).map((r) => ({
-          title: r.title,
-          time: formatShortDue(r.due_at),
-          active: true,
-        }))
-      : [
-          { title: 'Morning medicine', time: 'Daily · 8:00 AM', active: false },
-          { title: 'Pay electricity bill', time: 'Voice scheduled', active: false },
-          { title: 'Call family', time: 'Evening · 7:00 PM', active: false },
-        ];
-
-  const thoughtMarqueeItems =
-    overview.recentThoughts.length > 0
-      ? overview.recentThoughts.map((t) => ({
-          topic: t.topic || 'General',
-          content: t.content,
-        }))
-      : [
-          { topic: 'Idea', content: 'Say "Note: ..." anytime to save a quick thought.' },
-          { topic: 'Plan', content: 'Keep meeting notes, drafts, and reminders organized.' },
-          { topic: 'Voice', content: 'Speak naturally in English, Hindi, Hinglish, or regional scripts.' },
-        ];
+    return [
+      {
+        id: 'inbox',
+        colSpan: 1,
+        rowSpan: 1,
+        icon: <Inbox className="w-3.5 h-3.5" strokeWidth={1.9} />,
+        label:
+          inboxUnreadCount > 0
+            ? `${inboxUnreadCount} unread`
+            : `${inboxItems.length} ${inboxItems.length === 1 ? 'alert' : 'alerts'}`,
+        title: 'Inbox',
+        description: overview.latestInbox
+          ? `${overview.latestInbox.title} — ${overview.latestInbox.message}`
+          : 'Notifications, scheduled reminders, and alert logs appear here.',
+        onClick: () => onNavigateSection('inbox'),
+        visual: (
+          <div className="flex flex-col justify-end gap-2 h-full min-h-0">
+            <div className="magic-bento__figure">
+              <span className="magic-bento__figure-value">{inboxItems.length}</span>
+              <span className="magic-bento__figure-note">
+                {inboxUnreadCount > 0 ? `${inboxUnreadCount} unread` : 'All caught up'}
+              </span>
+            </div>
+            <div className="magic-bento__well px-2.5 py-1.5 text-[11.5px] text-[var(--mb-muted)] truncate tabular-nums">
+              {overview.latestInbox ? overview.latestInbox.title : 'No recent alerts'}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: 'expenses',
+        colSpan: 1,
+        rowSpan: 1,
+        icon: <Receipt className="w-3.5 h-3.5" strokeWidth={1.9} />,
+        label: `${expenses.length} ${expenses.length === 1 ? 'entry' : 'entries'}`,
+        title: 'Expenses',
+        description: `This month: ${currency} ${overview.monthExpenses.toFixed(2)}`,
+        onClick: () => onNavigateSection('expenses'),
+        visual: (
+          <div className="magic-bento__bars">
+            <div className="magic-bento__figure">
+              <span className="magic-bento__figure-value">
+                {currency} {overview.todayExpenses.toFixed(0)}
+              </span>
+              <span className="magic-bento__figure-note">Today</span>
+            </div>
+            <div className="magic-bento__bars-plot">
+              {overview.weeklyTotals.map((value, idx) => {
+                const ratio = hasExpenseActivity ? value / overview.maxWeeklyTotal : 0.14;
+                const isPeak = hasExpenseActivity && value === overview.maxWeeklyTotal && value > 0;
+                return (
+                  <span
+                    key={idx}
+                    className="magic-bento__bar"
+                    data-peak={isPeak ? '' : undefined}
+                    style={{
+                      ['--h' as string]: Math.max(0.14, ratio),
+                      ['--i' as string]: idx,
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: 'reminders',
+        colSpan: 2,
+        rowSpan: 2,
+        icon: <Bell className="w-3.5 h-3.5" strokeWidth={1.9} />,
+        label:
+          overview.pendingRemindersCount === 0
+            ? '0 pending'
+            : `${overview.pendingRemindersCount} upcoming`,
+        title: 'Reminders',
+        description: overview.nextReminder
+          ? `${overview.nextReminder.title} · ${formatShortDue(overview.nextReminder.due_at)}`
+          : 'No upcoming reminders scheduled right now.',
+        onClick: () => onNavigateSection('reminders'),
+        visual: (
+          <div
+            className="magic-bento__flow"
+            style={{ ['--n' as string]: Math.max(1, overview.visibleReminders.length) }}
+          >
+            <div className="magic-bento__flow-trigger magic-bento__tile">
+              <span className="magic-bento__flow-glyph">
+                <Bell className="w-3.5 h-3.5" strokeWidth={1.9} />
+              </span>
+              <span className="magic-bento__flow-copy">
+                <span className="magic-bento__flow-name">
+                  {overview.nextReminder ? overview.nextReminder.title : 'Schedule clear'}
+                </span>
+                <span className="magic-bento__flow-meta">
+                  {overview.nextReminder
+                    ? formatShortDue(overview.nextReminder.due_at)
+                    : '0 upcoming'}
+                </span>
+              </span>
+            </div>
+            <ol className="magic-bento__steps magic-bento__well">
+              <span className="magic-bento__rail" aria-hidden="true">
+                <span className="magic-bento__rail-fill" />
+              </span>
+              {overview.visibleReminders.length === 0 ? (
+                <li className="magic-bento__step text-[var(--mb-muted)]">
+                  <span className="magic-bento__status">
+                    <span className="magic-bento__done" />
+                  </span>
+                  <span className="magic-bento__step-label">
+                    Ask AreyO to remind you about tasks or medicines
+                  </span>
+                </li>
+              ) : (
+                overview.visibleReminders.map((rem, idx) => (
+                  <li
+                    key={rem.id}
+                    className="magic-bento__step"
+                    style={{ ['--i' as string]: idx }}
+                  >
+                    <span className="magic-bento__status">
+                      <span className="magic-bento__done">
+                        {rem.status === 'completed' ? '✓' : '•'}
+                      </span>
+                    </span>
+                    <span className="magic-bento__step-label">{rem.title}</span>
+                    <span className="magic-bento__step-time">{formatShortDue(rem.due_at)}</span>
+                  </li>
+                ))
+              )}
+            </ol>
+          </div>
+        ),
+      },
+      {
+        id: 'grocery',
+        colSpan: 2,
+        rowSpan: 2,
+        icon: <ShoppingBasket className="w-3.5 h-3.5" strokeWidth={1.9} />,
+        label: `${overview.remainingGrocery.length} ${
+          overview.remainingGrocery.length === 1 ? 'item' : 'items'
+        }`,
+        title: 'Grocery',
+        description:
+          overview.remainingGrocery.length === 0
+            ? 'Your shopping list is empty right now.'
+            : `${overview.remainingGrocery.length} remaining · ${overview.completedGroceryCount} done`,
+        onClick: () => onNavigateSection('grocery'),
+        visual: (
+          <div
+            className="magic-bento__flow"
+            style={{ ['--n' as string]: Math.max(1, overview.visibleGroceries.length) }}
+          >
+            <div className="magic-bento__flow-trigger magic-bento__tile">
+              <span className="magic-bento__flow-glyph">
+                <ShoppingBasket className="w-3.5 h-3.5" strokeWidth={1.9} />
+              </span>
+              <span className="magic-bento__flow-copy">
+                <span className="magic-bento__flow-name">
+                  {overview.remainingGrocery.length > 0
+                    ? `${overview.remainingGrocery.length} items to pick up`
+                    : 'Shopping list empty'}
+                </span>
+                <span className="magic-bento__flow-meta">
+                  {groceries.length > 0 ? `${groceries.length} total` : 'Ready'}
+                </span>
+              </span>
+            </div>
+            <ol className="magic-bento__steps magic-bento__well">
+              <span className="magic-bento__rail" aria-hidden="true">
+                <span className="magic-bento__rail-fill" />
+              </span>
+              {overview.visibleGroceries.length === 0 ? (
+                <li className="magic-bento__step text-[var(--mb-muted)]">
+                  <span className="magic-bento__status">
+                    <span className="magic-bento__done" />
+                  </span>
+                  <span className="magic-bento__step-label">
+                    Mention items you need to add them here
+                  </span>
+                </li>
+              ) : (
+                overview.visibleGroceries.map((g, idx) => (
+                  <li key={g.id} className="magic-bento__step" style={{ ['--i' as string]: idx }}>
+                    <span className="magic-bento__status">
+                      <span className="magic-bento__done">{g.completed ? '✓' : '•'}</span>
+                    </span>
+                    <span className="magic-bento__step-label">{g.item}</span>
+                    <span className="magic-bento__step-time">
+                      {g.quantity || (g.completed ? 'Done' : 'Pending')}
+                    </span>
+                  </li>
+                ))
+              )}
+            </ol>
+          </div>
+        ),
+      },
+      {
+        id: 'money_lent',
+        colSpan: 1,
+        rowSpan: 1,
+        icon: <HandCoins className="w-3.5 h-3.5" strokeWidth={1.9} />,
+        label: `${overview.activeDebtors.length} pending`,
+        title: 'Money Lent',
+        description:
+          overview.activeDebtors.length === 0
+            ? 'No outstanding balances right now.'
+            : overview.activeDebtors
+                .slice(0, 3)
+                .map((d) => d.person)
+                .join(', '),
+        onClick: () => onNavigateSection('money_lent'),
+        visual: (
+          <div className="flex flex-col justify-end gap-2 h-full min-h-0">
+            <div className="magic-bento__figure">
+              <span className="magic-bento__figure-value">
+                {currency} {overview.moneyLentTotal.toFixed(0)}
+              </span>
+              <span className="magic-bento__figure-note">Outstanding</span>
+            </div>
+            <div className="magic-bento__well px-2.5 py-1.5 text-[11.5px] text-[var(--mb-muted)] truncate tabular-nums">
+              {overview.activeDebtors[0]
+                ? `${overview.activeDebtors[0].person} · ${currency} ${Number(
+                    overview.activeDebtors[0].amount
+                  ).toFixed(0)}`
+                : 'All balances settled'}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: 'thoughts',
+        colSpan: 1,
+        rowSpan: 1,
+        icon: <Lightbulb className="w-3.5 h-3.5" strokeWidth={1.9} />,
+        label: `${overview.thoughtsCount} ${overview.thoughtsCount === 1 ? 'note' : 'notes'}`,
+        title: 'Thoughts',
+        description: overview.latestThought
+          ? overview.latestThought.content
+          : 'Dictate or save a quick note anytime.',
+        onClick: () => onNavigateSection('thoughts'),
+        visual: (
+          <div className="flex flex-col justify-end gap-2 h-full min-h-0">
+            <div className="magic-bento__figure">
+              <span className="magic-bento__figure-value">{overview.thoughtsCount}</span>
+              <span className="magic-bento__figure-note">Saved</span>
+            </div>
+            <div className="magic-bento__well px-2.5 py-1.5 text-[11.5px] text-[var(--mb-muted)] truncate">
+              {overview.latestThought?.topic ||
+                (overview.latestThought ? 'Latest thought saved' : 'Capture ideas by voice')}
+            </div>
+          </div>
+        ),
+      },
+    ];
+  }, [
+    currency,
+    expenses.length,
+    groceries.length,
+    inboxItems.length,
+    inboxUnreadCount,
+    onNavigateSection,
+    overview,
+  ]);
 
   return (
-    <div className="max-w-[1040px] mx-auto px-4 sm:px-8 py-8 space-y-8 bg-[#000000]">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#1f1f1f] pb-6">
+    <div className="max-w-[1160px] mx-auto px-4 sm:px-8 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5 bg-[#000000] min-h-full">
+      {/* Compact Header */}
+      <div className="shrink-0 flex flex-col sm:flex-row sm:items-end justify-between gap-2 border-b border-[#1f1f1f] pb-3 sm:pb-4">
         <div>
-          <p className="text-[19px] sm:text-[21px] text-[#D4D4D4] mb-1.5 leading-snug">
+          <p className="text-[17px] sm:text-[19px] text-[#D4D4D4] mb-1 leading-snug">
             <GreetingText name={profile?.name} language={language} />
           </p>
           <SplitHeading
             revealKey="home-overview"
-            className="text-[36px] sm:text-[46px] leading-[0.95] text-white"
+            className="text-[32px] sm:text-[40px] leading-[0.95] text-white"
           >
             HOME
           </SplitHeading>
@@ -157,254 +436,25 @@ export function HomeView({
         </div>
       </div>
 
-      {/* Bento Grid Overview */}
-      <section aria-label="Everyday overview cards">
-        <BentoGrid>
-          {/* 1) Reminders (1 col) */}
-          <BentoCard
-            Icon={Bell}
-            name="Reminders"
-            metric={
-              overview.pendingRemindersCount === 0
-                ? '0 pending'
-                : `${overview.pendingRemindersCount} upcoming`
-            }
-            description={
-              overview.nextReminder
-                ? `${overview.nextReminder.title} · ${formatShortDue(overview.nextReminder.due_at)}`
-                : 'No upcoming reminders'
-            }
-            cta="Open Reminders"
-            className="col-span-1 lg:col-span-1"
-            onClick={() => onNavigateSection('reminders')}
-            background={
-              <div className="absolute inset-x-4 top-5 flex flex-col gap-2 [mask-image:linear-gradient(to_top,transparent_18%,#000_100%)] transition-transform duration-300 ease-out group-hover:scale-[1.03]">
-                {reminderFeedItems.map((rem, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center justify-between gap-3 rounded-xl bg-white/[0.04] px-3.5 py-2.5"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Bell
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          rem.active ? 'text-[#2F6BFF]' : 'text-neutral-500'
-                        }`}
-                      />
-                      <span className="truncate text-[12.5px] text-neutral-200">
-                        {rem.title}
-                      </span>
-                    </div>
-                    <span className="shrink-0 text-[11px] text-neutral-400 tabular-nums">
-                      {rem.time}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            }
-          />
-
-          {/* 2) Expenses (2 cols) */}
-          <BentoCard
-            Icon={Receipt}
-            name="Expenses"
-            metric={`${currency} ${overview.todayExpenses.toFixed(2)} today`}
-            description={`This month: ${currency} ${overview.monthExpenses.toFixed(2)} across ${expenses.length} ${expenses.length === 1 ? 'entry' : 'entries'}`}
-            cta="View Expenses"
-            className="col-span-1"
-            onClick={() => onNavigateSection('expenses')}
-            background={
-              <Marquee
-                pauseOnHover
-                className="absolute top-5 inset-x-0 [--duration:26s] [mask-image:linear-gradient(to_top,transparent_25%,#000_100%)]"
-              >
-                {expenseMarqueeItems.map((item, idx) => (
-                  <figure
-                    key={idx}
-                    className="w-48 rounded-xl bg-white/[0.04] p-3.5 blur-[0.6px] transition-all duration-300 ease-out group-hover:blur-none hover:bg-white/[0.07]"
-                  >
-                    <div className="flex items-baseline justify-between gap-2">
-                      <figcaption className="truncate text-[13px] font-medium text-white">
-                        {item.title}
-                      </figcaption>
-                      <span className="shrink-0 text-[12px] font-medium text-[#87CEFA] tabular-nums">
-                        {item.amount}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 truncate text-[11.5px] text-neutral-400 tabular-nums">
-                      {item.subtitle}
-                    </p>
-                  </figure>
-                ))}
-              </Marquee>
-            }
-          />
-
-          {/* 3) Money Lent (2 cols) */}
-          <BentoCard
-            Icon={HandCoins}
-            name="Money Lent"
-            metric={`${currency} ${overview.moneyLentTotal.toFixed(2)}`}
-            description={
-              overview.activeDebtors.length === 0
-                ? 'No outstanding balances'
-                : `${overview.activeDebtors.length} pending · ${overview.activeDebtors
-                    .slice(0, 3)
-                    .map((d) => d.person)
-                    .join(', ')}`
-            }
-            cta="Track Balances"
-            className="col-span-1"
-            onClick={() => onNavigateSection('money_lent')}
-            background={
-              <div className="absolute inset-x-6 top-5 h-36 flex items-center justify-between [mask-image:linear-gradient(to_top,transparent_14%,#000_100%)] transition-transform duration-300 ease-out group-hover:scale-[1.03]">
-                <div className="z-10 flex items-center gap-2 rounded-xl bg-white/[0.05] px-3.5 py-2 text-[12.5px] text-white">
-                  <HandCoins className="h-4 w-4 text-[#2F6BFF]" />
-                  <span>You</span>
-                </div>
-
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 220 90"
-                  className="flex-1 h-24 mx-2 overflow-visible"
-                >
-                  <path
-                    d="M 0 45 C 70 45, 130 14, 220 14"
-                    fill="none"
-                    stroke="rgba(47,107,255,0.35)"
-                    strokeWidth="1.5"
-                  />
-                  <path
-                    d="M 0 45 L 220 45"
-                    fill="none"
-                    stroke="rgba(135,206,250,0.45)"
-                    strokeWidth="1.5"
-                  />
-                  <path
-                    d="M 0 45 C 70 45, 130 76, 220 76"
-                    fill="none"
-                    stroke="rgba(47,107,255,0.35)"
-                    strokeWidth="1.5"
-                  />
-                </svg>
-
-                <div className="z-10 flex flex-col gap-2 w-44">
-                  {(overview.activeDebtors.length > 0
-                    ? overview.activeDebtors.slice(0, 3).map((d) => ({
-                        person: d.person,
-                        amount: `${d.currency || currency} ${Number(d.amount).toFixed(0)}`,
-                      }))
-                    : [
-                        { person: 'Friends', amount: `${currency} 0` },
-                        { person: 'Shared bills', amount: `${currency} 0` },
-                        { person: 'Settled', amount: 'All clear' },
-                      ]
-                  ).map((row, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.04] px-3 py-1.5 text-[12px]"
-                    >
-                      <span className="truncate text-neutral-200">{row.person}</span>
-                      <span className="shrink-0 text-[#87CEFA] tabular-nums">
-                        {row.amount}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            }
-          />
-
-          {/* 4) Grocery (1 col) */}
-          <BentoCard
-            Icon={ShoppingBasket}
-            name="Grocery"
-            metric={`${overview.remainingGrocery.length} ${overview.remainingGrocery.length === 1 ? 'item' : 'items'}`}
-            description={
-              overview.remainingGrocery.length === 0
-                ? 'Shopping list is empty'
-                : overview.remainingGrocery
-                    .slice(0, 3)
-                    .map((g) => g.item)
-                    .join(' · ')
-            }
-            cta="Open Grocery"
-            className="col-span-1 lg:col-span-1"
-            onClick={() => onNavigateSection('grocery')}
-            background={
-              <div className="absolute inset-x-4 top-5 flex flex-col gap-2 [mask-image:linear-gradient(to_top,transparent_18%,#000_100%)] transition-transform duration-300 ease-out group-hover:scale-95">
-                {(groceries.length > 0
-                  ? groceries.slice(0, 3).map((g) => ({
-                      label: g.quantity ? `${g.item} · ${g.quantity}` : g.item,
-                      done: Boolean(g.completed),
-                    }))
-                  : [
-                      { label: 'Milk · 1L', done: false },
-                      { label: 'Whole wheat bread', done: true },
-                      { label: 'Fresh vegetables', done: false },
-                    ]
-                ).map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center gap-2.5 rounded-xl bg-white/[0.04] px-3.5 py-2.5 text-[12.5px]"
-                  >
-                    {item.done ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                    ) : (
-                      <Circle className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
-                    )}
-                    <span
-                      className={`truncate ${
-                        item.done ? 'line-through text-neutral-500' : 'text-neutral-200'
-                      }`}
-                    >
-                      {item.label}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            }
-          />
-
-          {/* 5) Thoughts (full 3-col span) */}
-          <BentoCard
-            Icon={Lightbulb}
-            name="Thoughts"
-            metric={
-              overview.thoughtsCount === 0
-                ? '0 saved'
-                : `${overview.thoughtsCount} ${overview.thoughtsCount === 1 ? 'note' : 'notes'}`
-            }
-            description={
-              overview.latestThought
-                ? overview.latestThought.content
-                : 'No thoughts saved yet'
-            }
-            cta="View Thoughts"
-            className="col-span-1"
-            onClick={() => onNavigateSection('thoughts')}
-            background={
-              <Marquee
-                reverse
-                pauseOnHover
-                className="absolute top-5 inset-x-0 [--duration:34s] [mask-image:linear-gradient(to_top,transparent_28%,#000_100%)]"
-              >
-                {thoughtMarqueeItems.map((th, idx) => (
-                  <figure
-                    key={idx}
-                    className="w-64 rounded-xl bg-white/[0.04] p-3.5 blur-[0.5px] transition-all duration-300 ease-out group-hover:blur-none"
-                  >
-                    <figcaption className="text-[11.5px] font-medium text-[#87CEFA]">
-                      {th.topic}
-                    </figcaption>
-                    <blockquote className="mt-1.5 text-[12px] text-neutral-300 line-clamp-2">
-                      {th.content}
-                    </blockquote>
-                  </figure>
-                ))}
-              </Marquee>
-            }
-          />
-        </BentoGrid>
+      {/* MagicBento 6-Card Workspace Grid */}
+      <section aria-label="Everyday overview cards" className="pb-4">
+        <MagicBento
+          items={bentoItems}
+          columns={4}
+          rowHeight={200}
+          gap={12}
+          radius={20}
+          enableBorderGlow
+          enableSpotlight
+          spotlightRadius={300}
+          clickEffect
+          enableStars={false}
+          particleCount={24}
+          enableTilt={false}
+          enableMagnetism={false}
+          textAutoHide
+          intro
+        />
       </section>
     </div>
   );

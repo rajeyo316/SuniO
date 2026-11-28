@@ -40,7 +40,25 @@ export interface UserProfile {
   name: string;
   language: AppLanguage;
   currency: string;
+  timezone?: string;
   updated_at: string;
+}
+
+export type VoiceMode = 'command' | 'live';
+
+export type LiveTalkStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'listening'
+  | 'speaking'
+  | 'muted';
+
+export interface LiveTalkMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  actions?: ExecutedActionRecord[];
+  createdAt: string;
 }
 
 export interface Conversation {
@@ -85,6 +103,7 @@ export interface ExecutedActionRecord {
     title?: string;
     due_at?: string;
     quantity?: string;
+    needed_date?: string;
     person?: string;
     content?: string;
     topic?: string;
@@ -124,6 +143,7 @@ export interface ExpenseRecord {
   currency: string;
   category: string;
   date: string;
+  expense_time?: string;
   notes: string;
   created_at: string;
   updated_at: string;
@@ -150,6 +170,8 @@ export interface GroceryRecord {
   message_id: number | null;
   item: string;
   quantity: string;
+  needed_date?: string | null;
+  category?: string;
   completed: number;
   created_at: string;
   updated_at: string;
@@ -245,6 +267,31 @@ export interface ProcessCommandResponse {
   needsClarification: boolean;
   clarificationQuestion: string | null;
   actions: ExecutedActionRecord[];
+  v2Actions?: Array<{
+    intent: string;
+    entities: {
+      item_name?: string | null;
+      canonical_item?: string | null;
+      amount_paise?: number | null;
+      currency?: string | null;
+      category?: string | null;
+      quantity?: number | null;
+      unit?: string | null;
+      needed_on_local_date?: string | null;
+      title?: string | null;
+      due_at_local?: string | null;
+      relative_minutes?: number | null;
+      person?: string | null;
+      content?: string | null;
+      expression?: string | null;
+      target_record_id?: string | null;
+      correction_of_action_index?: number | null;
+    };
+    source_span: string;
+    confidence: number;
+    needs_clarification: boolean;
+    clarification_question?: string | null;
+  }>;
   processSteps: ProcessTraceStep[];
   reasoning?: string | null;
   thinkingMs?: number | null;

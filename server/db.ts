@@ -30,6 +30,7 @@ export function initDatabase(): void {
       name TEXT NOT NULL DEFAULT '',
       language TEXT NOT NULL DEFAULT 'English',
       currency TEXT NOT NULL DEFAULT 'INR',
+      timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
       updated_at TEXT NOT NULL
     );
 
@@ -67,6 +68,7 @@ export function initDatabase(): void {
       currency TEXT NOT NULL DEFAULT 'INR',
       category TEXT NOT NULL DEFAULT 'Other',
       date TEXT NOT NULL,
+      expense_time TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -93,6 +95,8 @@ export function initDatabase(): void {
       message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
       item TEXT NOT NULL,
       quantity TEXT NOT NULL DEFAULT '',
+      needed_date TEXT,
+      category TEXT NOT NULL DEFAULT 'General',
       completed INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -228,6 +232,13 @@ export function initDatabase(): void {
       response_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS action_idempotency (
+      action_key TEXT PRIMARY KEY,
+      target_section TEXT NOT NULL,
+      record_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const messageCols = db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>;
@@ -252,9 +263,66 @@ export function initDatabase(): void {
     db.exec(`ALTER TABLE reminders ADD COLUMN timezone_offset_minutes INTEGER NOT NULL DEFAULT 0`);
   }
 
+  const profileCols = db.prepare(`PRAGMA table_info(profile)`).all() as Array<{ name: string }>;
+  if (!profileCols.some((c) => c.name === 'timezone')) {
+    db.exec(`ALTER TABLE profile ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'`);
+  }
+
+  const expenseCols = db.prepare(`PRAGMA table_info(expenses)`).all() as Array<{ name: string }>;
+  if (!expenseCols.some((c) => c.name === 'expense_time')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN expense_time TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!expenseCols.some((c) => c.name === 'amount_paise')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN amount_paise INTEGER`);
+    db.exec(`UPDATE expenses SET amount_paise = ROUND(amount * 100) WHERE amount_paise IS NULL`);
+  }
+  if (!expenseCols.some((c) => c.name === 'canonical_item')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN canonical_item TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!expenseCols.some((c) => c.name === 'quantity')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN quantity REAL`);
+  }
+  if (!expenseCols.some((c) => c.name === 'unit')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN unit TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!expenseCols.some((c) => c.name === 'correction_of_id')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN correction_of_id INTEGER`);
+  }
+
+  const groceryCols = db.prepare(`PRAGMA table_info(groceries)`).all() as Array<{ name: string }>;
+  if (!groceryCols.some((c) => c.name === 'needed_date')) {
+    db.exec(`ALTER TABLE groceries ADD COLUMN needed_date TEXT`);
+  }
+  if (!groceryCols.some((c) => c.name === 'category')) {
+    db.exec(`ALTER TABLE groceries ADD COLUMN category TEXT NOT NULL DEFAULT 'General'`);
+  }
+  if (!groceryCols.some((c) => c.name === 'canonical_item')) {
+    db.exec(`ALTER TABLE groceries ADD COLUMN canonical_item TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!groceryCols.some((c) => c.name === 'quantity_value')) {
+    db.exec(`ALTER TABLE groceries ADD COLUMN quantity_value REAL`);
+  }
+  if (!groceryCols.some((c) => c.name === 'unit')) {
+    db.exec(`ALTER TABLE groceries ADD COLUMN unit TEXT NOT NULL DEFAULT ''`);
+  }
+
+  const lentCols = db.prepare(`PRAGMA table_info(money_lent)`).all() as Array<{ name: string }>;
+  if (!lentCols.some((c) => c.name === 'amount_paise')) {
+    db.exec(`ALTER TABLE money_lent ADD COLUMN amount_paise INTEGER`);
+    db.exec(`UPDATE money_lent SET amount_paise = ROUND(amount * 100) WHERE amount_paise IS NULL`);
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_expenses_date_id ON expenses(date DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON reminders(status, due_at);
+    CREATE INDEX IF NOT EXISTS idx_groceries_completed_id ON groceries(completed, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_money_lent_status_id ON money_lent(status, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id, id);
+  `);
+
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT OR IGNORE INTO profile (id, name, language, currency, updated_at) VALUES (1, '', 'English', 'INR', ?)`
+    `INSERT OR IGNORE INTO profile (id, name, language, currency, timezone, updated_at) VALUES (1, '', 'English', 'INR', 'Asia/Kolkata', ?)`
   ).run(now);
 
   // Seed lightweight intent interpretation examples (not user data!) to guide mixed-intent & math routing
@@ -290,29 +358,34 @@ export function initDatabase(): void {
 
 export function getProfile(): UserProfile {
   const row = db
-    .prepare(`SELECT id, name, language, currency, updated_at FROM profile WHERE id = 1`)
+    .prepare(`SELECT id, name, language, currency, timezone, updated_at FROM profile WHERE id = 1`)
     .get() as UserProfile | undefined;
 
   if (!row) {
     const now = new Date().toISOString();
     db.prepare(
-      `INSERT INTO profile (id, name, language, currency, updated_at) VALUES (1, '', 'English', 'INR', ?)`
+      `INSERT INTO profile (id, name, language, currency, timezone, updated_at) VALUES (1, '', 'English', 'INR', 'Asia/Kolkata', ?)`
     ).run(now);
     return {
       id: 1,
       name: '',
       language: 'English',
       currency: 'INR',
+      timezone: 'Asia/Kolkata',
       updated_at: now,
     };
   }
-  return row;
+  return {
+    ...row,
+    timezone: row.timezone && row.timezone.trim() ? row.timezone.trim() : 'Asia/Kolkata',
+  };
 }
 
 export function updateProfile(fields: {
   name?: string;
   language?: AppLanguage;
   currency?: string;
+  timezone?: string;
 }): UserProfile {
   const current = getProfile();
   const nextName = fields.name !== undefined ? fields.name.trim() : current.name;
@@ -321,14 +394,15 @@ export function updateProfile(fields: {
     fields.currency !== undefined && fields.currency.trim()
       ? fields.currency.trim().toUpperCase()
       : current.currency;
+  const nextTimezone =
+    fields.timezone !== undefined && fields.timezone.trim()
+      ? fields.timezone.trim()
+      : current.timezone || 'Asia/Kolkata';
   const now = new Date().toISOString();
 
-  db.prepare(`UPDATE profile SET name = ?, language = ?, currency = ?, updated_at = ? WHERE id = 1`).run(
-    nextName,
-    nextLang,
-    nextCurrency,
-    now
-  );
+  db.prepare(
+    `UPDATE profile SET name = ?, language = ?, currency = ?, timezone = ?, updated_at = ? WHERE id = 1`
+  ).run(nextName, nextLang, nextCurrency, nextTimezone, now);
 
   return getProfile();
 }

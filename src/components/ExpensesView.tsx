@@ -303,7 +303,10 @@ export function ExpensesView({
                       <div className="mt-0.5 text-[12.5px] text-[#b4b4b4] flex items-center gap-2">
                         <span>{row.category}</span>
                         <span>·</span>
-                        <span className="tabular-nums">{row.date}</span>
+                        <span className="tabular-nums">
+                          {row.date}
+                          {row.expense_time ? ` · ${row.expense_time}` : ''}
+                        </span>
                       </div>
                     </div>
 

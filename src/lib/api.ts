@@ -1,0 +1,273 @@
+import type {
+  ActionTargetSection,
+  ActivityRecord,
+  AppLanguage,
+  Conversation,
+  ConversationMessage,
+  ExpenseRecord,
+  GroceryRecord,
+  InboxEventRecord,
+  MessageFeedback,
+  MoneyLentRecord,
+  NotificationStatusInfo,
+  ProcessCommandResponse,
+  ReminderRecord,
+  ThoughtRecord,
+  UserProfile,
+  WhatsAppStatusInfo,
+} from '../types';
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody.error) message = errBody.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getProfile: () => requestJson<UserProfile>('/api/profile'),
+  updateProfile: (payload: { name?: string; language?: AppLanguage; currency?: string }) =>
+    requestJson<UserProfile>('/api/profile', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  listConversations: () => requestJson<Conversation[]>('/api/conversations'),
+  getConversation: (id: number) =>
+    requestJson<{ messages: ConversationMessage[] }>(`/api/conversations/${id}`),
+  deleteConversation: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/conversations/${id}`, { method: 'DELETE' }),
+
+  processCommand: (payload: {
+    text?: string;
+    audioBase64?: string;
+    audioMimeType?: string;
+    source: 'voice' | 'text';
+    conversationId?: number | null;
+    language?: AppLanguage;
+    timezone?: string;
+    timezoneOffsetMinutes?: number;
+    idempotencyKey?: string;
+  }) =>
+    requestJson<ProcessCommandResponse>('/api/assistant/process', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        timezone:
+          payload.timezone ||
+          (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC'),
+        timezoneOffsetMinutes:
+          typeof payload.timezoneOffsetMinutes === 'number'
+            ? payload.timezoneOffsetMinutes
+            : new Date().getTimezoneOffset(),
+      }),
+    }),
+
+  editConversationTurn: (
+    conversationId: number,
+    payload: {
+      userMessageId: number;
+      newText: string;
+      language?: AppLanguage;
+      timezone?: string;
+      timezoneOffsetMinutes?: number;
+      idempotencyKey?: string;
+    }
+  ) =>
+    requestJson<ProcessCommandResponse>(`/api/conversations/${conversationId}/edit-turn`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        timezone:
+          payload.timezone ||
+          (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC'),
+        timezoneOffsetMinutes:
+          typeof payload.timezoneOffsetMinutes === 'number'
+            ? payload.timezoneOffsetMinutes
+            : new Date().getTimezoneOffset(),
+      }),
+    }),
+
+  setMessageFeedback: (messageId: number, feedback: MessageFeedback) =>
+    requestJson<{ ok: boolean; feedback: MessageFeedback }>(`/api/messages/${messageId}/feedback`, {
+      method: 'PATCH',
+      body: JSON.stringify({ feedback }),
+    }),
+
+  transcribeAudio: (payload: {
+    audioBase64: string;
+    audioMimeType: string;
+    language?: AppLanguage;
+  }) =>
+    requestJson<{ transcript: string }>('/api/assistant/transcribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateExecutedAction: (
+    targetSection: ActionTargetSection,
+    recordId: number,
+    assistantMessageId: number | undefined,
+    updates: Record<string, unknown>
+  ) =>
+    requestJson<{ ok: boolean; updatedSummary: string; updatedFields: Record<string, unknown> }>(
+      `/api/actions/${targetSection}/${recordId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ assistantMessageId, updates }),
+      }
+    ),
+
+  listExpenses: () =>
+    requestJson<{ items: ExpenseRecord[]; total: number; byCategory: Record<string, number> }>(
+      '/api/expenses'
+    ),
+  addExpense: (payload: {
+    item: string;
+    amount: number;
+    currency?: string;
+    category?: string;
+    date?: string;
+  }) =>
+    requestJson<{ items: ExpenseRecord[]; total: number; byCategory: Record<string, number> }>(
+      '/api/expenses',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  updateExpense: (id: number, payload: Partial<ExpenseRecord>) =>
+    requestJson<{ items: ExpenseRecord[]; total: number; byCategory: Record<string, number> }>(
+      `/api/expenses/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteExpense: (id: number) =>
+    requestJson<{ items: ExpenseRecord[]; total: number; byCategory: Record<string, number> }>(
+      `/api/expenses/${id}`,
+      { method: 'DELETE' }
+    ),
+
+  listReminders: () => requestJson<ReminderRecord[]>('/api/reminders'),
+  addReminder: (payload: { title: string; due_at: string; timezone?: string; timezoneOffsetMinutes?: number }) =>
+    requestJson<ReminderRecord[]>('/api/reminders', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        timezone:
+          payload.timezone ||
+          (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC'),
+        timezoneOffsetMinutes:
+          typeof payload.timezoneOffsetMinutes === 'number'
+            ? payload.timezoneOffsetMinutes
+            : new Date().getTimezoneOffset(),
+      }),
+    }),
+  updateReminder: (id: number, payload: { status?: 'upcoming' | 'completed'; title?: string; due_at?: string }) =>
+    requestJson<ReminderRecord[]>(`/api/reminders/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteReminder: (id: number) =>
+    requestJson<ReminderRecord[]>(`/api/reminders/${id}`, { method: 'DELETE' }),
+
+  listGroceries: () => requestJson<GroceryRecord[]>('/api/grocery'),
+  addGrocery: (payload: { item: string; quantity?: string }) =>
+    requestJson<GroceryRecord[]>('/api/grocery', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateGrocery: (id: number, payload: { completed?: boolean; item?: string; quantity?: string }) =>
+    requestJson<GroceryRecord[]>(`/api/grocery/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteGrocery: (id: number) =>
+    requestJson<GroceryRecord[]>(`/api/grocery/${id}`, { method: 'DELETE' }),
+
+  listMoneyLent: () =>
+    requestJson<{ items: MoneyLentRecord[]; pendingTotal: number; repaidTotal: number }>(
+      '/api/money-lent'
+    ),
+  addMoneyLent: (payload: { person: string; amount: number; date?: string; note?: string }) =>
+    requestJson<{ items: MoneyLentRecord[]; pendingTotal: number; repaidTotal: number }>(
+      '/api/money-lent',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  updateMoneyLent: (
+    id: number,
+    payload: { status?: 'pending' | 'repaid'; person?: string; amount?: number; date?: string }
+  ) =>
+    requestJson<{ items: MoneyLentRecord[]; pendingTotal: number; repaidTotal: number }>(
+      `/api/money-lent/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteMoneyLent: (id: number) =>
+    requestJson<{ items: MoneyLentRecord[]; pendingTotal: number; repaidTotal: number }>(
+      `/api/money-lent/${id}`,
+      { method: 'DELETE' }
+    ),
+
+  listThoughts: () => requestJson<ThoughtRecord[]>('/api/thoughts'),
+  addThought: (payload: { content: string; topic?: string }) =>
+    requestJson<ThoughtRecord[]>('/api/thoughts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateThought: (id: number, payload: { content?: string; topic?: string }) =>
+    requestJson<ThoughtRecord[]>(`/api/thoughts/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteThought: (id: number) =>
+    requestJson<ThoughtRecord[]>(`/api/thoughts/${id}`, { method: 'DELETE' }),
+
+  listInbox: () =>
+    requestJson<{ items: InboxEventRecord[]; unreadCount: number }>('/api/inbox'),
+  markInboxRead: (id: number) =>
+    requestJson<{ items: InboxEventRecord[]; unreadCount: number }>(`/api/inbox/${id}/read`, {
+      method: 'PATCH',
+    }),
+  markAllInboxRead: () =>
+    requestJson<{ items: InboxEventRecord[]; unreadCount: number }>('/api/inbox/read-all', {
+      method: 'POST',
+    }),
+
+  listActivity: (source?: string) =>
+    requestJson<ActivityRecord[]>(
+      source && source !== 'all' ? `/api/activity?source=${encodeURIComponent(source)}` : '/api/activity'
+    ),
+
+  getNotificationStatus: () => requestJson<NotificationStatusInfo>('/api/notifications/status'),
+  subscribePush: (subscription: PushSubscriptionJSON) =>
+    requestJson<{ saved: boolean }>('/api/notifications/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(subscription),
+    }),
+  unsubscribePush: (endpoint: string) =>
+    requestJson<{ ok: boolean }>('/api/notifications/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
+  checkDueReminders: () =>
+    requestJson<{ dueReminders: ReminderRecord[] }>('/api/notifications/due'),
+  ackNotification: (payload: { reminderId: number; delivered: boolean; error?: string }) =>
+    requestJson<{ ok: boolean }>('/api/notifications/ack', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getWhatsAppStatus: () => requestJson<WhatsAppStatusInfo>('/api/whatsapp/status'),
+};

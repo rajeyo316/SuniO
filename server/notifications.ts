@@ -1,0 +1,381 @@
+import * as webpush from 'web-push';
+import { createInboxEvent, db } from './db.ts';
+import type { NotificationStatusInfo, ReminderRecord } from '../src/types.ts';
+
+const ENV_VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
+const ENV_VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
+const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:notifications@areyo.local').trim();
+
+const MAX_TIMEOUT_MS = 2147483647; // ~24.8 days Node timer limit
+const scheduledTimers = new Map<number, NodeJS.Timeout>();
+
+let activeVapidPublicKey = ENV_VAPID_PUBLIC_KEY;
+let activeVapidPrivateKey = ENV_VAPID_PRIVATE_KEY;
+let vapidInitialized = false;
+let inFlightDueRun: Promise<ReminderRecord[]> | null = null;
+
+function ensureVapidKeys(): boolean {
+  if (vapidInitialized) {
+    return Boolean(activeVapidPublicKey && activeVapidPrivateKey);
+  }
+  vapidInitialized = true;
+
+  if (!activeVapidPublicKey || !activeVapidPrivateKey) {
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS push_vapid_keys (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          public_key TEXT NOT NULL,
+          private_key TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      const existing = db
+        .prepare(`SELECT public_key, private_key FROM push_vapid_keys WHERE id = 1`)
+        .get() as { public_key: string; private_key: string } | undefined;
+
+      if (existing?.public_key && existing?.private_key) {
+        activeVapidPublicKey = existing.public_key;
+        activeVapidPrivateKey = existing.private_key;
+      } else {
+        const generated = webpush.generateVAPIDKeys();
+        activeVapidPublicKey = generated.publicKey;
+        activeVapidPrivateKey = generated.privateKey;
+        db.prepare(
+          `INSERT INTO push_vapid_keys (id, public_key, private_key, created_at) VALUES (1, ?, ?, ?)`
+        ).run(activeVapidPublicKey, activeVapidPrivateKey, new Date().toISOString());
+      }
+    } catch (err) {
+      console.error('[AreyO Notifications] Failed to initialize VAPID keypair:', err);
+      return false;
+    }
+  }
+
+  if (activeVapidPublicKey && activeVapidPrivateKey) {
+    try {
+      webpush.setVapidDetails(VAPID_SUBJECT, activeVapidPublicKey, activeVapidPrivateKey);
+      return true;
+    } catch (err) {
+      console.error('[AreyO Notifications] Failed to configure VAPID details:', err);
+      return false;
+    }
+  }
+  return false;
+}
+
+export function clearScheduledReminderTimer(reminderId: number): void {
+  const existing = scheduledTimers.get(reminderId);
+  if (existing) {
+    clearTimeout(existing);
+    scheduledTimers.delete(reminderId);
+  }
+}
+
+function armExactTimer(reminderId: number, dueAt: string): void {
+  clearScheduledReminderTimer(reminderId);
+  const dueMs = Date.parse(dueAt);
+  if (Number.isNaN(dueMs)) return;
+
+  const delayMs = dueMs - Date.now();
+  if (delayMs > MAX_TIMEOUT_MS) {
+    // Will be picked up by periodic sweep as it gets closer
+    return;
+  }
+
+  const timer = setTimeout(() => {
+    scheduledTimers.delete(reminderId);
+    void processDueReminders().catch((err) => {
+      console.error('[AreyO Notifications] Exact timer dispatch error:', err);
+    });
+  }, Math.max(0, delayMs));
+
+  scheduledTimers.set(reminderId, timer);
+}
+
+export function getNotificationStatus(): NotificationStatusInfo {
+  const configured = ensureVapidKeys();
+  const subRow = db.prepare(`SELECT COUNT(*) as count FROM push_subscriptions`).get() as {
+    count: number;
+  };
+  const recentDeliveries = db
+    .prepare(
+      `SELECT id, reminder_id, scheduled_for, delivered_at, status, error
+       FROM notification_schedules
+       ORDER BY id DESC
+       LIMIT 20`
+    )
+    .all() as NotificationStatusInfo['recentDeliveries'];
+
+  return {
+    vapidConfigured: configured,
+    vapidPublicKey: configured ? activeVapidPublicKey : null,
+    subscriptionCount: subRow?.count || 0,
+    recentDeliveries,
+  };
+}
+
+export function savePushSubscription(subscription: {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}): { saved: boolean } {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO push_subscriptions (endpoint, keys_json, created_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(endpoint) DO UPDATE SET keys_json = excluded.keys_json`
+  ).run(subscription.endpoint, JSON.stringify(subscription.keys), now);
+  return { saved: true };
+}
+
+export function removePushSubscription(endpoint: string): void {
+  db.prepare(`DELETE FROM push_subscriptions WHERE endpoint = ?`).run(endpoint);
+}
+
+function formatReminderDueForInbox(dueAt: string, offsetMin = 0): string {
+  const ms = Date.parse(dueAt);
+  if (Number.isNaN(ms)) return dueAt;
+  const localMs = ms - offsetMin * 60 * 1000;
+  const d = new Date(localMs);
+  return d.toISOString().slice(0, 16).replace('T', ' ');
+}
+
+export function scheduleReminderNotification(reminderId: number, dueAt: string): void {
+  const rem = db
+    .prepare(`SELECT title, timezone, timezone_offset_minutes FROM reminders WHERE id = ?`)
+    .get(reminderId) as
+    | { title: string; timezone: string; timezone_offset_minutes: number }
+    | undefined;
+
+  const replaceTx = db.transaction(() => {
+    db.prepare(
+      `DELETE FROM notification_schedules WHERE reminder_id = ? AND status = 'scheduled'`
+    ).run(reminderId);
+    db.prepare(
+      `INSERT INTO notification_schedules (reminder_id, scheduled_for, status)
+       VALUES (?, ?, 'scheduled')`
+    ).run(reminderId, dueAt);
+  });
+  replaceTx();
+
+  if (rem) {
+    const existingInbox = db
+      .prepare(
+        `SELECT id FROM inbox_events WHERE event_type = 'reminder_scheduled' AND related_section = 'reminders' AND related_id = ?`
+      )
+      .get(reminderId) as { id: number } | undefined;
+    const dueLabel = formatReminderDueForInbox(dueAt, rem.timezone_offset_minutes || 0);
+    const msgText = `Scheduled for ${dueLabel}${rem.timezone && rem.timezone !== 'UTC' ? ` (${rem.timezone})` : ''}.`;
+    if (existingInbox) {
+      db.prepare(`UPDATE inbox_events SET title = ?, message = ?, delivery_status = 'scheduled' WHERE id = ?`).run(
+        `Reminder scheduled: ${rem.title}`,
+        msgText,
+        existingInbox.id
+      );
+    } else {
+      createInboxEvent({
+        eventType: 'reminder_scheduled',
+        title: `Reminder scheduled: ${rem.title}`,
+        message: msgText,
+        category: 'Reminders',
+        relatedSection: 'reminders',
+        relatedId: reminderId,
+        deliveryStatus: 'scheduled',
+      });
+    }
+  }
+
+  armExactTimer(reminderId, dueAt);
+}
+
+export function markBrowserNotificationDelivered(reminderId: number, delivered: boolean, error?: string): void {
+  const nowIso = new Date().toISOString();
+  if (delivered) {
+    db.prepare(
+      `UPDATE notification_schedules
+       SET delivered_at = COALESCE(delivered_at, ?),
+           status = CASE WHEN status = 'delivered_push' THEN 'delivered_push' ELSE 'delivered_browser' END,
+           error = CASE WHEN status = 'delivered_push' THEN error ELSE NULL END
+       WHERE reminder_id = ?`
+    ).run(nowIso, reminderId);
+
+    db.prepare(
+      `UPDATE inbox_events
+       SET delivery_status = CASE WHEN delivery_status = 'delivered_push' THEN 'delivered_push' ELSE 'delivered_browser' END
+       WHERE event_type = 'reminder_alert' AND related_section = 'reminders' AND related_id = ?`
+    ).run(reminderId);
+  } else if (error) {
+    db.prepare(
+      `UPDATE notification_schedules
+       SET status = CASE WHEN status = 'delivered_push' THEN 'delivered_push' ELSE 'failed' END,
+           error = CASE WHEN status = 'delivered_push' THEN error ELSE ? END
+       WHERE reminder_id = ?`
+    ).run(error, reminderId);
+
+    db.prepare(
+      `UPDATE inbox_events
+       SET delivery_status = CASE WHEN delivery_status = 'delivered_push' THEN 'delivered_push' ELSE 'failed' END,
+           message = CASE WHEN delivery_status = 'delivered_push' THEN message ELSE ? END
+       WHERE event_type = 'reminder_alert' AND related_section = 'reminders' AND related_id = ?`
+    ).run(`Reminder alert could not be pushed to browser: ${error}`, reminderId);
+  }
+}
+
+async function runProcessDueReminders(): Promise<ReminderRecord[]> {
+  const nowIso = new Date().toISOString();
+
+  // Atomically claim due un-notified reminders inside a transaction to strictly prevent duplicates
+  const claimedReminders = db.transaction((): ReminderRecord[] => {
+    const due = db
+      .prepare(
+        `SELECT * FROM reminders
+         WHERE status = 'upcoming'
+           AND notified_at IS NULL
+           AND datetime(due_at) <= datetime(?)`
+      )
+      .all(nowIso) as ReminderRecord[];
+
+    for (const rem of due) {
+      db.prepare(`UPDATE reminders SET notified_at = ?, updated_at = ? WHERE id = ?`).run(
+        nowIso,
+        nowIso,
+        rem.id
+      );
+      clearScheduledReminderTimer(rem.id);
+    }
+    return due;
+  })();
+
+  if (claimedReminders.length === 0) {
+    return [];
+  }
+
+  const subscriptions = db
+    .prepare(`SELECT id, endpoint, keys_json FROM push_subscriptions`)
+    .all() as Array<{ id: number; endpoint: string; keys_json: string }>;
+
+  const vapidReady = ensureVapidKeys();
+
+  for (const reminder of claimedReminders) {
+    let deliveredViaPush = false;
+    let pushError: string | null = null;
+
+    if (vapidReady && subscriptions.length > 0) {
+      const payload = JSON.stringify({
+        title: 'AreyO Reminder',
+        body: reminder.title,
+        section: 'reminders',
+        targetId: reminder.id,
+      });
+
+      for (const sub of subscriptions) {
+        try {
+          const keys = JSON.parse(sub.keys_json) as { p256dh: string; auth: string };
+          await webpush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys,
+            },
+            payload
+          );
+          deliveredViaPush = true;
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Push delivery failed';
+          pushError = message;
+          const statusCode = (err as { statusCode?: number }).statusCode;
+          if (statusCode === 404 || statusCode === 410) {
+            db.prepare(`DELETE FROM push_subscriptions WHERE id = ?`).run(sub.id);
+          }
+        }
+      }
+    } else if (!vapidReady) {
+      pushError = 'Server push keys not configured.';
+    } else {
+      pushError = 'Browser push subscription not registered yet; waiting for active browser permission.';
+    }
+
+    const finalStatus = deliveredViaPush
+      ? 'delivered_push'
+      : subscriptions.length > 0 && pushError
+      ? 'failed'
+      : 'pending_browser_permission';
+
+    const updated = db
+      .prepare(
+        `UPDATE notification_schedules
+         SET delivered_at = ?, status = ?, error = ?
+         WHERE reminder_id = ? AND status = 'scheduled'`
+      )
+      .run(
+        deliveredViaPush ? nowIso : null,
+        finalStatus,
+        deliveredViaPush ? null : pushError,
+        reminder.id
+      );
+
+    if (updated.changes === 0) {
+      db.prepare(
+        `INSERT INTO notification_schedules (reminder_id, scheduled_for, delivered_at, status, error)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(
+        reminder.id,
+        reminder.due_at,
+        deliveredViaPush ? nowIso : null,
+        finalStatus,
+        deliveredViaPush ? null : pushError
+      );
+    }
+
+    const alertMsg = deliveredViaPush
+      ? `Reminder triggered and delivered via push notification.`
+      : finalStatus === 'failed'
+      ? `Reminder is due now. Push delivery failed: ${pushError}`
+      : `Reminder is due now. Enable browser notifications in Settings for desktop alerts.`;
+
+    createInboxEvent({
+      eventType: 'reminder_alert',
+      title: `Reminder due: ${reminder.title}`,
+      message: alertMsg,
+      category: 'Reminders',
+      relatedSection: 'reminders',
+      relatedId: reminder.id,
+      deliveryStatus: finalStatus,
+    });
+  }
+
+  return claimedReminders;
+}
+
+export async function processDueReminders(): Promise<ReminderRecord[]> {
+  if (inFlightDueRun) {
+    return inFlightDueRun;
+  }
+  inFlightDueRun = runProcessDueReminders().finally(() => {
+    inFlightDueRun = null;
+  });
+  return inFlightDueRun;
+}
+
+export function startReminderScheduler(): NodeJS.Timeout {
+  ensureVapidKeys();
+
+  // Restore exact backend timers for all pending upcoming reminders on startup
+  const upcoming = db
+    .prepare(
+      `SELECT id, due_at FROM reminders WHERE status = 'upcoming' AND notified_at IS NULL`
+    )
+    .all() as Array<{ id: number; due_at: string }>;
+
+  for (const r of upcoming) {
+    armExactTimer(r.id, r.due_at);
+  }
+
+  void processDueReminders().catch((err) => {
+    console.error('[AreyO Notifications] Startup due check error:', err);
+  });
+
+  return setInterval(() => {
+    void processDueReminders().catch((err) => {
+      console.error('[AreyO Notifications] Scheduler sweep error:', err);
+    });
+  }, 15000);
+}

@@ -1,0 +1,778 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response } from 'express';
+import path from 'path';
+import fs from 'fs';
+import {
+  db,
+  getConversationMessages,
+  getProfile,
+  initDatabase,
+  listActivity,
+  listConversations,
+  listExpenses,
+  listGroceries,
+  listInboxEvents,
+  listMoneyLent,
+  listReminders,
+  listThoughts,
+  markAllInboxEventsRead,
+  markInboxEventRead,
+  updateMessageFeedback,
+  updateProfile,
+} from './server/db.ts';
+import {
+  processAssistantCommand,
+  transcribeAudioWithGemini35,
+  updateExistingActionRecord,
+} from './server/actionEngine.ts';
+import {
+  clearScheduledReminderTimer,
+  getNotificationStatus,
+  markBrowserNotificationDelivered,
+  processDueReminders,
+  removePushSubscription,
+  savePushSubscription,
+  scheduleReminderNotification,
+  startReminderScheduler,
+} from './server/notifications.ts';
+import {
+  getWhatsAppStatus,
+  handleIncomingWhatsAppPayload,
+  verifyWebhookChallenge,
+  verifyWebhookSignature,
+} from './server/whatsapp.ts';
+import type { ActionTargetSection, AppLanguage } from './src/types.ts';
+
+interface RequestWithRawBody extends Request {
+  rawBody?: Buffer;
+}
+
+const VALID_LANGUAGES: AppLanguage[] = [
+  'English',
+  'Hindi',
+  'Hinglish',
+  'Bengali',
+  'Telugu',
+  'Kannada',
+];
+
+async function startServer(): Promise<void> {
+  initDatabase();
+  startReminderScheduler();
+
+  const app = express();
+  app.use(
+    express.json({
+      limit: '16mb',
+      verify: (req, _res, buf) => {
+        (req as RequestWithRawBody).rawBody = buf;
+      },
+    })
+  );
+
+  // --- Profile & Language ---
+  app.get('/api/profile', (_req: Request, res: Response) => {
+    res.json(getProfile());
+  });
+
+  app.put('/api/profile', (req: Request, res: Response) => {
+    const { name, language, currency } = req.body as {
+      name?: string;
+      language?: AppLanguage;
+      currency?: string;
+    };
+    if (language && !VALID_LANGUAGES.includes(language)) {
+      res.status(400).json({ error: 'Unsupported language.' });
+      return;
+    }
+    res.json(updateProfile({ name, language, currency }));
+  });
+
+  // --- Conversations ---
+  app.get('/api/conversations', (_req: Request, res: Response) => {
+    res.json(listConversations());
+  });
+
+  app.get('/api/conversations/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid conversation ID.' });
+      return;
+    }
+    res.json({ messages: getConversationMessages(id) });
+  });
+
+  app.delete('/api/conversations/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid conversation ID.' });
+      return;
+    }
+    db.prepare(`DELETE FROM conversations WHERE id = ?`).run(id);
+    res.json({ ok: true });
+  });
+
+  // --- Assistant Command Processing (Voice Audio / Live Transcript / Typed Input) ---
+  app.post('/api/assistant/process', async (req: Request, res: Response) => {
+    try {
+      const {
+        text,
+        audioBase64,
+        audioMimeType,
+        source,
+        conversationId,
+        language,
+        timezone,
+        timezoneOffsetMinutes,
+        idempotencyKey,
+      } = req.body as {
+        text?: string;
+        audioBase64?: string;
+        audioMimeType?: string;
+        source?: 'voice' | 'text';
+        conversationId?: number | null;
+        language?: AppLanguage;
+        timezone?: string;
+        timezoneOffsetMinutes?: number;
+        idempotencyKey?: string;
+      };
+
+      if ((!text || !text.trim()) && (!audioBase64 || !audioMimeType)) {
+        res.status(400).json({ error: 'Please speak or enter a message first.' });
+        return;
+      }
+
+      if (language && !VALID_LANGUAGES.includes(language)) {
+        res.status(400).json({ error: 'Unsupported language.' });
+        return;
+      }
+
+      const result = await processAssistantCommand({
+        text: text?.trim(),
+        audioBase64,
+        audioMimeType,
+        source: source === 'voice' ? 'voice' : 'text',
+        conversationId: conversationId ? Number(conversationId) : null,
+        language,
+        timezone: timezone?.trim() || 'UTC',
+        timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to process request.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/conversations/:id/edit-turn', async (req: Request, res: Response) => {
+    const convId = Number(req.params.id);
+    if (!Number.isFinite(convId)) {
+      res.status(400).json({ error: 'Invalid conversation ID.' });
+      return;
+    }
+
+    try {
+      const { userMessageId, newText, language, timezone, timezoneOffsetMinutes, idempotencyKey } =
+        req.body as {
+          userMessageId?: number;
+          newText?: string;
+          language?: AppLanguage;
+          timezone?: string;
+          timezoneOffsetMinutes?: number;
+          idempotencyKey?: string;
+        };
+
+      if (!Number.isFinite(Number(userMessageId)) || !newText?.trim()) {
+        res.status(400).json({ error: 'Message ID and updated text are required.' });
+        return;
+      }
+
+      if (language && !VALID_LANGUAGES.includes(language)) {
+        res.status(400).json({ error: 'Unsupported language.' });
+        return;
+      }
+
+      const existingMsg = db
+        .prepare(`SELECT id, raw_text, source FROM messages WHERE id = ? AND conversation_id = ? AND role = 'user'`)
+        .get(Number(userMessageId), convId) as
+        | { id: number; raw_text: string; source: 'voice' | 'text' }
+        | undefined;
+
+      if (!existingMsg) {
+        res.status(404).json({ error: 'User message not found.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      db.transaction(() => {
+        db.prepare(
+          `INSERT INTO user_corrections (original_text, corrected_text, target_section, record_id, created_at)
+           VALUES (?, ?, 'conversation', ?, ?)`
+        ).run(existingMsg.raw_text, newText.trim(), existingMsg.id, now);
+        db.prepare(`DELETE FROM messages WHERE conversation_id = ? AND id >= ?`).run(
+          convId,
+          existingMsg.id
+        );
+      })();
+
+      const result = await processAssistantCommand({
+        text: newText.trim(),
+        source: existingMsg.source === 'voice' ? 'voice' : 'text',
+        conversationId: convId,
+        language,
+        timezone: timezone?.trim() || 'UTC',
+        timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to update message.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.patch('/api/messages/:id/feedback', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid message ID.' });
+      return;
+    }
+    const { feedback } = req.body as { feedback?: 'like' | 'dislike' | null };
+    if (feedback !== 'like' && feedback !== 'dislike' && feedback !== null) {
+      res.status(400).json({ error: 'Invalid feedback value.' });
+      return;
+    }
+    updateMessageFeedback(id, feedback);
+    res.json({ ok: true, feedback });
+  });
+
+  app.post('/api/assistant/transcribe', async (req: Request, res: Response) => {
+    try {
+      const { audioBase64, audioMimeType, language } = req.body as {
+        audioBase64?: string;
+        audioMimeType?: string;
+        language?: AppLanguage;
+      };
+
+      if (!audioBase64 || !audioMimeType) {
+        res.status(400).json({ error: 'Audio data is required for transcription.' });
+        return;
+      }
+
+      if (language && !VALID_LANGUAGES.includes(language)) {
+        res.status(400).json({ error: 'Unsupported language.' });
+        return;
+      }
+
+      const transcript = await transcribeAudioWithGemini35({
+        audioBase64,
+        audioMimeType,
+        language,
+      });
+
+      res.json({ transcript });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to transcribe audio.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // --- Inline Correction of Executed Action (No Duplicates) ---
+  app.patch('/api/actions/:targetSection/:recordId', (req: Request, res: Response) => {
+    const targetSection = req.params.targetSection as ActionTargetSection;
+    const recordId = Number(req.params.recordId);
+    const allowed: ActionTargetSection[] = ['expenses', 'reminders', 'grocery', 'money_lent', 'thoughts'];
+
+    if (!allowed.includes(targetSection) || !Number.isFinite(recordId)) {
+      res.status(400).json({ error: 'Invalid action target.' });
+      return;
+    }
+
+    try {
+      const { assistantMessageId, updates } = req.body as {
+        assistantMessageId?: number;
+        updates: Record<string, unknown>;
+      };
+
+      const result = updateExistingActionRecord({
+        targetSection,
+        recordId,
+        assistantMessageId,
+        updates: (updates || {}) as Parameters<typeof updateExistingActionRecord>[0]['updates'],
+      });
+
+      res.json({ ok: true, ...result });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to update record.';
+      res.status(404).json({ error: message });
+    }
+  });
+
+  // --- Expenses ---
+  app.get('/api/expenses', (_req: Request, res: Response) => {
+    res.json(listExpenses());
+  });
+
+  app.post('/api/expenses', (req: Request, res: Response) => {
+    const { item, amount, currency, category, date, notes } = req.body as {
+      item?: string;
+      amount?: number;
+      currency?: string;
+      category?: string;
+      date?: string;
+      notes?: string;
+    };
+    if (!item?.trim() || typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+      res.status(400).json({ error: 'Item and a positive amount are required.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const cur = (currency || getProfile().currency || 'INR').toUpperCase();
+    const cat = category?.trim() || 'Other';
+    const expDate = date?.trim() || now.slice(0, 10);
+
+    const info = db
+      .prepare(
+        `INSERT INTO expenses (item, amount, currency, category, date, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(item.trim(), amount, cur, cat, expDate, notes?.trim() || '', now, now);
+    const id = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+       VALUES ('text', 'expense_add', 'expenses', ?, ?, ?)`
+    ).run(id, `${item.trim()} (${cur} ${amount.toFixed(2)})`, now);
+
+    res.status(201).json(listExpenses());
+  });
+
+  app.patch('/api/expenses/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid expense ID.' });
+      return;
+    }
+    try {
+      updateExistingActionRecord({
+        targetSection: 'expenses',
+        recordId: id,
+        updates: req.body as Parameters<typeof updateExistingActionRecord>[0]['updates'],
+      });
+      res.json(listExpenses());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Expense not found.';
+      res.status(404).json({ error: message });
+    }
+  });
+
+  app.delete('/api/expenses/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid expense ID.' });
+      return;
+    }
+    db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
+    res.json(listExpenses());
+  });
+
+  // --- Reminders ---
+  app.get('/api/reminders', (_req: Request, res: Response) => {
+    res.json(listReminders());
+  });
+
+  app.post('/api/reminders', (req: Request, res: Response) => {
+    const { title, due_at, timezone, timezoneOffsetMinutes } = req.body as {
+      title?: string;
+      due_at?: string;
+      timezone?: string;
+      timezoneOffsetMinutes?: number;
+    };
+    if (!title?.trim() || !due_at || Number.isNaN(Date.parse(due_at))) {
+      res.status(400).json({ error: 'Reminder title and valid date/time are required.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const dueIso = new Date(due_at).toISOString();
+    const tz = timezone?.trim() || 'UTC';
+    const offset = typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0;
+    const info = db
+      .prepare(
+        `INSERT INTO reminders (title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'upcoming', 'text', ?, ?)`
+      )
+      .run(title.trim(), dueIso, tz, offset, now, now);
+    const id = Number(info.lastInsertRowid);
+    scheduleReminderNotification(id, dueIso);
+    db.prepare(
+      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+       VALUES ('text', 'reminder_add', 'reminders', ?, ?, ?)`
+    ).run(id, title.trim(), now);
+    res.status(201).json(listReminders());
+  });
+
+  app.patch('/api/reminders/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid reminder ID.' });
+      return;
+    }
+    const { status, title, due_at } = req.body as {
+      status?: 'upcoming' | 'completed';
+      title?: string;
+      due_at?: string;
+    };
+    const now = new Date().toISOString();
+    if (status === 'upcoming' || status === 'completed') {
+      db.prepare(`UPDATE reminders SET status = ?, updated_at = ? WHERE id = ?`).run(status, now, id);
+      if (status === 'completed') {
+        clearScheduledReminderTimer(id);
+      } else {
+        const row = db.prepare(`SELECT due_at FROM reminders WHERE id = ?`).get(id) as
+          | { due_at: string }
+          | undefined;
+        if (row) scheduleReminderNotification(id, row.due_at);
+      }
+    }
+    if (title !== undefined || due_at !== undefined) {
+      updateExistingActionRecord({
+        targetSection: 'reminders',
+        recordId: id,
+        updates: { title, due_at },
+      });
+      if (due_at && !Number.isNaN(Date.parse(due_at))) {
+        scheduleReminderNotification(id, new Date(due_at).toISOString());
+      }
+    }
+    res.json(listReminders());
+  });
+
+  app.delete('/api/reminders/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid reminder ID.' });
+      return;
+    }
+    clearScheduledReminderTimer(id);
+    db.prepare(`DELETE FROM reminders WHERE id = ?`).run(id);
+    res.json(listReminders());
+  });
+
+  // --- Grocery ---
+  app.get('/api/grocery', (_req: Request, res: Response) => {
+    res.json(listGroceries());
+  });
+
+  app.post('/api/grocery', (req: Request, res: Response) => {
+    const { item, quantity } = req.body as { item?: string; quantity?: string };
+    if (!item?.trim()) {
+      res.status(400).json({ error: 'Item name is required.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const info = db
+      .prepare(
+        `INSERT INTO groceries (item, quantity, completed, created_at, updated_at)
+         VALUES (?, ?, 0, ?, ?)`
+      )
+      .run(item.trim(), quantity?.trim() || '', now, now);
+    const id = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+       VALUES ('text', 'grocery_add', 'grocery', ?, ?, ?)`
+    ).run(id, quantity?.trim() ? `${item.trim()} (${quantity.trim()})` : item.trim(), now);
+    res.status(201).json(listGroceries());
+  });
+
+  app.patch('/api/grocery/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid grocery ID.' });
+      return;
+    }
+    const { completed, item, quantity } = req.body as {
+      completed?: boolean;
+      item?: string;
+      quantity?: string;
+    };
+    const now = new Date().toISOString();
+    if (typeof completed === 'boolean') {
+      db.prepare(`UPDATE groceries SET completed = ?, updated_at = ? WHERE id = ?`).run(
+        completed ? 1 : 0,
+        now,
+        id
+      );
+    }
+    if (item !== undefined || quantity !== undefined) {
+      updateExistingActionRecord({
+        targetSection: 'grocery',
+        recordId: id,
+        updates: { item, quantity },
+      });
+    }
+    res.json(listGroceries());
+  });
+
+  app.delete('/api/grocery/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid grocery ID.' });
+      return;
+    }
+    db.prepare(`DELETE FROM groceries WHERE id = ?`).run(id);
+    res.json(listGroceries());
+  });
+
+  // --- Money Lent ---
+  app.get('/api/money-lent', (_req: Request, res: Response) => {
+    res.json(listMoneyLent());
+  });
+
+  app.post('/api/money-lent', (req: Request, res: Response) => {
+    const { person, amount, currency, date, note } = req.body as {
+      person?: string;
+      amount?: number;
+      currency?: string;
+      date?: string;
+      note?: string;
+    };
+    if (!person?.trim() || typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+      res.status(400).json({ error: 'Recipient name and positive amount are required.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const cur = (currency || getProfile().currency || 'INR').toUpperCase();
+    const info = db
+      .prepare(
+        `INSERT INTO money_lent (person, amount, currency, date, status, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`
+      )
+      .run(person.trim(), amount, cur, date?.trim() || now.slice(0, 10), note?.trim() || '', now, now);
+    const id = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+       VALUES ('text', 'money_lent_add', 'money_lent', ?, ?, ?)`
+    ).run(id, `${person.trim()} (${cur} ${amount.toFixed(2)})`, now);
+    res.status(201).json(listMoneyLent());
+  });
+
+  app.patch('/api/money-lent/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid record ID.' });
+      return;
+    }
+    const { status, person, amount, date } = req.body as {
+      status?: 'pending' | 'repaid';
+      person?: string;
+      amount?: number;
+      date?: string;
+    };
+    const now = new Date().toISOString();
+    if (status === 'pending' || status === 'repaid') {
+      db.prepare(`UPDATE money_lent SET status = ?, repaid_at = ?, updated_at = ? WHERE id = ?`).run(
+        status,
+        status === 'repaid' ? now : null,
+        now,
+        id
+      );
+    }
+    if (person !== undefined || amount !== undefined || date !== undefined) {
+      updateExistingActionRecord({
+        targetSection: 'money_lent',
+        recordId: id,
+        updates: { person, amount, date },
+      });
+    }
+    res.json(listMoneyLent());
+  });
+
+  app.delete('/api/money-lent/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid record ID.' });
+      return;
+    }
+    db.prepare(`DELETE FROM money_lent WHERE id = ?`).run(id);
+    res.json(listMoneyLent());
+  });
+
+  // --- Thoughts ---
+  app.get('/api/thoughts', (_req: Request, res: Response) => {
+    res.json(listThoughts());
+  });
+
+  app.post('/api/thoughts', (req: Request, res: Response) => {
+    const { content, topic } = req.body as { content?: string; topic?: string };
+    if (!content?.trim()) {
+      res.status(400).json({ error: 'Thought content is required.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const info = db
+      .prepare(`INSERT INTO thoughts (content, topic, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+      .run(content.trim(), topic?.trim() || 'General', now, now);
+    const id = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+       VALUES ('text', 'thought_add', 'thoughts', ?, ?, ?)`
+    ).run(id, content.trim(), now);
+    res.status(201).json(listThoughts());
+  });
+
+  app.patch('/api/thoughts/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid thought ID.' });
+      return;
+    }
+    try {
+      updateExistingActionRecord({
+        targetSection: 'thoughts',
+        recordId: id,
+        updates: req.body as Parameters<typeof updateExistingActionRecord>[0]['updates'],
+      });
+      res.json(listThoughts());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Thought not found.';
+      res.status(404).json({ error: message });
+    }
+  });
+
+  app.delete('/api/thoughts/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid thought ID.' });
+      return;
+    }
+    db.prepare(`DELETE FROM thoughts WHERE id = ?`).run(id);
+    res.json(listThoughts());
+  });
+
+  // --- Inbox (Real Notifications & Scheduled Alerts) ---
+  app.get('/api/inbox', (_req: Request, res: Response) => {
+    res.json(listInboxEvents());
+  });
+
+  app.patch('/api/inbox/:id/read', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: 'Invalid inbox item ID.' });
+      return;
+    }
+    res.json(markInboxEventRead(id));
+  });
+
+  app.post('/api/inbox/read-all', (_req: Request, res: Response) => {
+    res.json(markAllInboxEventsRead());
+  });
+
+  // --- Activity Log ---
+  app.get('/api/activity', (req: Request, res: Response) => {
+    const source = typeof req.query.source === 'string' ? req.query.source : undefined;
+    res.json(listActivity(source));
+  });
+
+  // --- Notifications & Web Push ---
+  app.get('/api/notifications/status', (_req: Request, res: Response) => {
+    res.json(getNotificationStatus());
+  });
+
+  app.post('/api/notifications/subscribe', (req: Request, res: Response) => {
+    const sub = req.body as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+    if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
+      res.status(400).json({ error: 'Invalid push subscription payload.' });
+      return;
+    }
+    res.json(
+      savePushSubscription({
+        endpoint: sub.endpoint,
+        keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+      })
+    );
+  });
+
+  app.post('/api/notifications/unsubscribe', (req: Request, res: Response) => {
+    const { endpoint } = req.body as { endpoint?: string };
+    if (endpoint) removePushSubscription(endpoint);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/notifications/due', async (_req: Request, res: Response) => {
+    const due = await processDueReminders();
+    res.json({ dueReminders: due });
+  });
+
+  app.post('/api/notifications/ack', (req: Request, res: Response) => {
+    const { reminderId, delivered, error } = req.body as {
+      reminderId?: number;
+      delivered?: boolean;
+      error?: string;
+    };
+    if (!Number.isFinite(Number(reminderId))) {
+      res.status(400).json({ error: 'Invalid reminderId.' });
+      return;
+    }
+    markBrowserNotificationDelivered(Number(reminderId), Boolean(delivered), error);
+    res.json({ ok: true });
+  });
+
+  // --- Official WhatsApp Cloud API ---
+  app.get('/api/whatsapp/status', (_req: Request, res: Response) => {
+    res.json(getWhatsAppStatus());
+  });
+
+  app.get('/api/whatsapp/webhook', (req: Request, res: Response) => {
+    const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : undefined;
+    const token =
+      typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : undefined;
+    const challenge =
+      typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : undefined;
+
+    const verification = verifyWebhookChallenge({ mode, token, challenge });
+    res.status(verification.status).send(verification.body);
+  });
+
+  app.post('/api/whatsapp/webhook', async (req: Request, res: Response) => {
+    const sig = req.header('x-hub-signature-256');
+    const rawBody = (req as RequestWithRawBody).rawBody;
+    if (!verifyWebhookSignature(rawBody, sig)) {
+      res.status(401).json({ error: 'Invalid WhatsApp webhook signature.' });
+      return;
+    }
+    await handleIncomingWhatsAppPayload(req.body);
+    res.status(200).json({ status: 'received' });
+  });
+
+  // --- Vite Dev Middleware / Production Static Serving ---
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output missing. Run npm run build first.');
+      }
+    });
+  }
+
+  const PORT = Number(process.env.PORT) || 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`AreyO server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

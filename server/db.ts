@@ -1,0 +1,528 @@
+import Database from 'better-sqlite3';
+import path from 'path';
+import type {
+  ActivityRecord,
+  AppLanguage,
+  Conversation,
+  ConversationMessage,
+  ExecutedActionRecord,
+  ExpenseRecord,
+  GroceryRecord,
+  InboxEventRecord,
+  MessageFeedback,
+  MoneyLentRecord,
+  ProcessTraceStep,
+  ReminderRecord,
+  ThoughtRecord,
+  UserProfile,
+} from '../src/types.ts';
+
+const DB_PATH = process.env.AREYO_DB_PATH || path.resolve(process.cwd(), 'areyo.db');
+
+export const db = new Database(DB_PATH);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+export function initDatabase(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS profile (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      name TEXT NOT NULL DEFAULT '',
+      language TEXT NOT NULL DEFAULT 'English',
+      currency TEXT NOT NULL DEFAULT 'INR',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS conversations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'English',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+      source TEXT NOT NULL CHECK (source IN ('voice', 'text', 'whatsapp')),
+      raw_text TEXT NOT NULL,
+      transcript_language TEXT NOT NULL DEFAULT 'English',
+      needs_clarification INTEGER NOT NULL DEFAULT 0,
+      clarification_question TEXT,
+      actions_json TEXT NOT NULL DEFAULT '[]',
+      trace_steps_json TEXT NOT NULL DEFAULT '[]',
+      reasoning TEXT,
+      thinking_ms INTEGER,
+      feedback TEXT CHECK (feedback IN ('like', 'dislike')),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+      message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+      item TEXT NOT NULL,
+      amount REAL NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      category TEXT NOT NULL DEFAULT 'Other',
+      date TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS reminders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+      message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      due_at TEXT NOT NULL,
+      timezone TEXT NOT NULL DEFAULT 'UTC',
+      timezone_offset_minutes INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming', 'completed')),
+      notified_at TEXT,
+      source TEXT NOT NULL DEFAULT 'voice' CHECK (source IN ('voice', 'text', 'whatsapp')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS groceries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+      message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+      item TEXT NOT NULL,
+      quantity TEXT NOT NULL DEFAULT '',
+      completed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS money_lent (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+      message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+      person TEXT NOT NULL,
+      amount REAL NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      date TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'repaid')),
+      repaid_at TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS thoughts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+      message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+      content TEXT NOT NULL,
+      topic TEXT NOT NULL DEFAULT 'General',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS activity_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source TEXT NOT NULL CHECK (source IN ('voice', 'text', 'whatsapp')),
+      action_type TEXT NOT NULL,
+      target_section TEXT NOT NULL,
+      target_id INTEGER NOT NULL,
+      summary TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT NOT NULL UNIQUE,
+      keys_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_schedules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+      scheduled_for TEXT NOT NULL,
+      delivered_at TEXT,
+      status TEXT NOT NULL DEFAULT 'scheduled',
+      error TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS whatsapp_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      wa_message_id TEXT,
+      from_number TEXT,
+      message_type TEXT NOT NULL,
+      raw_content TEXT NOT NULL,
+      status TEXT NOT NULL,
+      error TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS recognized_intents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+      message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+      intent_type TEXT NOT NULL,
+      entities_json TEXT NOT NULL DEFAULT '{}',
+      confidence REAL NOT NULL DEFAULT 1.0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_vocabulary (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      term TEXT NOT NULL,
+      canonical_value TEXT NOT NULL,
+      target_section TEXT NOT NULL,
+      preferred_category TEXT NOT NULL DEFAULT '',
+      usage_count INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL,
+      UNIQUE(term, target_section)
+    );
+
+    CREATE TABLE IF NOT EXISTS intent_examples (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      language TEXT NOT NULL DEFAULT 'Hinglish',
+      phrase TEXT NOT NULL UNIQUE,
+      intent_summary TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_corrections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      original_text TEXT NOT NULL,
+      corrected_text TEXT NOT NULL,
+      target_section TEXT NOT NULL,
+      record_id INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS calculation_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+      message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+      label TEXT NOT NULL DEFAULT '',
+      operator TEXT NOT NULL DEFAULT '+',
+      amount_paise INTEGER NOT NULL,
+      is_expense INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS inbox_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_type TEXT NOT NULL CHECK (event_type IN ('reminder_scheduled', 'reminder_alert', 'system_notice')),
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Reminders',
+      related_section TEXT,
+      related_id INTEGER,
+      delivery_status TEXT NOT NULL DEFAULT 'scheduled',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      read_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key TEXT PRIMARY KEY,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const messageCols = db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>;
+  if (!messageCols.some((c) => c.name === 'trace_steps_json')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN trace_steps_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (!messageCols.some((c) => c.name === 'reasoning')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN reasoning TEXT`);
+  }
+  if (!messageCols.some((c) => c.name === 'thinking_ms')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN thinking_ms INTEGER`);
+  }
+  if (!messageCols.some((c) => c.name === 'feedback')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN feedback TEXT`);
+  }
+
+  const reminderCols = db.prepare(`PRAGMA table_info(reminders)`).all() as Array<{ name: string }>;
+  if (!reminderCols.some((c) => c.name === 'timezone')) {
+    db.exec(`ALTER TABLE reminders ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'`);
+  }
+  if (!reminderCols.some((c) => c.name === 'timezone_offset_minutes')) {
+    db.exec(`ALTER TABLE reminders ADD COLUMN timezone_offset_minutes INTEGER NOT NULL DEFAULT 0`);
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT OR IGNORE INTO profile (id, name, language, currency, updated_at) VALUES (1, '', 'English', 'INR', ?)`
+  ).run(now);
+
+  // Seed lightweight intent interpretation examples (not user data!) to guide mixed-intent & math routing
+  const exampleCount = db.prepare(`SELECT COUNT(*) AS count FROM intent_examples`).get() as {
+    count: number;
+  };
+  if ((exampleCount?.count || 0) === 0) {
+    const insertEx = db.prepare(
+      `INSERT OR IGNORE INTO intent_examples (language, phrase, intent_summary, created_at) VALUES (?, ?, ?, ?)`
+    );
+    insertEx.run(
+      'Hinglish',
+      '100 plus 50. Nahi, 20 minus kar do.',
+      'Pure math calculation only (result 130). Do NOT create an expense record.',
+      now
+    );
+    insertEx.run(
+      'Hinglish',
+      'Aaj 60 rupaye aloo par kharch hue. Rahul ko 500 udhaar diye. Kal 8 baje dawai yaad dilana. Aur bread grocery mein add kar do.',
+      'Emit 4 actions: expense_add(Aloo, 60), money_lent_add(Rahul, 500), reminder_add(Dawai / Take medicine, tomorrow 08:00 local), grocery_add(Bread).',
+      now
+    );
+    insertEx.run(
+      'Hinglish',
+      '60 plus 30. Isme 20 minus kar do. Ab 5 se multiply kar.',
+      'Pure sequential math calculation ((60 + 30 - 20) * 5 = 350). Do NOT log as expense.',
+      now
+    );
+  }
+
+  pruneOldIdempotencyKeys();
+}
+
+export function getProfile(): UserProfile {
+  const row = db
+    .prepare(`SELECT id, name, language, currency, updated_at FROM profile WHERE id = 1`)
+    .get() as UserProfile | undefined;
+
+  if (!row) {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO profile (id, name, language, currency, updated_at) VALUES (1, '', 'English', 'INR', ?)`
+    ).run(now);
+    return {
+      id: 1,
+      name: '',
+      language: 'English',
+      currency: 'INR',
+      updated_at: now,
+    };
+  }
+  return row;
+}
+
+export function updateProfile(fields: {
+  name?: string;
+  language?: AppLanguage;
+  currency?: string;
+}): UserProfile {
+  const current = getProfile();
+  const nextName = fields.name !== undefined ? fields.name.trim() : current.name;
+  const nextLang = fields.language !== undefined ? fields.language : current.language;
+  const nextCurrency =
+    fields.currency !== undefined && fields.currency.trim()
+      ? fields.currency.trim().toUpperCase()
+      : current.currency;
+  const now = new Date().toISOString();
+
+  db.prepare(`UPDATE profile SET name = ?, language = ?, currency = ?, updated_at = ? WHERE id = 1`).run(
+    nextName,
+    nextLang,
+    nextCurrency,
+    now
+  );
+
+  return getProfile();
+}
+
+export function listConversations(): Conversation[] {
+  return db
+    .prepare(
+      `SELECT c.id, c.title, c.language, c.created_at, c.updated_at,
+        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+       FROM conversations c
+       ORDER BY c.updated_at DESC
+       LIMIT 30`
+    )
+    .all() as Conversation[];
+}
+
+export function getConversationMessages(conversationId: number): ConversationMessage[] {
+  const rows = db
+    .prepare(
+      `SELECT id, conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, reasoning, thinking_ms, feedback, created_at
+       FROM messages
+       WHERE conversation_id = ?
+       ORDER BY id ASC`
+    )
+    .all(conversationId) as Array<{
+    id: number;
+    conversation_id: number;
+    role: 'user' | 'assistant';
+    source: 'voice' | 'text' | 'whatsapp';
+    raw_text: string;
+    transcript_language: AppLanguage;
+    needs_clarification: number;
+    clarification_question: string | null;
+    actions_json: string;
+    trace_steps_json: string;
+    reasoning: string | null;
+    thinking_ms: number | null;
+    feedback: MessageFeedback;
+    created_at: string;
+  }>;
+
+  return rows.map((r) => {
+    let parsed: ExecutedActionRecord[] = [];
+    try {
+      parsed = JSON.parse(r.actions_json || '[]') as ExecutedActionRecord[];
+    } catch {
+      parsed = [];
+    }
+    let parsedTrace: ProcessTraceStep[] = [];
+    try {
+      parsedTrace = JSON.parse(r.trace_steps_json || '[]') as ProcessTraceStep[];
+    } catch {
+      parsedTrace = [];
+    }
+    return {
+      id: r.id,
+      conversation_id: r.conversation_id,
+      role: r.role,
+      source: r.source,
+      raw_text: r.raw_text,
+      transcript_language: r.transcript_language,
+      needs_clarification: Boolean(r.needs_clarification),
+      clarification_question: r.clarification_question,
+      actions: parsed,
+      trace_steps: parsedTrace,
+      reasoning: r.reasoning ?? null,
+      thinking_ms: r.thinking_ms ?? null,
+      feedback: r.feedback ?? null,
+      created_at: r.created_at,
+    };
+  });
+}
+
+export function updateMessageFeedback(messageId: number, feedback: MessageFeedback): void {
+  db.prepare(`UPDATE messages SET feedback = ? WHERE id = ?`).run(feedback ?? null, messageId);
+}
+
+export function listExpenses(): { items: ExpenseRecord[]; total: number; byCategory: Record<string, number> } {
+  const items = db
+    .prepare(`SELECT * FROM expenses ORDER BY date DESC, id DESC`)
+    .all() as ExpenseRecord[];
+  const byCategory: Record<string, number> = {};
+  let total = 0;
+  for (const exp of items) {
+    total += Number(exp.amount) || 0;
+    byCategory[exp.category] = (byCategory[exp.category] || 0) + (Number(exp.amount) || 0);
+  }
+  return { items, total: Number(total.toFixed(2)), byCategory };
+}
+
+export function listReminders(): ReminderRecord[] {
+  return db
+    .prepare(`SELECT * FROM reminders ORDER BY status ASC, due_at ASC, id DESC`)
+    .all() as ReminderRecord[];
+}
+
+export function listGroceries(): GroceryRecord[] {
+  return db
+    .prepare(`SELECT * FROM groceries ORDER BY completed ASC, id DESC`)
+    .all() as GroceryRecord[];
+}
+
+export function listMoneyLent(): { items: MoneyLentRecord[]; pendingTotal: number; repaidTotal: number } {
+  const items = db
+    .prepare(`SELECT * FROM money_lent ORDER BY status ASC, date DESC, id DESC`)
+    .all() as MoneyLentRecord[];
+  let pendingTotal = 0;
+  let repaidTotal = 0;
+  for (const row of items) {
+    if (row.status === 'pending') {
+      pendingTotal += Number(row.amount) || 0;
+    } else {
+      repaidTotal += Number(row.amount) || 0;
+    }
+  }
+  return {
+    items,
+    pendingTotal: Number(pendingTotal.toFixed(2)),
+    repaidTotal: Number(repaidTotal.toFixed(2)),
+  };
+}
+
+export function listThoughts(): ThoughtRecord[] {
+  return db.prepare(`SELECT * FROM thoughts ORDER BY id DESC`).all() as ThoughtRecord[];
+}
+
+export function listActivity(sourceFilter?: string): ActivityRecord[] {
+  if (sourceFilter && ['voice', 'text', 'whatsapp'].includes(sourceFilter)) {
+    return db
+      .prepare(`SELECT * FROM activity_log WHERE source = ? ORDER BY id DESC LIMIT 200`)
+      .all(sourceFilter) as ActivityRecord[];
+  }
+  return db.prepare(`SELECT * FROM activity_log ORDER BY id DESC LIMIT 200`).all() as ActivityRecord[];
+}
+
+export function createInboxEvent(params: {
+  eventType: 'reminder_scheduled' | 'reminder_alert' | 'system_notice';
+  title: string;
+  message: string;
+  category?: string;
+  relatedSection?: string | null;
+  relatedId?: number | null;
+  deliveryStatus?: string;
+}): number {
+  const now = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT INTO inbox_events (event_type, title, message, category, related_section, related_id, delivery_status, is_read, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    )
+    .run(
+      params.eventType,
+      params.title,
+      params.message,
+      params.category || 'Reminders',
+      params.relatedSection ?? null,
+      params.relatedId ?? null,
+      params.deliveryStatus || 'scheduled',
+      now
+    );
+  return Number(info.lastInsertRowid);
+}
+
+export function listInboxEvents(): { items: InboxEventRecord[]; unreadCount: number } {
+  const items = db
+    .prepare(`SELECT * FROM inbox_events ORDER BY id DESC LIMIT 150`)
+    .all() as InboxEventRecord[];
+  const unreadRow = db
+    .prepare(`SELECT COUNT(*) AS count FROM inbox_events WHERE is_read = 0`)
+    .get() as { count: number };
+  return {
+    items,
+    unreadCount: unreadRow?.count || 0,
+  };
+}
+
+export function markInboxEventRead(id: number): { items: InboxEventRecord[]; unreadCount: number } {
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE inbox_events SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE id = ?`).run(
+    now,
+    id
+  );
+  return listInboxEvents();
+}
+
+export function markAllInboxEventsRead(): { items: InboxEventRecord[]; unreadCount: number } {
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE inbox_events SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE is_read = 0`).run(
+    now
+  );
+  return listInboxEvents();
+}
+
+export function pruneOldIdempotencyKeys(): void {
+  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  db.prepare(`DELETE FROM idempotency_keys WHERE created_at < ?`).run(cutoffIso);
+}

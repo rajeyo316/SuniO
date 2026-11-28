@@ -1,0 +1,241 @@
+import React, { useEffect, useState } from 'react';
+import { Bell, Check, MessageSquare, User } from 'lucide-react';
+import { api } from '../lib/api';
+import {
+  APP_LANGUAGES,
+  type AppLanguage,
+  type NotificationStatusInfo,
+  type UserProfile,
+  type WhatsAppStatusInfo,
+} from '../types';
+import { MagneticButton, SplitHeading } from './Two26Motion';
+
+interface SettingsViewProps {
+  profile: UserProfile | null;
+  onSaveProfile: (payload: { name?: string; language?: AppLanguage; currency?: string }) => Promise<void>;
+  notificationPermission: NotificationPermission | 'unsupported';
+  onRequestNotificationPermission: () => Promise<void>;
+  pushSubscribed: boolean;
+  onEnableWebPush: () => Promise<void>;
+}
+
+export function SettingsView({
+  profile,
+  onSaveProfile,
+  notificationPermission,
+  onRequestNotificationPermission,
+  pushSubscribed,
+  onEnableWebPush,
+}: SettingsViewProps) {
+  const [name, setName] = useState(profile?.name || '');
+  const [language, setLanguage] = useState<AppLanguage>(profile?.language || 'English');
+  const [currency, setCurrency] = useState(profile?.currency || 'INR');
+  const [savedBanner, setSavedBanner] = useState(false);
+
+  const [notifStatus, setNotifStatus] = useState<NotificationStatusInfo | null>(null);
+  const [waStatus, setWaStatus] = useState<WhatsAppStatusInfo | null>(null);
+
+  useEffect(() => {
+    setName(profile?.name || '');
+    setLanguage(profile?.language || 'English');
+    setCurrency(profile?.currency || 'INR');
+  }, [profile]);
+
+  useEffect(() => {
+    void api.getNotificationStatus().then(setNotifStatus).catch(() => {});
+    void api.getWhatsAppStatus().then(setWaStatus).catch(() => {});
+  }, [pushSubscribed]);
+
+  const handleProfileSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await onSaveProfile({ name, language, currency });
+    setSavedBanner(true);
+    setTimeout(() => setSavedBanner(false), 2500);
+  };
+
+  const webhookUrl =
+    typeof window !== 'undefined' && waStatus
+      ? `${window.location.origin}${waStatus.webhookPath}`
+      : '/api/whatsapp/webhook';
+
+  return (
+    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-8">
+      <div className="border-b border-[#383838] pb-6">
+        <p className="text-[12px] uppercase tracking-[0.12em] text-[#b4b4b4] mb-2">
+          Preferences &amp; Integrations
+        </p>
+        <SplitHeading revealKey="settings" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+          SETTINGS
+        </SplitHeading>
+      </div>
+
+      {/* Profile & Language */}
+      <form
+        onSubmit={(e) => void handleProfileSubmit(e)}
+        className="bg-[#303030] border border-[#383838] rounded-2xl p-6 space-y-5"
+      >
+        <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
+          <User className="w-4 h-4 text-[#2F6BFF]" />
+          Profile &amp; Language
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[12px] text-[#b4b4b4]">Your Name</span>
+            <input
+              type="text"
+              placeholder="Enter your name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#b4b4b4] focus:outline-none focus:border-[#2F6BFF]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[12px] text-[#b4b4b4]">App Language</span>
+            <select
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as AppLanguage)}
+              className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
+            >
+              {APP_LANGUAGES.map((l) => (
+                <option key={l} value={l} className="bg-[#303030]">
+                  {l}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[12px] text-[#b4b4b4]">Default Currency</span>
+            <input
+              type="text"
+              maxLength={5}
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+              className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
+            />
+          </label>
+        </div>
+
+        <div className="flex items-center justify-between pt-1">
+          <div className="text-[13px] text-emerald-400">
+            {savedBanner && (
+              <span className="inline-flex items-center gap-1.5">
+                <Check className="w-4 h-4" />
+                Saved
+              </span>
+            )}
+          </div>
+          <MagneticButton type="submit">Save Preferences</MagneticButton>
+        </div>
+      </form>
+
+      {/* Laptop Notifications & Web Push */}
+      <div className="bg-[#303030] border border-[#383838] rounded-2xl p-6 space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
+            <Bell className="w-4 h-4 text-[#2F6BFF]" />
+            Laptop Notifications
+          </div>
+          <span className="text-[12.5px] text-[#b4b4b4] capitalize">
+            Permission: {notificationPermission}
+          </span>
+        </div>
+
+        <div className="text-[13.5px] text-[#b4b4b4] space-y-1.5">
+          <div>
+            Browser Notification Permission:{' '}
+            <span className="text-white">{notificationPermission}</span>
+          </div>
+          <div>
+            Background Web Push (VAPID):{' '}
+            <span className="text-white">
+              {notifStatus?.vapidConfigured
+                ? pushSubscribed
+                  ? 'Subscribed on this browser'
+                  : 'Server configured, browser subscription pending'
+                : 'Not configured (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY unset — active tabs still deliver due reminders)'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-3 pt-1">
+          {notificationPermission !== 'granted' && notificationPermission !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={() => void onRequestNotificationPermission()}
+              className="px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer"
+            >
+              Allow Desktop Notifications
+            </button>
+          )}
+          {notificationPermission === 'granted' && notifStatus?.vapidConfigured && !pushSubscribed && (
+            <button
+              type="button"
+              onClick={() => void onEnableWebPush()}
+              className="px-4 py-2 rounded-lg bg-[#262626] border border-[#383838] text-white text-[13.5px] font-medium hover:border-[#2F6BFF] transition-colors cursor-pointer"
+            >
+              Register Background Push
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Official Meta WhatsApp Cloud API Status */}
+      <div className="bg-[#303030] border border-[#383838] rounded-2xl p-6 space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
+            <MessageSquare className="w-4 h-4 text-[#2F6BFF]" />
+            WhatsApp Cloud API Integration
+          </div>
+          <span
+            className={`text-[12.5px] ${
+              waStatus?.configured ? 'text-emerald-400' : 'text-[#b4b4b4]'
+            }`}
+          >
+            {waStatus?.configured ? 'Connected' : 'Not Connected'}
+          </span>
+        </div>
+
+        <div className="text-[13.5px] text-[#b4b4b4] space-y-2">
+          <div>
+            Webhook Endpoint:{' '}
+            <code className="text-white bg-[#212121] px-2 py-0.5 rounded border border-[#383838]">
+              {webhookUrl}
+            </code>
+          </div>
+          {waStatus && !waStatus.configured && (
+            <div>
+              Required server environment variables missing:{' '}
+              <span className="text-white">{waStatus.missingFields.join(', ')}</span>
+            </div>
+          )}
+          <p className="text-[13px] text-[#b4b4b4]">
+            When connected, incoming WhatsApp messages, forwarded notices, and voice notes are verified and processed through the same AreyO action engine and logged in Activity.
+          </p>
+        </div>
+
+        {waStatus && waStatus.recentEvents.length > 0 && (
+          <div className="pt-2 border-t border-[#383838] space-y-2">
+            <div className="text-[12px] uppercase tracking-[0.1em] text-[#b4b4b4]">
+              Recent Webhook Events
+            </div>
+            <div className="divide-y divide-[#383838] bg-[#212121] rounded-lg border border-white/[0.06]">
+              {waStatus.recentEvents.slice(0, 5).map((ev) => (
+                <div key={ev.id} className="px-3 py-2 text-[12.5px] flex items-center justify-between gap-3">
+                  <span className="text-white truncate">
+                    {ev.raw_content || `[${ev.message_type}]`}
+                  </span>
+                  <span className="text-[#b4b4b4] shrink-0">
+                    {ev.status} · {new Date(ev.created_at).toLocaleTimeString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

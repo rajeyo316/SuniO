@@ -1,0 +1,1804 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  BellOff,
+  Calculator,
+  Check,
+  CheckIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  CopyIcon,
+  LoaderCircleIcon,
+  Mic,
+  Pencil,
+  PencilIcon,
+  RefreshCcwIcon,
+  Send,
+  Square,
+  ThumbsDownIcon,
+  ThumbsUpIcon,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
+  Message,
+  MessageActionButton,
+  MessageContent,
+  MessageFooter,
+} from '@/components/ui/message';
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from '@/components/ui/trace';
+import { api } from '../lib/api';
+import {
+  evaluateCalcSteps,
+  formatPaiseAmount,
+  parseLiveUtteranceDeterministically,
+  type CalcOperator,
+  type LiveCalcStep,
+} from '../lib/liveCalculator';
+import type {
+  ActionTargetSection,
+  AppLanguage,
+  ConversationMessage,
+  ExecutedActionRecord,
+  MessageFeedback,
+  ProcessTraceStep,
+  UserProfile,
+  WorkspaceSection,
+} from '../types';
+import { GlassIrisOrb, type OrbState } from './GlassIrisOrb';
+import { GreetingText } from './GreetingText';
+import { MagneticButton, SplitHeading } from './Two26Motion';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechLocale(language: AppLanguage): string {
+  switch (language) {
+    case 'Hindi':
+      return 'hi-IN';
+    case 'Hinglish':
+      return 'en-IN';
+    case 'Bengali':
+      return 'bn-IN';
+    case 'Telugu':
+      return 'te-IN';
+    case 'Kannada':
+      return 'kn-IN';
+    default:
+      return 'en-IN';
+  }
+}
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const SECTION_LABELS: Record<ActionTargetSection, string> = {
+  expenses: 'Expenses',
+  reminders: 'Reminders',
+  grocery: 'Grocery',
+  money_lent: 'Money Lent',
+  thoughts: 'Thoughts',
+};
+
+const SILENCE_AUTO_FINISH_MS = 10000;
+const DOCKED_BOTTOM_CLEARANCE = 72;
+
+function formatThinkingDuration(ms?: number | null): string {
+  if (!ms || ms <= 0) return '';
+  const seconds = ms / 1000;
+  return seconds < 10 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
+}
+
+function StatusIcon({ status }: { status?: 'running' | 'error' }) {
+  if (status === 'running') {
+    return <LoaderCircleIcon className="animate-spin text-[#87CEFA]" />;
+  }
+  return status === 'error' ? (
+    <CircleAlertIcon className="text-red-400" />
+  ) : (
+    <CircleCheckIcon className="text-[#2F6BFF]" />
+  );
+}
+
+function Step({
+  title,
+  status,
+  defaultOpen,
+  children,
+}: {
+  title: string;
+  status?: 'running' | 'error';
+  defaultOpen?: boolean;
+  children?: React.ReactNode;
+}) {
+  const line = (
+    <TraceLine status={status}>
+      <TraceIcon>
+        <StatusIcon status={status} />
+      </TraceIcon>
+      <TraceTitle className={status === 'running' ? 'shimmer' : ''}>{title}</TraceTitle>
+    </TraceLine>
+  );
+
+  if (!children) {
+    return line;
+  }
+
+  return (
+    <TraceCollapsible defaultOpen={defaultOpen}>
+      <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>{children}</TraceCollapsibleContent>
+    </TraceCollapsible>
+  );
+}
+
+function ChainOfThought({
+  steps,
+  running,
+  durationMs,
+  reasoning,
+}: {
+  steps: ProcessTraceStep[];
+  running: boolean;
+  durationMs?: number | null;
+  reasoning?: string | null;
+}) {
+  const [open, setOpen] = useState<boolean | undefined>(undefined);
+  const effectiveOpen = open ?? running;
+  const dur = formatThinkingDuration(durationMs);
+  const completedCount = steps.length > 0 ? steps.length : 1;
+
+  return (
+    <Trace>
+      <TraceCollapsible open={effectiveOpen} onOpenChange={setOpen}>
+        <TraceCollapsibleTrigger>
+          <TraceLine status={running ? 'running' : undefined}>
+            <TraceIcon>
+              <StatusIcon status={running ? 'running' : undefined} />
+            </TraceIcon>
+            <TraceTitle className={running ? 'shimmer' : ''}>
+              {running
+                ? 'Thinking...'
+                : `Thought in ${completedCount} ${completedCount === 1 ? 'step' : 'steps'}${
+                    dur ? ` · ${dur}` : ''
+                  }`}
+            </TraceTitle>
+          </TraceLine>
+        </TraceCollapsibleTrigger>
+        <TraceCollapsibleContent keepMounted>
+          <Trace>
+            {steps.map((step, idx) => (
+              <Step
+                key={`${idx}-${step.content}`}
+                status={step.status === 'in_progress' ? 'running' : undefined}
+                title={step.content}
+              />
+            ))}
+            {!running && reasoning && reasoning.trim() && (
+              <p className="pt-1 text-[12.5px] leading-relaxed text-[#A3A3A3] whitespace-pre-wrap">
+                {reasoning}
+              </p>
+            )}
+          </Trace>
+        </TraceCollapsibleContent>
+      </TraceCollapsible>
+    </Trace>
+  );
+}
+
+interface HomeAssistantProps {
+  profile: UserProfile | null;
+  language: AppLanguage;
+  conversationId: number | null;
+  messages: ConversationMessage[];
+  notificationPermission: NotificationPermission | 'unsupported';
+  onRequestNotificationPermission: () => Promise<void>;
+  onConversationUpdated: (
+    conversationId: number,
+    newMessages?: ConversationMessage[],
+    replaceFromMessageId?: number
+  ) => Promise<void>;
+  onNavigateSection: (section: WorkspaceSection, highlightId?: number) => void;
+  onDataMutated: () => Promise<void>;
+}
+
+export function HomeAssistant({
+  profile,
+  language,
+  conversationId,
+  messages,
+  notificationPermission,
+  onRequestNotificationPermission,
+  onConversationUpdated,
+  onNavigateSection,
+  onDataMutated,
+}: HomeAssistantProps) {
+  const [orbState, setOrbState] = useState<OrbState>('idle');
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [vadPhase, setVadPhase] = useState<'ready' | 'speaking' | 'paused'>('ready');
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [typedInput, setTypedInput] = useState('');
+  const [isEditingTranscript, setIsEditingTranscript] = useState(false);
+  const [isTranscribingEdit, setIsTranscribingEdit] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [thinkingStepIdx, setThinkingStepIdx] = useState(0);
+  const [pendingUserTurn, setPendingUserTurn] = useState<{
+    text: string;
+    source: 'voice' | 'text';
+    hasAudio?: boolean;
+  } | null>(null);
+
+  const [editingActionId, setEditingActionId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<Record<string, string>>({});
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Message actions state (copy, feedback, edit dialog, retry)
+  const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
+  const [feedbackOverrides, setFeedbackOverrides] = useState<Record<number, MessageFeedback>>({});
+  const [editingUserMsg, setEditingUserMsg] = useState<ConversationMessage | null>(null);
+  const [editUserMsgDraft, setEditUserMsgDraft] = useState('');
+  const [retryingMsgId, setRetryingMsgId] = useState<number | null>(null);
+
+  // Live calculator inline overrides (when user manually edits/removes an entry mid-session)
+  const [customCalcSteps, setCustomCalcSteps] = useState<LiveCalcStep[] | null>(null);
+  const [editingCalcStepId, setEditingCalcStepId] = useState<string | null>(null);
+  const [calcStepDraftVal, setCalcStepDraftVal] = useState('');
+
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<BlobPart[]>([]);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const levelRafRef = useRef<number>(0);
+  const isListeningActiveRef = useRef<boolean>(false);
+  const hasSpokenRef = useRef<boolean>(false);
+  const lastVoiceActivityAtRef = useRef<number>(0);
+  const silenceMonitorRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const committedTranscriptRef = useRef<string>('');
+  const liveTranscriptRef = useRef<string>('');
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageHeight, setStageHeight] = useState(560);
+
+  const currency = profile?.currency || 'INR';
+
+  const cleanupAudioHardware = useCallback(() => {
+    isListeningActiveRef.current = false;
+    if (silenceMonitorRef.current) {
+      clearInterval(silenceMonitorRef.current);
+      silenceMonitorRef.current = null;
+    }
+    if (levelRafRef.current) {
+      cancelAnimationFrame(levelRafRef.current);
+      levelRafRef.current = 0;
+    }
+    if (recognitionRef.current) {
+      recognitionRef.current.onend = null;
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+
+    setAudioLevel(0);
+    setVadPhase('ready');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanupAudioHardware();
+    };
+  }, [cleanupAudioHardware]);
+
+  useEffect(() => {
+    if (conversationId === null && messages.length === 0 && !pendingUserTurn) {
+      setOrbState('idle');
+      setErrorMessage(null);
+    }
+  }, [conversationId, messages.length, pendingUserTurn]);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight > 0) setStageHeight(el.clientHeight);
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const obs = new ResizeObserver(measure);
+      obs.observe(el);
+      return () => obs.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+
+  useEffect(() => {
+    if (orbState !== 'understanding') {
+      setThinkingStepIdx(0);
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      setThinkingStepIdx((prev) => Math.min(prev + 1, 3));
+    }, 240);
+    return () => clearInterval(timer);
+  }, [orbState]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, pendingUserTurn, orbState, liveTranscript]);
+
+  const liveProcessSteps: ProcessTraceStep[] = useMemo(() => {
+    const raw = (pendingUserTurn?.text || '').trim();
+    const preview = raw.length > 46 ? `${raw.slice(0, 43)}...` : raw;
+    const parsedPreview = parseLiveUtteranceDeterministically(raw);
+    const steps: string[] = [];
+
+    if (pendingUserTurn?.hasAudio && !preview) {
+      steps.push('Transcribing captured voice recording');
+    } else if (preview) {
+      steps.push(`Reading ${pendingUserTurn?.source || 'text'} request: "${preview}"`);
+    } else {
+      steps.push('Reading request');
+    }
+
+    if (/\b(actually|nahi|sorry|wait|oops|change|instead|make it|update)\b/i.test(raw)) {
+      steps.push('Resolving speech corrections before saving');
+    }
+
+    if (parsedPreview.items.length > 0) {
+      const labels = parsedPreview.items.map((i) => i.label).slice(0, 3).join(', ');
+      const total =
+        parsedPreview.runningExpenseTotal > 0
+          ? ` (${currency} ${parsedPreview.runningExpenseTotal.toFixed(0)})`
+          : parsedPreview.runningLentTotal > 0
+          ? ` (${currency} ${parsedPreview.runningLentTotal.toFixed(0)})`
+          : '';
+      steps.push(`Calculating amounts for ${labels}${total}`);
+    } else if (parsedPreview.mathPreview) {
+      steps.push(`Calculating ${parsedPreview.mathPreview}`);
+    }
+
+    if (/\b(remind|reminder|yaad|kal|tomorrow|baje|alarm|am|pm|schedule)\b/i.test(raw)) {
+      const tz =
+        typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'local time';
+      steps.push(`Scheduling reminder time in ${tz}`);
+    }
+
+    if (/\b(grocery|milk|bread|eggs|sabzi|list|buy|need)\b/i.test(raw) && parsedPreview.items.length === 0) {
+      steps.push('Updating grocery shopping list');
+    }
+
+    if (steps.length < 2) {
+      steps.push('Checking saved records & context');
+    }
+
+    steps.push('Saving confirmed updates');
+
+    return steps.map((content, idx) => ({
+      content,
+      status:
+        idx < thinkingStepIdx
+          ? 'completed'
+          : idx === thinkingStepIdx
+          ? 'in_progress'
+          : 'pending',
+    }));
+  }, [currency, pendingUserTurn?.hasAudio, pendingUserTurn?.source, pendingUserTurn?.text, thinkingStepIdx]);
+
+  const submitToAssistant = useCallback(
+    async (opts: {
+      text?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      source: 'voice' | 'text';
+    }) => {
+      const displayText =
+        opts.text?.trim() ||
+        (opts.audioBase64 ? 'Transcribing voice message...' : '');
+
+      setTypedInput('');
+      setLiveTranscript('');
+      setCustomCalcSteps(null);
+      setEditingCalcStepId(null);
+      setIsEditingTranscript(false);
+      setErrorMessage(null);
+      setPendingUserTurn({
+        text: displayText,
+        source: opts.source,
+        hasAudio: Boolean(opts.audioBase64),
+      });
+      setOrbState('understanding');
+
+      try {
+        const res = await api.processCommand({
+          text: opts.text,
+          audioBase64: opts.audioBase64,
+          audioMimeType: opts.audioMimeType,
+          source: opts.source,
+          conversationId,
+          language,
+          timezone:
+            typeof Intl !== 'undefined'
+              ? Intl.DateTimeFormat().resolvedOptions().timeZone
+              : 'UTC',
+          timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+          idempotencyKey: makeIdempotencyKey(),
+        });
+
+        const nowIso = new Date().toISOString();
+        const userMsg: ConversationMessage = {
+          id: res.userMessageId,
+          conversation_id: res.conversationId,
+          role: 'user',
+          source: opts.source,
+          raw_text: res.transcript || displayText,
+          transcript_language: language,
+          needs_clarification: false,
+          clarification_question: null,
+          actions: [],
+          created_at: nowIso,
+        };
+        const assistantMsg: ConversationMessage = {
+          id: res.assistantMessageId,
+          conversation_id: res.conversationId,
+          role: 'assistant',
+          source: opts.source,
+          raw_text: res.replyText,
+          transcript_language: language,
+          needs_clarification: res.needsClarification,
+          clarification_question: res.clarificationQuestion,
+          actions: res.actions,
+          trace_steps: res.processSteps,
+          reasoning: res.reasoning,
+          thinking_ms: res.thinkingMs,
+          feedback: null,
+          created_at: nowIso,
+        };
+
+        await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+        setPendingUserTurn(null);
+        setOrbState('completed');
+        if (res.actions.length > 0) {
+          void onDataMutated().catch(() => {});
+        }
+
+        const createdReminder = res.actions.some(
+          (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
+        );
+        if (createdReminder && notificationPermission === 'default') {
+          void onRequestNotificationPermission().catch(() => {});
+        }
+
+        setTimeout(() => {
+          setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
+        }, 900);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to process request.';
+        setPendingUserTurn(null);
+        setErrorMessage(msg);
+        setOrbState('idle');
+      }
+    },
+    [
+      conversationId,
+      language,
+      notificationPermission,
+      onConversationUpdated,
+      onDataMutated,
+      onRequestNotificationPermission,
+    ]
+  );
+
+  const handleCopyMessage = useCallback((msgId: number, text: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    }
+    setCopiedMsgId(msgId);
+    setTimeout(() => {
+      setCopiedMsgId((curr) => (curr === msgId ? null : curr));
+    }, 2000);
+  }, []);
+
+  const handleToggleFeedback = useCallback(
+    async (msg: ConversationMessage, kind: 'like' | 'dislike') => {
+      const current = feedbackOverrides[msg.id] !== undefined ? feedbackOverrides[msg.id] : (msg.feedback ?? null);
+      const next: MessageFeedback = current === kind ? null : kind;
+      setFeedbackOverrides((prev) => ({ ...prev, [msg.id]: next }));
+      try {
+        await api.setMessageFeedback(msg.id, next);
+      } catch {
+        // revert silently if network fails
+        setFeedbackOverrides((prev) => ({ ...prev, [msg.id]: current }));
+      }
+    },
+    [feedbackOverrides]
+  );
+
+  const handleConfirmEditUserMessage = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!editingUserMsg || !conversationId) return;
+      const nextText = editUserMsgDraft.trim();
+      if (!nextText) return;
+
+      const targetUserId = editingUserMsg.id;
+      const targetSource = editingUserMsg.source === 'voice' ? 'voice' : 'text';
+      setEditingUserMsg(null);
+      setErrorMessage(null);
+      setPendingUserTurn({
+        text: nextText,
+        source: targetSource,
+      });
+      setOrbState('understanding');
+
+      try {
+        const res = await api.editConversationTurn(conversationId, {
+          userMessageId: targetUserId,
+          newText: nextText,
+          language,
+          timezone:
+            typeof Intl !== 'undefined'
+              ? Intl.DateTimeFormat().resolvedOptions().timeZone
+              : 'UTC',
+          timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+          idempotencyKey: makeIdempotencyKey(),
+        });
+        const nowIso = new Date().toISOString();
+        const userMsg: ConversationMessage = {
+          id: res.userMessageId,
+          conversation_id: res.conversationId,
+          role: 'user',
+          source: targetSource,
+          raw_text: res.transcript || nextText,
+          transcript_language: language,
+          needs_clarification: false,
+          clarification_question: null,
+          actions: [],
+          created_at: nowIso,
+        };
+        const assistantMsg: ConversationMessage = {
+          id: res.assistantMessageId,
+          conversation_id: res.conversationId,
+          role: 'assistant',
+          source: targetSource,
+          raw_text: res.replyText,
+          transcript_language: language,
+          needs_clarification: res.needsClarification,
+          clarification_question: res.clarificationQuestion,
+          actions: res.actions,
+          trace_steps: res.processSteps,
+          reasoning: res.reasoning,
+          thinking_ms: res.thinkingMs,
+          feedback: null,
+          created_at: nowIso,
+        };
+        await onConversationUpdated(res.conversationId, [userMsg, assistantMsg], targetUserId);
+        setPendingUserTurn(null);
+        setOrbState('completed');
+        void onDataMutated().catch(() => {});
+        setTimeout(() => {
+          setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
+        }, 900);
+      } catch (err: unknown) {
+        setPendingUserTurn(null);
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to edit message.');
+        setOrbState('idle');
+      }
+    },
+    [conversationId, editUserMsgDraft, editingUserMsg, language, onConversationUpdated, onDataMutated]
+  );
+
+  const handleRetryAssistantMessage = useCallback(
+    async (assistantMsgIndex: number, assistantMsgId: number) => {
+      if (!conversationId || orbState === 'understanding') return;
+      let precedingUserMsg: ConversationMessage | null = null;
+      for (let i = assistantMsgIndex - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+          precedingUserMsg = messages[i];
+          break;
+        }
+      }
+      if (!precedingUserMsg) return;
+
+      const targetSource = precedingUserMsg.source === 'voice' ? 'voice' : 'text';
+      setRetryingMsgId(assistantMsgId);
+      setErrorMessage(null);
+      setPendingUserTurn({
+        text: precedingUserMsg.raw_text,
+        source: targetSource,
+      });
+      setOrbState('understanding');
+
+      try {
+        const res = await api.editConversationTurn(conversationId, {
+          userMessageId: precedingUserMsg.id,
+          newText: precedingUserMsg.raw_text,
+          language,
+          timezone:
+            typeof Intl !== 'undefined'
+              ? Intl.DateTimeFormat().resolvedOptions().timeZone
+              : 'UTC',
+          timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+          idempotencyKey: makeIdempotencyKey(),
+        });
+        const nowIso = new Date().toISOString();
+        const userMsg: ConversationMessage = {
+          id: res.userMessageId,
+          conversation_id: res.conversationId,
+          role: 'user',
+          source: targetSource,
+          raw_text: res.transcript || precedingUserMsg.raw_text,
+          transcript_language: language,
+          needs_clarification: false,
+          clarification_question: null,
+          actions: [],
+          created_at: nowIso,
+        };
+        const assistantMsg: ConversationMessage = {
+          id: res.assistantMessageId,
+          conversation_id: res.conversationId,
+          role: 'assistant',
+          source: targetSource,
+          raw_text: res.replyText,
+          transcript_language: language,
+          needs_clarification: res.needsClarification,
+          clarification_question: res.clarificationQuestion,
+          actions: res.actions,
+          trace_steps: res.processSteps,
+          reasoning: res.reasoning,
+          thinking_ms: res.thinkingMs,
+          feedback: null,
+          created_at: nowIso,
+        };
+        await onConversationUpdated(res.conversationId, [userMsg, assistantMsg], precedingUserMsg.id);
+        setPendingUserTurn(null);
+        setOrbState('completed');
+        void onDataMutated().catch(() => {});
+        setTimeout(() => {
+          setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
+        }, 900);
+      } catch (err: unknown) {
+        setPendingUserTurn(null);
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to retry response.');
+        setOrbState('idle');
+      } finally {
+        setRetryingMsgId(null);
+      }
+    },
+    [conversationId, language, messages, onConversationUpdated, onDataMutated, orbState]
+  );
+
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = reader.result as string;
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('Failed to encode audio.'));
+      reader.readAsDataURL(blob);
+    });
+
+  const stopListening = useCallback(
+    async (mode: 'submit' | 'edit' | 'cancel') => {
+      const recorder = mediaRecorderRef.current;
+
+      if (mode === 'cancel') {
+        cleanupAudioHardware();
+        setLiveTranscript('');
+        setIsEditingTranscript(false);
+        setOrbState('idle');
+        return;
+      }
+
+      isListeningActiveRef.current = false;
+      if (silenceMonitorRef.current) {
+        clearInterval(silenceMonitorRef.current);
+        silenceMonitorRef.current = null;
+      }
+
+      let capturedBlob: Blob | null = null;
+      if (recorder && recorder.state !== 'inactive') {
+        capturedBlob = await new Promise<Blob | null>((resolve) => {
+          recorder.onstop = () => {
+            if (audioChunksRef.current.length > 0) {
+              resolve(new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' }));
+            } else {
+              resolve(null);
+            }
+          };
+          recorder.stop();
+        });
+      }
+
+      cleanupAudioHardware();
+      const textToSend = (liveTranscriptRef.current || liveTranscript).trim();
+
+      if (mode === 'edit') {
+        setIsEditingTranscript(true);
+        if (!textToSend && capturedBlob && capturedBlob.size > 800) {
+          setIsTranscribingEdit(true);
+          try {
+            const audioBase64 = await blobToBase64(capturedBlob);
+            const res = await api.transcribeAudio({
+              audioBase64,
+              audioMimeType: capturedBlob.type || 'audio/webm',
+              language,
+            });
+            if (res.transcript) {
+              liveTranscriptRef.current = res.transcript;
+              setLiveTranscript(res.transcript);
+            }
+          } catch (err: unknown) {
+            setErrorMessage(
+              err instanceof Error ? err.message : 'Unable to transcribe audio.'
+            );
+          } finally {
+            setIsTranscribingEdit(false);
+          }
+        }
+        return;
+      }
+
+      if (textToSend) {
+        await submitToAssistant({ text: textToSend, source: 'voice' });
+        return;
+      }
+
+      if (capturedBlob && capturedBlob.size > 800) {
+        const audioBase64 = await blobToBase64(capturedBlob);
+        await submitToAssistant({
+          audioBase64,
+          audioMimeType: capturedBlob.type || 'audio/webm',
+          source: 'voice',
+        });
+        return;
+      }
+
+      setErrorMessage('No speech detected. Tap the orb to try again or type below.');
+      setOrbState('idle');
+    },
+    [cleanupAudioHardware, language, liveTranscript, submitToAssistant]
+  );
+
+  const startListening = useCallback(async () => {
+    setErrorMessage(null);
+    setLiveTranscript('');
+    committedTranscriptRef.current = '';
+    liveTranscriptRef.current = '';
+    setIsEditingTranscript(false);
+    audioChunksRef.current = [];
+    hasSpokenRef.current = false;
+    lastVoiceActivityAtRef.current = Date.now();
+    isListeningActiveRef.current = true;
+    setVadPhase('ready');
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const audioCtx = new AudioCtx();
+        audioCtxRef.current = audioCtx;
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+        const updateMeter = () => {
+          analyser.getByteTimeDomainData(dataArray);
+          let sumSq = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            const norm = (dataArray[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / dataArray.length);
+          const scaled = Math.min(1, rms * 4.5);
+          setAudioLevel(scaled);
+
+          if (rms > 0.022) {
+            hasSpokenRef.current = true;
+            lastVoiceActivityAtRef.current = Date.now();
+            setVadPhase('speaking');
+          } else if (hasSpokenRef.current && Date.now() - lastVoiceActivityAtRef.current > 1500) {
+            setVadPhase('paused');
+          }
+
+          levelRafRef.current = requestAnimationFrame(updateMeter);
+        };
+        levelRafRef.current = requestAnimationFrame(updateMeter);
+      }
+
+      if (typeof MediaRecorder !== 'undefined') {
+        const recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            audioChunksRef.current.push(e.data);
+          }
+        };
+        recorder.start(250);
+        mediaRecorderRef.current = recorder;
+      }
+
+      const win = window as unknown as {
+        SpeechRecognition?: SpeechRecognitionCtor;
+        webkitSpeechRecognition?: SpeechRecognitionCtor;
+      };
+      const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+      if (SpeechRec) {
+        const mountRecognition = () => {
+          if (!isListeningActiveRef.current) return;
+          const rec = new SpeechRec();
+          rec.lang = getSpeechLocale(language);
+          rec.continuous = true;
+          rec.interimResults = true;
+          let sessionFinals = '';
+
+          rec.onresult = (event) => {
+            hasSpokenRef.current = true;
+            lastVoiceActivityAtRef.current = Date.now();
+            setVadPhase('speaking');
+
+            let interim = '';
+            let finals = '';
+            for (let i = 0; i < event.results.length; i++) {
+              const phrase = event.results[i][0]?.transcript || '';
+              if (event.results[i].isFinal) {
+                finals = `${finals} ${phrase}`.trim();
+              } else {
+                interim = `${interim} ${phrase}`.trim();
+              }
+            }
+            sessionFinals = finals;
+            const combined = [committedTranscriptRef.current, finals, interim]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            liveTranscriptRef.current = combined;
+            setLiveTranscript(combined);
+          };
+
+          rec.onerror = () => {};
+          rec.onend = () => {
+            if (sessionFinals) {
+              committedTranscriptRef.current = [committedTranscriptRef.current, sessionFinals]
+                .filter(Boolean)
+                .join(' ')
+                .trim();
+            }
+            // Keep mic open across short natural pauses instead of ending prematurely
+            if (isListeningActiveRef.current) {
+              setTimeout(() => {
+                if (isListeningActiveRef.current) {
+                  mountRecognition();
+                }
+              }, 120);
+            }
+          };
+
+          try {
+            rec.start();
+            recognitionRef.current = rec;
+          } catch {
+            // ignore transient restart failure
+          }
+        };
+
+        mountRecognition();
+      }
+
+      // Extended post-speech silence VAD monitor (10s after last speech)
+      silenceMonitorRef.current = setInterval(() => {
+        if (!isListeningActiveRef.current || !hasSpokenRef.current) return;
+        if (Date.now() - lastVoiceActivityAtRef.current >= SILENCE_AUTO_FINISH_MS) {
+          void stopListening('submit');
+        }
+      }, 600);
+
+      setOrbState('listening');
+    } catch {
+      cleanupAudioHardware();
+      setErrorMessage('Microphone access was denied. You can type your request below.');
+      setOrbState('idle');
+    }
+  }, [cleanupAudioHardware, language, stopListening]);
+
+  const handleOrbClick = () => {
+    if (orbState === 'listening') {
+      void stopListening('submit');
+    } else if (orbState !== 'understanding') {
+      void startListening();
+    }
+  };
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = typedInput.trim();
+    if (!cleaned || orbState === 'understanding') return;
+    void submitToAssistant({ text: cleaned, source: 'text' });
+  };
+
+  const handleTranscriptEditSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = liveTranscript.trim();
+    if (!cleaned) return;
+    void submitToAssistant({ text: cleaned, source: 'voice' });
+  };
+
+  const startEditingAction = (action: ExecutedActionRecord) => {
+    setEditingActionId(action.id);
+    const draft: Record<string, string> = {};
+    for (const [k, v] of Object.entries(action.editableFields)) {
+      draft[k] = v !== undefined && v !== null ? String(v) : '';
+    }
+    setEditDraft(draft);
+  };
+
+  const saveEditedAction = async (
+    action: ExecutedActionRecord,
+    assistantMessageId?: number
+  ) => {
+    setSavingEdit(true);
+    try {
+      const updates: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(editDraft)) {
+        if (k === 'amount') {
+          const num = Number(v);
+          if (Number.isFinite(num) && num > 0) updates[k] = num;
+        } else {
+          updates[k] = v;
+        }
+      }
+
+      await api.updateExecutedAction(
+        action.targetSection,
+        action.recordId,
+        assistantMessageId,
+        updates
+      );
+
+      setEditingActionId(null);
+      if (conversationId) {
+        await onConversationUpdated(conversationId);
+      }
+      await onDataMutated();
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to update action.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  // Deterministic live provisional calculation while speaking or typing
+  const liveCalcBase = useMemo(() => {
+    const src = orbState === 'listening' ? liveTranscript : typedInput;
+    return parseLiveUtteranceDeterministically(src);
+  }, [liveTranscript, orbState, typedInput]);
+
+  // Reset custom step overrides whenever transcript/input changes cleanly
+  useEffect(() => {
+    setCustomCalcSteps(null);
+    setEditingCalcStepId(null);
+  }, [liveTranscript, typedInput]);
+
+  const activeMathSteps = customCalcSteps ?? liveCalcBase.mathSteps;
+  const activeMathEvaluated = useMemo(
+    () => evaluateCalcSteps(activeMathSteps),
+    [activeMathSteps]
+  );
+
+  const liveCalc = useMemo(() => {
+    if (customCalcSteps !== null) {
+      return {
+        ...liveCalcBase,
+        hasCalculation: activeMathSteps.length > 0 || liveCalcBase.items.length > 0,
+        mathSteps: activeMathSteps,
+        mathEquation: activeMathEvaluated.equation,
+        mathResultPaise: activeMathEvaluated.resultPaise,
+        mathResult:
+          activeMathEvaluated.resultPaise !== null
+            ? activeMathEvaluated.resultPaise / 100
+            : null,
+        mathPreview: activeMathEvaluated.equation,
+      };
+    }
+    return liveCalcBase;
+  }, [activeMathEvaluated.equation, activeMathEvaluated.resultPaise, activeMathSteps, customCalcSteps, liveCalcBase]);
+
+  const handleRemoveCalcStep = (stepId: string) => {
+    const next = activeMathSteps.filter((s) => s.id !== stepId);
+    setCustomCalcSteps(next);
+    if (orbState !== 'listening' && next.length > 0) {
+      const symMap: Record<CalcOperator, string> = { '+': '+', '-': '-', '*': '*', '/': '/' };
+      const rebuilt = next
+        .map((s, idx) =>
+          idx === 0 ? formatPaiseAmount(s.amountPaise) : `${symMap[s.operator]} ${formatPaiseAmount(s.amountPaise)}`
+        )
+        .join(' ');
+      setTypedInput(rebuilt);
+    }
+  };
+
+  const handleSaveCalcStepEdit = (stepId: string) => {
+    const parsedNum = Number(calcStepDraftVal);
+    if (!Number.isFinite(parsedNum) || parsedNum < 0) {
+      setEditingCalcStepId(null);
+      return;
+    }
+    const nextPaise = Math.round(parsedNum * 100);
+    const next = activeMathSteps.map((s) =>
+      s.id === stepId ? { ...s, amountPaise: nextPaise, amount: nextPaise / 100 } : s
+    );
+    setCustomCalcSteps(next);
+    setEditingCalcStepId(null);
+  };
+
+  const renderActionRow = (action: ExecutedActionRecord, assistantMsgId?: number) => {
+    const isEditing = editingActionId === action.id;
+    const isDeleted = action.actionType.endsWith('_delete') || action.actionType === 'grocery_remove';
+    return (
+      <div
+        key={action.id}
+        className="border-t border-white/[0.07] first:border-t-0 py-2.5 flex flex-col gap-2"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onNavigateSection(action.targetSection, isDeleted ? undefined : action.recordId)}
+            className="flex-1 text-left group flex items-center gap-2.5 cursor-pointer min-w-0"
+          >
+            <span className="w-4 h-4 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+              <Check className="w-2.5 h-2.5 stroke-[2.5]" />
+            </span>
+            <span className="text-[11.5px] uppercase tracking-[0.08em] text-[#2F6BFF] shrink-0">
+              {SECTION_LABELS[action.targetSection]}
+            </span>
+            <span className="text-[#6E6E6E]">·</span>
+            <span className="text-[13.5px] text-white group-hover:text-[#2F6BFF] transition-colors truncate">
+              {action.summary}
+            </span>
+            <ArrowRight className="w-3.5 h-3.5 text-[#6E6E6E] group-hover:text-[#2F6BFF] group-hover:translate-x-0.5 transition-all shrink-0" />
+          </button>
+
+          {!isDeleted && Object.keys(action.editableFields).length > 0 && (
+            <button
+              type="button"
+              onClick={() => (isEditing ? setEditingActionId(null) : startEditingAction(action))}
+              aria-label={`Edit ${action.summary}`}
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8C8C8C] hover:text-white hover:bg-white/[0.06] cursor-pointer shrink-0"
+            >
+              {isEditing ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+            </button>
+          )}
+        </div>
+
+        {isEditing && (
+          <div className="bg-[#212121] border border-[#383838] rounded-lg p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {Object.entries(editDraft).map(([fieldKey, fieldVal]) => (
+              <label key={fieldKey} className="flex flex-col gap-1">
+                <span className="text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                  {fieldKey.replace('_', ' ')}
+                </span>
+                <input
+                  type={fieldKey === 'amount' ? 'number' : 'text'}
+                  step={fieldKey === 'amount' ? '0.01' : undefined}
+                  value={fieldVal}
+                  onChange={(e) =>
+                    setEditDraft((prev) => ({ ...prev, [fieldKey]: e.target.value }))
+                  }
+                  className="bg-[#262626] border border-[#383838] rounded-md px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                />
+              </label>
+            ))}
+            <div className="sm:col-span-2 flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditingActionId(null)}
+                className="px-3 py-1.5 text-[12.5px] text-[#8C8C8C] hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => void saveEditedAction(action, assistantMsgId)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#2F6BFF] text-white text-[12.5px] font-medium hover:bg-[#2F6BFF]/90 cursor-pointer disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Save Changes
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const hasConversationHistory = messages.length > 0 || pendingUserTurn !== null;
+  const isOrbDocked = orbState !== 'idle' || hasConversationHistory || isEditingTranscript;
+  const dockedOffsetY = Math.max(60, Math.round(stageHeight / 2 - DOCKED_BOTTOM_CLEARANCE));
+
+  return (
+    <div className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden">
+      {/* Top atmospheric blue-violet subtle light */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[560px] h-[220px] bg-[radial-gradient(ellipse_at_top,rgba(47,107,255,0.14),rgba(90,76,245,0.05)_45%,transparent_75%)]"
+      />
+
+      {/* Minimal Conversation Header */}
+      <div className="relative z-20 shrink-0 flex items-center justify-between gap-4 mb-2">
+        <p className="text-[18px] text-[#D4D4D4] leading-snug">
+          <GreetingText name={profile?.name} language={language} />
+        </p>
+      </div>
+
+      {/* 2. MAIN STAGE — CHATGPT-STYLE GLASS IRIS ORB + INDEPENDENT SCROLLABLE LAYER BEHIND IT */}
+      <div ref={stageRef} className="relative flex-1 min-h-0 w-full overflow-hidden">
+        {/* LAYER A (z-0): Fixed Radial Glass Mask + Independent Scrollable Conversation/Transcript Layer */}
+        <div
+          className="absolute inset-0 z-0"
+          style={{
+            maskImage: 'linear-gradient(to bottom, transparent 0%, black 3%, black 100%)',
+            WebkitMaskImage: 'linear-gradient(to bottom, transparent 0%, black 3%, black 100%)',
+          }}
+        >
+          <div
+            className="absolute inset-0"
+            style={
+              isOrbDocked
+                ? {
+                    maskImage: `radial-gradient(circle 126px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
+                    WebkitMaskImage: `radial-gradient(circle 126px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
+                  }
+                : undefined
+            }
+          >
+            <div className="h-full w-full overflow-y-auto px-1 sm:px-2">
+              <div
+                className={`min-h-full max-w-[740px] mx-auto flex flex-col justify-between py-3 ${
+                  isOrbDocked ? 'pb-[160px]' : ''
+                }`}
+              >
+                {/* Idle Two26 Headline when no conversation active */}
+                {!isOrbDocked && (
+                  <div className="text-center pt-1 sm:pt-3">
+                    <SplitHeading
+                      revealKey="home-headline"
+                      className="text-[32px] sm:text-[48px] lg:text-[54px] leading-[0.95] text-white tracking-[-0.02em]"
+                    >
+                      WHAT&apos;S ON YOUR MIND?
+                    </SplitHeading>
+                    <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#8C8C8C]">
+                      Speak naturally. AreyO remembers, calculates and organizes your day.
+                    </p>
+                  </div>
+                )}
+
+                {/* Live Continuous Speech Transcript & Deterministic Running Calculation Behind Docked Orb */}
+                {orbState === 'listening' && (
+                  <div className="w-full max-w-[660px] mx-auto pt-2 space-y-3">
+                    <div className="flex items-center justify-center gap-2 text-[12px] uppercase tracking-[0.12em] text-[#87CEFA]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#2F6BFF] animate-pulse" />
+                      <span>
+                        {vadPhase === 'paused'
+                          ? `Pause detected · keep speaking (${language})`
+                          : `Listening · ${language}`}
+                      </span>
+                    </div>
+
+                    {isEditingTranscript ? (
+                      <form
+                        onSubmit={handleTranscriptEditSubmit}
+                        className="bg-[#303030]/95 backdrop-blur-md border border-[#383838] rounded-2xl p-4 space-y-3"
+                      >
+                        {isTranscribingEdit ? (
+                          <div className="flex justify-center py-4">
+                            <div className="inline-flex items-center gap-2 text-[13px] text-[#b4b4b4]">
+                              <LoaderCircleIcon className="w-4 h-4 animate-spin text-[#87CEFA]" />
+                              <span className="shimmer">Transcribing audio...</span>
+                            </div>
+                          </div>
+                        ) : (
+                          <textarea
+                            value={liveTranscript}
+                            onChange={(e) => setLiveTranscript(e.target.value)}
+                            rows={3}
+                            autoFocus
+                            placeholder="Edit recognized text..."
+                            className="w-full bg-[#212121] border border-[#383838] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none"
+                          />
+                        )}
+                        <div className="flex items-center justify-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => void stopListening('cancel')}
+                            className="px-4 py-2 text-[13px] text-[#b4b4b4] hover:text-white cursor-pointer"
+                          >
+                            Discard
+                          </button>
+                          <MagneticButton
+                            type="submit"
+                            disabled={isTranscribingEdit || !liveTranscript.trim()}
+                            showArrow
+                          >
+                            Confirm &amp; Run
+                          </MagneticButton>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="bg-[#303030]/85 backdrop-blur-md border border-[#383838] rounded-2xl px-5 py-4 text-center space-y-3">
+                        <p className="text-[19px] sm:text-[23px] leading-[1.45] text-white font-normal">
+                          {liveTranscript || (
+                            <span className="text-[#b4b4b4]">
+                              Listening continuously... pause naturally or correct yourself anytime.
+                            </span>
+                          )}
+                        </p>
+
+                        {liveCalc.hasCalculation && (
+                          <div className="pt-3 border-t border-[#383838] text-left space-y-2.5 tabular-nums">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.1em] text-[#87CEFA]">
+                                <Calculator className="w-3.5 h-3.5" />
+                                Live Calculator
+                              </span>
+                              {liveCalc.mathResultPaise !== null && (
+                                <span className="text-[20px] font-medium text-white">
+                                  {liveCalc.items.length > 0 && liveCalc.mathSteps.length === 0
+                                    ? `${currency} ${formatPaiseAmount(liveCalc.mathResultPaise)}`
+                                    : formatPaiseAmount(liveCalc.mathResultPaise)}
+                                </span>
+                              )}
+                            </div>
+
+                            {liveCalc.mathEquation && (
+                              <div className="rounded-lg bg-[#212121]/90 border border-[#383838] px-3 py-2 text-[14px] text-[#E5E5E5] font-medium">
+                                {liveCalc.mathEquation}
+                              </div>
+                            )}
+
+                            {liveCalc.mathSteps.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {liveCalc.mathSteps.map((st, idx) => (
+                                  <div
+                                    key={st.id}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#262626] border border-[#383838] px-2.5 py-1 text-[12px] text-[#D4D4D4]"
+                                  >
+                                    <span>
+                                      {idx === 0
+                                        ? formatPaiseAmount(st.amountPaise)
+                                        : `${st.operator === '-' ? '−' : st.operator === '*' ? '×' : st.operator === '/' ? '÷' : '+'} ${formatPaiseAmount(st.amountPaise)}`}
+                                    </span>
+                                    {editingCalcStepId === st.id ? (
+                                      <span className="inline-flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          step="any"
+                                          value={calcStepDraftVal}
+                                          onChange={(e) => setCalcStepDraftVal(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              handleSaveCalcStepEdit(st.id);
+                                            }
+                                          }}
+                                          className="w-14 bg-[#0E0E0E] border border-[#2F6BFF] rounded px-1 py-0.5 text-[12px] text-white focus:outline-none"
+                                          autoFocus
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSaveCalcStepEdit(st.id)}
+                                          className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                                          aria-label="Save step"
+                                        >
+                                          <Check className="w-3 h-3" />
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingCalcStepId(st.id);
+                                            setCalcStepDraftVal(formatPaiseAmount(st.amountPaise));
+                                          }}
+                                          aria-label="Edit calculation step"
+                                          className="text-[#6E6E6E] hover:text-white cursor-pointer"
+                                        >
+                                          <Pencil className="w-3 h-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRemoveCalcStep(st.id)}
+                                          aria-label="Remove calculation step"
+                                          className="text-[#6E6E6E] hover:text-red-400 cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {liveCalc.items.length > 0 && (
+                              <div className="text-[12.5px] text-[#8C8C8C] flex flex-wrap gap-x-3 gap-y-1">
+                                {liveCalc.items.map((it) => (
+                                  <span key={it.id}>
+                                    {it.label}: {currency} {formatPaiseAmount(it.amountPaise)}
+                                    {it.detail ? ` (${it.detail})` : ''}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Multi-Turn Conversation Thread Behind Stationary Docked Orb */}
+                {hasConversationHistory && orbState !== 'listening' && (
+                  <div className="w-full space-y-4 pt-2">
+                    {messages.map((msg, msgIdx) => {
+                      const hasReminderAction =
+                        msg.role === 'assistant' &&
+                        msg.actions?.some(
+                          (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
+                        );
+                      const effectiveFeedback =
+                        feedbackOverrides[msg.id] !== undefined
+                          ? feedbackOverrides[msg.id]
+                          : (msg.feedback ?? null);
+
+                      if (msg.role === 'user') {
+                        return (
+                          <Message key={msg.id} from="user">
+                            <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#303030] text-white border border-[#383838]">
+                              <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                                <span>You</span>
+                                <span>·</span>
+                                <span>{msg.source}</span>
+                              </div>
+                              <MessageContent>
+                                <p className="leading-[1.6] whitespace-pre-wrap">{msg.raw_text}</p>
+                              </MessageContent>
+                            </div>
+                            <MessageFooter>
+                              <MessageActionButton
+                                label="Copy"
+                                onClick={() => handleCopyMessage(msg.id, msg.raw_text)}
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <CheckIcon className="w-3.5 h-3.5 text-emerald-400" />
+                                ) : (
+                                  <CopyIcon className="w-3.5 h-3.5" />
+                                )}
+                              </MessageActionButton>
+                              <MessageActionButton
+                                label="Edit"
+                                disabled={orbState === 'understanding'}
+                                onClick={() => {
+                                  setEditingUserMsg(msg);
+                                  setEditUserMsgDraft(msg.raw_text);
+                                }}
+                              >
+                                <PencilIcon className="w-3.5 h-3.5" />
+                              </MessageActionButton>
+                            </MessageFooter>
+                          </Message>
+                        );
+                      }
+
+                      const traceSteps = msg.trace_steps || [];
+                      return (
+                        <Message key={msg.id} from="assistant" className="w-full">
+                          {(traceSteps.length > 0 || msg.reasoning) && (
+                            <div className="w-full px-1">
+                              <ChainOfThought
+                                steps={traceSteps}
+                                running={false}
+                                durationMs={msg.thinking_ms}
+                                reasoning={msg.reasoning}
+                              />
+                            </div>
+                          )}
+
+                          <MessageContent className="w-full rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#303030]/85 text-white border border-[#383838]">
+                            {msg.needs_clarification && (
+                              <div className="mb-1.5 inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.08em] text-[#87CEFA]">
+                                <CircleAlertIcon className="w-3.5 h-3.5" />
+                                <span>Needs clarification</span>
+                              </div>
+                            )}
+                            <p className="leading-[1.6] whitespace-pre-wrap">{msg.raw_text}</p>
+
+                            {msg.actions && msg.actions.length > 0 && (
+                              <div className="mt-3 pt-2 border-t border-[#383838]">
+                                {msg.actions.map((act) => renderActionRow(act, msg.id))}
+                              </div>
+                            )}
+
+                            {hasReminderAction && notificationPermission !== 'granted' && (
+                              <div className="mt-2.5 pt-2 border-t border-white/[0.07] flex items-center justify-between gap-3 text-[12px] text-[#8C8C8C]">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <BellOff className="w-3.5 h-3.5 text-[#87CEFA] shrink-0" />
+                                  {notificationPermission === 'denied'
+                                    ? 'Reminder saved, but browser notifications are blocked in browser settings.'
+                                    : notificationPermission === 'unsupported'
+                                    ? 'Reminder saved, though this browser does not support desktop push notifications.'
+                                    : 'Enable browser notifications to receive this alert when due.'}
+                                </span>
+                                {notificationPermission === 'default' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onRequestNotificationPermission()}
+                                    className="text-[#2F6BFF] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    Allow Alerts
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </MessageContent>
+
+                          <MessageFooter>
+                            <MessageActionButton
+                              label="Copy"
+                              onClick={() => handleCopyMessage(msg.id, msg.raw_text)}
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <CheckIcon className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <CopyIcon className="w-3.5 h-3.5" />
+                              )}
+                            </MessageActionButton>
+                            <MessageActionButton
+                              label="Good response"
+                              active={effectiveFeedback === 'like'}
+                              onClick={() => void handleToggleFeedback(msg, 'like')}
+                            >
+                              <ThumbsUpIcon className="w-3.5 h-3.5" />
+                            </MessageActionButton>
+                            <MessageActionButton
+                              label="Bad response"
+                              active={effectiveFeedback === 'dislike'}
+                              onClick={() => void handleToggleFeedback(msg, 'dislike')}
+                            >
+                              <ThumbsDownIcon className="w-3.5 h-3.5" />
+                            </MessageActionButton>
+                            <MessageActionButton
+                              label="Retry"
+                              disabled={orbState === 'understanding' || retryingMsgId === msg.id}
+                              onClick={() => void handleRetryAssistantMessage(msgIdx, msg.id)}
+                            >
+                              <RefreshCcwIcon
+                                className={`w-3.5 h-3.5 ${
+                                  retryingMsgId === msg.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                            </MessageActionButton>
+                          </MessageFooter>
+                        </Message>
+                      );
+                    })}
+
+                    {/* Immediate Optimistic User Message */}
+                    {pendingUserTurn && (
+                      <div className="flex flex-col items-end">
+                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#303030] backdrop-blur-md text-white border border-[#383838]">
+                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                            <span>You</span>
+                            <span>·</span>
+                            <span>{pendingUserTurn.source}</span>
+                          </div>
+                          <p className="leading-[1.6] whitespace-pre-wrap">{pendingUserTurn.text}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Unboxed Normal ChainOfThought While Thinking */}
+                    {orbState === 'understanding' && (
+                      <div className="w-full px-1">
+                        <ChainOfThought steps={liveProcessSteps} running={true} />
+                      </div>
+                    )}
+
+                    <div ref={messagesEndRef} />
+                  </div>
+                )}
+
+                {/* Spacer so idle layout keeps bottom clean */}
+                {!isOrbDocked && (
+                  <div className="pb-2 text-center">
+                    <p className="text-[12.5px] text-[#b4b4b4]">
+                      Tap to speak or type below.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* LAYER B (z-10): PERMANENT FLOATING GLASS IRIS ORB (Centered when Idle; Locked Lower-Centre when Active) */}
+        <div className="pointer-events-none absolute inset-0 z-10">
+          <div className="pointer-events-auto">
+            <GlassIrisOrb
+              state={orbState}
+              audioLevel={audioLevel}
+              docked={isOrbDocked}
+              dockedOffsetY={dockedOffsetY}
+              onClick={handleOrbClick}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Error Message */}
+      {errorMessage && (
+        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#303030] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
+          <span>{errorMessage}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="text-[#b4b4b4] hover:text-white cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Voice Controls Docked Above Composer While Listening */}
+      {orbState === 'listening' && !isEditingTranscript && (
+        <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
+          <div className="w-44 h-[2px] bg-[#383838] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
+              style={{ width: `${Math.max(6, Math.round(audioLevel * 100))}%` }}
+            />
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void stopListening('edit')}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#383838] bg-[#303030] px-4 py-2 text-[13px] text-white hover:bg-[#262626] transition-colors cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              Stop &amp; Edit
+            </button>
+            <MagneticButton
+              type="button"
+              onClick={() => void stopListening('submit')}
+              showArrow
+            >
+              <Square className="w-3 h-3 fill-current" />
+              Finish
+            </MagneticButton>
+            <button
+              type="button"
+              onClick={() => void stopListening('cancel')}
+              aria-label="Cancel listening"
+              className="w-9 h-9 rounded-full border border-[#383838] bg-[#303030] flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Clean Type / Speak Composer + Live Typed Calculator Strip */}
+      {orbState !== 'listening' && (
+        <div className="relative z-20 shrink-0 w-full max-w-[720px] mx-auto pt-3">
+          {liveCalc.hasCalculation && (
+            <div className="mb-2 rounded-xl bg-[#303030]/95 border border-[#383838] px-3.5 py-2.5 tabular-nums space-y-1.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="inline-flex items-center gap-2 min-w-0">
+                  <Calculator className="w-3.5 h-3.5 text-[#87CEFA] shrink-0" />
+                  <span className="text-[13px] text-[#E5E5E5] truncate">
+                    {liveCalc.mathEquation ||
+                      liveCalc.items
+                        .map((i) => `${i.label} ${currency} ${formatPaiseAmount(i.amountPaise)}`)
+                        .join(' + ')}
+                  </span>
+                </div>
+                {liveCalc.mathResultPaise !== null && (
+                  <span className="text-[15px] font-medium text-[#87CEFA] shrink-0">
+                    {liveCalc.items.length > 0 && liveCalc.mathSteps.length === 0
+                      ? `${currency} ${formatPaiseAmount(liveCalc.mathResultPaise)}`
+                      : formatPaiseAmount(liveCalc.mathResultPaise)}
+                  </span>
+                )}
+              </div>
+
+              {liveCalc.mathSteps.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {liveCalc.mathSteps.map((st, idx) => (
+                    <span
+                      key={st.id}
+                      className="inline-flex items-center gap-1 rounded-md bg-[#262626] border border-[#383838] px-2 py-0.5 text-[11.5px] text-[#E5E5E5]"
+                    >
+                      <span>
+                        {idx === 0
+                          ? formatPaiseAmount(st.amountPaise)
+                          : `${st.operator === '-' ? '−' : st.operator === '*' ? '×' : st.operator === '/' ? '÷' : '+'} ${formatPaiseAmount(st.amountPaise)}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCalcStep(st.id)}
+                        aria-label="Remove entry"
+                        className="text-[#b4b4b4] hover:text-red-400 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleTextSubmit}
+            className="flex items-center gap-2 rounded-2xl bg-[#303030] backdrop-blur-md border border-[#383838] focus-within:border-[#2F6BFF]/80 px-3 py-2 transition-colors"
+          >
+            <button
+              type="button"
+              onClick={() => void startListening()}
+              disabled={orbState === 'understanding'}
+              aria-label="Start voice input"
+              className="w-9 h-9 rounded-xl flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] transition-colors cursor-pointer shrink-0"
+            >
+              <Mic className="w-4 h-4 stroke-[1.75]" />
+            </button>
+
+            <input
+              type="text"
+              value={typedInput}
+              onChange={(e) => setTypedInput(e.target.value)}
+              placeholder={`Ask, calculate, or speak in ${language}...`}
+              disabled={orbState === 'understanding'}
+              className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none py-1.5"
+            />
+
+            <button
+              type="submit"
+              disabled={!typedInput.trim() || orbState === 'understanding'}
+              aria-label="Send message"
+              className="w-9 h-9 rounded-xl bg-[#2F6BFF] text-white flex items-center justify-center hover:bg-[#5A4CF5] transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer shrink-0"
+            >
+              <Send className="w-4 h-4 stroke-[1.75]" />
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Edit User Message Dialog (Esc closes, Save updates & re-runs) */}
+      <Dialog
+        open={Boolean(editingUserMsg)}
+        onOpenChange={(open) => {
+          if (!open) setEditingUserMsg(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Edit Message</DialogTitle>
+            <DialogDescription>
+              Update your prompt and re-run AreyO from this turn. Press Esc to cancel.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleConfirmEditUserMessage(e)} className="mt-4 space-y-3">
+            <textarea
+              value={editUserMsgDraft}
+              onChange={(e) => setEditUserMsgDraft(e.target.value)}
+              rows={4}
+              className="w-full rounded-xl bg-[#212121] border border-[#383838] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none focus:border-[#2F6BFF] resize-none"
+              placeholder="Edit your request..."
+            />
+            <DialogFooter>
+              <DialogClose>
+                <button
+                  type="button"
+                  className="px-3.5 py-2 rounded-lg text-[13px] text-[#8C8C8C] hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </DialogClose>
+              <button
+                type="submit"
+                disabled={!editUserMsgDraft.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13px] font-medium hover:bg-[#5A4CF5] transition-colors disabled:opacity-40 cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Save &amp; Re-run
+              </button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

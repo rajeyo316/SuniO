@@ -1,0 +1,457 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from './lib/api';
+import { ExpensesView } from './components/ExpensesView';
+import { GroceryView } from './components/GroceryView';
+import { HomeAssistant } from './components/HomeAssistant';
+import { HomeView } from './components/HomeView';
+import { InboxView } from './components/InboxView';
+import { MoneyLentView } from './components/MoneyLentView';
+import { RemindersView } from './components/RemindersView';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar } from './components/Sidebar';
+import { ThoughtsView } from './components/ThoughtsView';
+import { AreyoLogo, MorphSidebarToggle } from './components/Two26Motion';
+import type {
+  AppLanguage,
+  Conversation,
+  ConversationMessage,
+  ExpenseRecord,
+  GroceryRecord,
+  InboxEventRecord,
+  MoneyLentRecord,
+  ReminderRecord,
+  ThoughtRecord,
+  UserProfile,
+  WorkspaceSection,
+} from './types';
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export default function App() {
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('home');
+  const [highlightId, setHighlightId] = useState<number | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [language, setLanguage] = useState<AppLanguage>('English');
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
+  const [activeMessages, setActiveMessages] = useState<ConversationMessage[]>([]);
+
+  const [expensesData, setExpensesData] = useState<{
+    items: ExpenseRecord[];
+    total: number;
+    byCategory: Record<string, number>;
+  }>({ items: [], total: 0, byCategory: {} });
+  const [reminders, setReminders] = useState<ReminderRecord[]>([]);
+  const [groceries, setGroceries] = useState<GroceryRecord[]>([]);
+  const [moneyLentData, setMoneyLentData] = useState<{
+    items: MoneyLentRecord[];
+    pendingTotal: number;
+    repaidTotal: number;
+  }>({ items: [], pendingTotal: 0, repaidTotal: 0 });
+  const [thoughts, setThoughts] = useState<ThoughtRecord[]>([]);
+  const [inboxData, setInboxData] = useState<{
+    items: InboxEventRecord[];
+    unreadCount: number;
+  }>({ items: [], unreadCount: 0 });
+
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported'
+  );
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+
+  const refreshAllData = useCallback(async () => {
+    const [prof, convs, exp, rem, groc, lent, th, inbox] = await Promise.all([
+      api.getProfile(),
+      api.listConversations(),
+      api.listExpenses(),
+      api.listReminders(),
+      api.listGroceries(),
+      api.listMoneyLent(),
+      api.listThoughts(),
+      api.listInbox(),
+    ]);
+    setProfile(prof);
+    setLanguage(prof.language || 'English');
+    setConversations(convs);
+    setExpensesData(exp);
+    setReminders(rem);
+    setGroceries(groc);
+    setMoneyLentData(lent);
+    setThoughts(th);
+    setInboxData(inbox);
+  }, []);
+
+  useEffect(() => {
+    void refreshAllData().catch((err) => {
+      console.error('Initial load error:', err);
+    });
+  }, [refreshAllData]);
+
+  // Handle query navigation (?section=reminders&highlight=1) or SW postMessage clicks
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const sec = params.get('section') as WorkspaceSection | null;
+    const hl = params.get('highlight');
+    if (sec) {
+      setActiveSection(sec);
+      if (hl && Number.isFinite(Number(hl))) {
+        setHighlightId(Number(hl));
+      }
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      const onMessage = (event: MessageEvent) => {
+        const data = event.data as { type?: string; section?: WorkspaceSection; targetId?: number };
+        if (data?.type === 'AREYO_NAVIGATE' && data.section) {
+          setActiveSection(data.section);
+          setHighlightId(data.targetId ?? null);
+        }
+      };
+      navigator.serviceWorker.addEventListener('message', onMessage);
+      return () => {
+        navigator.serviceWorker.removeEventListener('message', onMessage);
+      };
+    }
+    return undefined;
+  }, []);
+
+  const enableWebPush = useCallback(async () => {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    const status = await api.getNotificationStatus();
+    if (!status.vapidConfigured || !status.vapidPublicKey) return;
+
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      const applicationServerKey = urlBase64ToUint8Array(status.vapidPublicKey);
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: applicationServerKey.buffer as ArrayBuffer,
+      });
+    }
+    await api.subscribePush(sub.toJSON());
+    setPushSubscribed(true);
+  }, []);
+
+  const requestNotificationPermission = useCallback(async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    setNotificationPermission(perm);
+    if (perm === 'granted') {
+      await enableWebPush().catch(() => {});
+    }
+  }, [enableWebPush]);
+
+  // Poll due reminders for active browser desktop notification when permission granted
+  useEffect(() => {
+    const checkDue = async () => {
+      try {
+        const { dueReminders } = await api.checkDueReminders();
+        if (dueReminders.length > 0) {
+          if (notificationPermission === 'granted') {
+            const reg =
+              'serviceWorker' in navigator
+                ? await navigator.serviceWorker.getRegistration('/sw.js')
+                : undefined;
+
+            for (const rem of dueReminders) {
+              try {
+                if (!pushSubscribed) {
+                  if (reg) {
+                    await reg.showNotification('AreyO Reminder', {
+                      body: rem.title,
+                      tag: `areyo-reminder-${rem.id}`,
+                      data: { section: 'reminders', targetId: rem.id },
+                    });
+                  } else {
+                    const notif = new Notification('AreyO Reminder', {
+                      body: rem.title,
+                      tag: `areyo-reminder-${rem.id}`,
+                    });
+                    notif.onclick = () => {
+                      window.focus();
+                      setActiveSection('reminders');
+                      setHighlightId(rem.id);
+                    };
+                  }
+                }
+                await api.ackNotification({ reminderId: rem.id, delivered: true }).catch(() => {});
+              } catch (err: unknown) {
+                const msg = err instanceof Error ? err.message : 'Browser notification failed.';
+                await api
+                  .ackNotification({ reminderId: rem.id, delivered: false, error: msg })
+                  .catch(() => {});
+              }
+            }
+          } else {
+            const reason =
+              notificationPermission === 'denied'
+                ? 'Browser notifications blocked by user.'
+                : notificationPermission === 'unsupported'
+                ? 'Browser notifications unsupported.'
+                : 'Browser notification permission not granted yet.';
+            for (const rem of dueReminders) {
+              await api
+                .ackNotification({ reminderId: rem.id, delivered: false, error: reason })
+                .catch(() => {});
+            }
+          }
+          const [updatedRem, updatedInbox] = await Promise.all([
+            api.listReminders(),
+            api.listInbox(),
+          ]);
+          setReminders(updatedRem);
+          setInboxData(updatedInbox);
+        }
+      } catch {
+        // ignore transient polling failure
+      }
+    };
+
+    const interval = setInterval(() => {
+      void checkDue();
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [notificationPermission, pushSubscribed]);
+
+  const handleSelectSection = (section: WorkspaceSection, targetHighlightId?: number) => {
+    setActiveSection(section);
+    setHighlightId(targetHighlightId ?? null);
+  };
+
+  const handleNewConversation = () => {
+    setActiveConversationId(null);
+    setActiveMessages([]);
+    setActiveSection('conversation');
+    setHighlightId(null);
+  };
+
+  const handleSelectConversation = async (id: number) => {
+    setActiveConversationId(id);
+    setActiveSection('conversation');
+    setHighlightId(null);
+    const res = await api.getConversation(id);
+    setActiveMessages(res.messages);
+  };
+
+  const handleDeleteConversation = async (id: number) => {
+    await api.deleteConversation(id);
+    if (activeConversationId === id) {
+      setActiveConversationId(null);
+      setActiveMessages([]);
+    }
+    const convs = await api.listConversations();
+    setConversations(convs);
+  };
+
+  const handleConversationUpdated = async (
+    convId: number,
+    newMessages?: ConversationMessage[],
+    replaceFromMessageId?: number
+  ) => {
+    setActiveConversationId(convId);
+    if (newMessages && newMessages.length > 0) {
+      setActiveMessages((prev) => {
+        const base =
+          replaceFromMessageId !== undefined
+            ? prev.filter((m) => m.id < replaceFromMessageId)
+            : prev;
+        return [...base, ...newMessages];
+      });
+      // Refresh conversation list silently in background without blocking the message reveal
+      void api.listConversations().then(setConversations).catch(() => {});
+      return;
+    }
+
+    const [convs, convData] = await Promise.all([
+      api.listConversations(),
+      api.getConversation(convId),
+    ]);
+    setConversations(convs);
+    setActiveMessages(convData.messages);
+  };
+
+  const handleChangeLanguage = async (nextLang: AppLanguage) => {
+    setLanguage(nextLang);
+    const updated = await api.updateProfile({ language: nextLang });
+    setProfile(updated);
+  };
+
+  const handleSaveProfile = async (payload: {
+    name?: string;
+    language?: AppLanguage;
+    currency?: string;
+  }) => {
+    const updated = await api.updateProfile(payload);
+    setProfile(updated);
+    setLanguage(updated.language);
+  };
+
+  return (
+    <div className="min-h-[100dvh] bg-[#212121] text-white">
+      {/* Mobile Top Bar */}
+      <header className="md:hidden h-14 px-4 border-b border-[#383838] bg-[#171717] flex items-center justify-between sticky top-0 z-30">
+        <button
+          type="button"
+          onClick={() => handleSelectSection('home')}
+          className="cursor-pointer"
+        >
+          <AreyoLogo />
+        </button>
+        <MorphSidebarToggle
+          collapsed={!mobileMenuOpen}
+          onClick={() => setMobileMenuOpen((v) => !v)}
+          label="Open navigation"
+        />
+      </header>
+
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={(sec) => handleSelectSection(sec)}
+        onNewConversation={handleNewConversation}
+        conversations={conversations}
+        activeConversationId={activeConversationId}
+        onSelectConversation={(id) => void handleSelectConversation(id)}
+        onDeleteConversation={(id) => void handleDeleteConversation(id)}
+        inboxUnreadCount={inboxData.unreadCount}
+        language={language}
+        onChangeLanguage={(lang) => void handleChangeLanguage(lang)}
+        profile={profile}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <main
+        className={`main-workspace min-w-0 ${
+          sidebarCollapsed ? 'is-sidebar-collapsed' : ''
+        }`}
+      >
+        {activeSection === 'home' && (
+          <HomeView
+            profile={profile}
+            language={language}
+            expenses={expensesData.items}
+            reminders={reminders}
+            groceries={groceries}
+            moneyLentPendingTotal={moneyLentData.pendingTotal}
+            moneyLentItems={moneyLentData.items}
+            thoughts={thoughts}
+            onNavigateSection={handleSelectSection}
+          />
+        )}
+
+        {activeSection === 'conversation' && (
+          <HomeAssistant
+            profile={profile}
+            language={language}
+            conversationId={activeConversationId}
+            messages={activeMessages}
+            notificationPermission={notificationPermission}
+            onRequestNotificationPermission={requestNotificationPermission}
+            onConversationUpdated={handleConversationUpdated}
+            onNavigateSection={handleSelectSection}
+            onDataMutated={refreshAllData}
+          />
+        )}
+
+        {activeSection === 'expenses' && (
+          <ExpensesView
+            items={expensesData.items}
+            total={expensesData.total}
+            byCategory={expensesData.byCategory}
+            defaultCurrency={profile?.currency || 'INR'}
+            highlightId={highlightId}
+            onUpdated={setExpensesData}
+          />
+        )}
+
+        {activeSection === 'reminders' && (
+          <RemindersView
+            items={reminders}
+            highlightId={highlightId}
+            notificationPermission={notificationPermission}
+            onRequestNotificationPermission={requestNotificationPermission}
+            onUpdated={setReminders}
+          />
+        )}
+
+        {activeSection === 'grocery' && (
+          <GroceryView
+            items={groceries}
+            highlightId={highlightId}
+            onUpdated={setGroceries}
+          />
+        )}
+
+        {activeSection === 'money_lent' && (
+          <MoneyLentView
+            items={moneyLentData.items}
+            pendingTotal={moneyLentData.pendingTotal}
+            repaidTotal={moneyLentData.repaidTotal}
+            defaultCurrency={profile?.currency || 'INR'}
+            highlightId={highlightId}
+            onUpdated={setMoneyLentData}
+          />
+        )}
+
+        {activeSection === 'thoughts' && (
+          <ThoughtsView
+            items={thoughts}
+            highlightId={highlightId}
+            onUpdated={setThoughts}
+          />
+        )}
+
+        {activeSection === 'inbox' && (
+          <InboxView
+            items={inboxData.items}
+            unreadCount={inboxData.unreadCount}
+            onMarkRead={async (id) => {
+              const next = await api.markInboxRead(id);
+              setInboxData(next);
+            }}
+            onMarkAllRead={async () => {
+              const next = await api.markAllInboxRead();
+              setInboxData(next);
+            }}
+            onNavigateSection={handleSelectSection}
+          />
+        )}
+
+        {activeSection === 'settings' && (
+          <SettingsView
+            profile={profile}
+            onSaveProfile={handleSaveProfile}
+            notificationPermission={notificationPermission}
+            onRequestNotificationPermission={requestNotificationPermission}
+            pushSubscribed={pushSubscribed}
+            onEnableWebPush={enableWebPush}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

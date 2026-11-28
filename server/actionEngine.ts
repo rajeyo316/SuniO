@@ -437,6 +437,36 @@ function buildWorkspaceSnapshot(defaultCurrency: string): string {
   });
 }
 
+const modelQuotaCooldownUntil = new Map<string, number>();
+
+function isQuotaExceededError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number }).status;
+  return (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('exceeded your current quota')
+  );
+}
+
+function isModelInCooldown(model: string): boolean {
+  const until = modelQuotaCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelQuotaCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelQuotaCooldown(model: string, err: unknown): void {
+  if (isQuotaExceededError(err)) {
+    modelQuotaCooldownUntil.set(model, Date.now() + 15 * 60 * 1000);
+  }
+}
+
 function isTransientAvailabilityError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   const status = (err as { status?: number }).status;
@@ -444,14 +474,21 @@ function isTransientAvailabilityError(err: unknown): boolean {
     status === 503 ||
     status === 429 ||
     msg.includes('503') ||
+    msg.includes('429') ||
     msg.includes('UNAVAILABLE') ||
     msg.includes('high demand') ||
-    msg.includes('RESOURCE_EXHAUSTED')
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded')
   );
 }
 
 function formatGeminiError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : 'Unable to reach AI service.';
+  if (isQuotaExceededError(err)) {
+    return new Error(
+      'Free-tier rate limit reached temporarily across backup AI models. Clear commands, math, expenses, reminders, and grocery updates continue to work instantly, or retry in a moment.'
+    );
+  }
   try {
     const parsed = JSON.parse(raw) as { error?: { code?: number; message?: string; status?: string } };
     if (parsed?.error?.message) {
@@ -588,16 +625,17 @@ RULES:
   }
 
   const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayMs: number }> = [
-    { model: 'gemini-flash-lite-latest', delayMs: 0 },
-    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 100 },
+    { model: 'gemini-3.5-flash-lite', delayMs: 0 },
+    { model: 'gemini-flash-lite-latest', delayMs: 80 },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 120 },
     { model: 'gemini-flash-latest', delayMs: 150 },
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 150 },
   ];
 
   let responseText = '{}';
   let lastErr: unknown = null;
 
   for (const attempt of attempts) {
+    if (isModelInCooldown(attempt.model)) continue;
     if (attempt.delayMs > 0) {
       await sleep(attempt.delayMs);
     }
@@ -622,13 +660,14 @@ RULES:
           contents: parts,
           config,
         }),
-        6000
+        9500
       );
       responseText = response.text || '{}';
       lastErr = null;
       break;
     } catch (err: unknown) {
       lastErr = err;
+      markModelQuotaCooldown(attempt.model, err);
       if (!isTransientAvailabilityError(err)) {
         throw formatGeminiError(err);
       }
@@ -669,12 +708,14 @@ export async function transcribeAudioWithGemini35(params: {
 
   const attempts: Array<{ model: string; delayMs: number }> = [
     { model: 'gemini-3.5-transcribe', delayMs: 0 },
+    { model: 'gemini-3.5-flash-lite', delayMs: 100 },
     { model: 'gemini-flash-lite-latest', delayMs: 150 },
-    { model: 'gemini-3.1-flash-lite', delayMs: 200 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 150 },
   ];
   let lastErr: unknown = null;
 
   for (const attempt of attempts) {
+    if (isModelInCooldown(attempt.model)) continue;
     if (attempt.delayMs > 0) await sleep(attempt.delayMs);
     try {
       const response = await withTimeout(
@@ -682,11 +723,12 @@ export async function transcribeAudioWithGemini35(params: {
           model: attempt.model,
           contents: { parts: [audioPart, { text: prompt }] },
         }),
-        9000
+        9500
       );
       return (response.text || '').trim();
     } catch (err: unknown) {
       lastErr = err;
+      markModelQuotaCooldown(attempt.model, err);
       if (!isTransientAvailabilityError(err)) {
         throw formatGeminiError(err);
       }
@@ -2422,24 +2464,47 @@ export async function processAssistantCommand(params: {
       status: 'completed',
     });
 
-    parsed = await parseInputWithGemini({
-      text: effectiveText,
-      audioBase64: passAudioToParser ? params.audioBase64 : undefined,
-      audioMimeType: passAudioToParser ? params.audioMimeType : undefined,
-      source: params.source,
-      language: activeLanguage,
-      currency: defaultCurrency,
-      recentContext,
-      workspaceSnapshot,
-      knowledgeContext,
-      timezone: activeTimezone,
-      timezoneOffsetMinutes: activeOffsetMin,
-    });
+    try {
+      parsed = await parseInputWithGemini({
+        text: effectiveText,
+        audioBase64: passAudioToParser ? params.audioBase64 : undefined,
+        audioMimeType: passAudioToParser ? params.audioMimeType : undefined,
+        source: params.source,
+        language: activeLanguage,
+        currency: defaultCurrency,
+        recentContext,
+        workspaceSnapshot,
+        knowledgeContext,
+        timezone: activeTimezone,
+        timezoneOffsetMinutes: activeOffsetMin,
+      });
 
-    processSteps.push({
-      content: parsed.reasoning || 'Understood intent, corrections & categories',
-      status: 'completed',
-    });
+      processSteps.push({
+        content: parsed.reasoning || 'Understood intent, corrections & categories',
+        status: 'completed',
+      });
+    } catch (geminiErr) {
+      const kbEmergencyHit =
+        !passAudioToParser && effectiveText
+          ? tryKnowledgeBaseMultiOrCorrectionFallback({
+              rawText: effectiveText,
+              kb: knowledgeContext,
+              defaultCurrency,
+              todayYmd: localTodayYmd,
+              timezoneOffsetMinutes: activeOffsetMin,
+              language: activeLanguage,
+            })
+          : null;
+      if (kbEmergencyHit) {
+        processSteps.push({
+          content: `Matched knowledge-base rule (${kbEmergencyHit.ruleLabel})`,
+          status: 'completed',
+        });
+        parsed = kbEmergencyHit.parsed;
+      } else {
+        throw geminiErr;
+      }
+    }
   }
 
   const safeOperations = sanitizeOperations(parsed.operations, localTodayYmd);

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { formatCurrencyLabel } from '../lib/utils';
 import type { MoneyLentRecord } from '../types';
 import { MagneticButton, SplitHeading } from './SunioMotion';
 
@@ -38,7 +39,8 @@ export function MoneyLentView({
     }, 60);
   }, [highlightId]);
 
-  const currency = items[0]?.currency || defaultCurrency || 'INR';
+  const currency = formatCurrencyLabel(items[0]?.currency || defaultCurrency);
+  const inputCurrencyLabel = formatCurrencyLabel(defaultCurrency);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -109,7 +111,7 @@ export function MoneyLentView({
             type="number"
             step="0.01"
             min="0.01"
-            placeholder={`Amount (${defaultCurrency})`}
+            placeholder={`Amount (${inputCurrencyLabel})`}
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
             required
@@ -175,7 +177,7 @@ export function MoneyLentView({
 
                 <div className="flex items-center gap-3 shrink-0">
                   <span className="text-[15px] font-medium text-white tabular-nums">
-                    {row.currency} {Number(row.amount).toFixed(2)}
+                    {formatCurrencyLabel(row.currency)} {Number(row.amount).toFixed(2)}
                   </span>
 
                   <button

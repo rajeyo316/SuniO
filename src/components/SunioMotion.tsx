@@ -21,7 +21,7 @@ export function SunioLogo({
           width={36}
           height={21}
           decoding="async"
-          className="h-7 w-auto max-w-[40px] object-contain shrink-0 pointer-events-none"
+          className="h-[22px] w-auto max-w-[36px] object-contain shrink-0 pointer-events-none"
         />
       </div>
     );
@@ -32,10 +32,10 @@ export function SunioLogo({
       <img
         src={SUNIO_PRIMARY_LOGO_SRC}
         alt="Sunio"
-        width={114}
-        height={32}
+        width={100}
+        height={28}
         decoding="async"
-        className="h-7 w-auto max-w-[140px] object-contain object-left shrink-0 pointer-events-none"
+        className="h-[28px] w-auto max-w-[116px] object-contain object-left shrink-0 pointer-events-none"
       />
     </div>
   );
@@ -63,7 +63,7 @@ export function SplitHeading({
 
   const Tag = as;
   return (
-    <Tag ref={ref} className={`font-display uppercase ${className}`}>
+    <Tag ref={ref} className={`font-display uppercase tracking-[-0.03em] ${className}`}>
       {children}
     </Tag>
   );

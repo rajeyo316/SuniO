@@ -8,6 +8,12 @@ import {
   parseLiveUtteranceDeterministically,
 } from '../src/lib/liveCalculator.ts';
 import type { AppLanguage } from '../src/types.ts';
+import {
+  isPriceModifierContinuationClause,
+  mergeQuantityAndPriceClauses,
+  resolveExpenseQuantityAndPrice,
+  type PriceMode,
+} from './quantityPriceResolver.ts';
 
 export type SunioV2Intent =
   | 'record_expense'
@@ -44,6 +50,8 @@ export interface SunioV2ActionEntities {
   item_name?: string | null;
   canonical_item?: string | null;
   amount_paise?: number | null;
+  unit_price_paise?: number | null;
+  price_mode?: PriceMode | null;
   currency?: string | null;
   category?: SunioV2Category | null;
   quantity?: number | null;
@@ -101,6 +109,8 @@ export interface DeterministicOperation {
   amount?: number;
   amountPaise?: number;
   unitPrice?: number;
+  unitPricePaise?: number;
+  priceMode?: PriceMode;
   unitQuantity?: number;
   quantityValue?: number;
   unit?: string;
@@ -143,7 +153,14 @@ export interface RecentConversationActionHint {
 
 export interface PendingClarificationHint {
   intentType: string;
+  itemName?: string | null;
+  canonicalItem?: string | null;
+  category?: SunioV2Category | null;
+  quantity?: number | null;
+  unit?: string | null;
   amountPaise?: number | null;
+  candidateAmountPaise?: number | null;
+  priceMode?: PriceMode | null;
   currency?: string | null;
   person?: string | null;
   dueAtLocal?: string | null;
@@ -404,6 +421,8 @@ const HINGLISH_HUNDRED_ONES: Record<string, number> = {
 
 export function replaceNumberWords(text: string): string {
   const withDigits = normalizeIndicDigits(text)
+    .replace(/\b(?:one|1)\s+and\s+(?:a\s+)?half\b/gi, '1.5')
+    .replace(/\b(?:two|2)\s+and\s+(?:a\s+)?half\b/gi, '2.5')
     .replace(
       /(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)\s*k(?![\p{L}\p{M}\p{N}])/giu,
       (_, n) => String(Math.round(Number(n) * 1000))
@@ -477,6 +496,7 @@ export function replaceNumberWords(text: string): string {
     fifty: '50',
     pachpan: '55',
     sath: '60',
+    saath: '60',
     sixty: '60',
     sattar: '70',
     seventy: '70',
@@ -490,9 +510,24 @@ export function replaceNumberWords(text: string): string {
     hazaar: '1000',
     hazar: '1000',
     thousand: '1000',
+    aadha: '0.5',
+    adha: '0.5',
+    aadhi: '0.5',
+    adhi: '0.5',
+    half: '0.5',
+    dedh: '1.5',
+    dhai: '2.5',
+    sava: '1.25',
+    paav: '0.25',
+    pav: '0.25',
+    pao: '0.25',
+    quarter: '0.25',
     एक: '1',
     दो: '2',
     तीन: '3',
+    आधा: '0.5',
+    डेढ़: '1.5',
+    ढाई: '2.5',
     बीस: '20',
     तीस: '30',
     चालीस: '40',
@@ -1232,38 +1267,86 @@ function parseSingleExpenseSubClause(params: {
     return null;
   }
 
-  // Unit price multiplication: "2 kg aloo at 30 per kg"
-  const unitMul = norm.match(
-    /\b(\d+(?:\.\d+)?)\s*(kg|g|l|ltr|litres?|pcs?|pieces?|packets?|packs?|dozens?|cups?)\s+([a-z\u0900-\u0D7F ]{2,24})\s+(?:at|@|for)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d+(?:\.\d+)?)\s*(?:per\s+\w+|each|apiece)\b/i
-  );
-  if (unitMul) {
-    const qty = Number(unitMul[1]);
-    const rawUnit = unitMul[2].toLowerCase();
-    const rawItem = unitMul[3].trim();
-    const unitPrice = Number(unitMul[4]);
-    if (qty > 0 && unitPrice > 0 && rawItem) {
-      const canon = canonicalizeItem(rawItem);
-      const totalPaise = Math.round(qty * unitPrice * 100);
-      const cat = inferExpenseCategoryV2(canon.display, kb.inferredCategory);
-      return {
-        intent: 'record_expense',
-        entities: {
-          item_name: canon.display,
-          canonical_item: canon.canonical,
-          amount_paise: totalPaise,
-          currency: kb.inferredCurrency || defaultCurrency,
-          category: cat,
-          quantity: qty,
-          unit: rawUnit,
-        },
-        source_span: clause.trim(),
-        confidence: 0.96,
-        needs_clarification: false,
-        clarification_question: null,
-      };
+  // Grammar-aware quantity, unit-price & total-price resolution
+  const resolved = resolveExpenseQuantityAndPrice(clause, defaultCurrency, inheritedExpenseVerb);
+
+  if (resolved.status === 'resolved' && resolved.totalAmountPaise && resolved.totalAmountPaise > 0) {
+    const canon = resolved.itemName ? canonicalizeItem(resolved.itemName) : null;
+    const category = canon ? inferExpenseCategoryV2(canon.display, kb.inferredCategory) : 'Other';
+    if (!inheritedExpenseVerb && category === 'Other' && !/(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|bought|purchased|kharch|kharid(?:a|i|e)?|liya|li|liye|tha|thi|the)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b)/i.test(lower)) {
+      return null;
     }
+    return {
+      intent: 'record_expense',
+      entities: {
+        item_name: canon?.display ?? resolved.itemName ?? null,
+        canonical_item: canon?.canonical ?? resolved.canonicalItem ?? null,
+        amount_paise: resolved.totalAmountPaise,
+        unit_price_paise: resolved.unitPricePaise ?? null,
+        price_mode: resolved.priceMode,
+        currency: kb.inferredCurrency || defaultCurrency,
+        category,
+        quantity: resolved.quantity ?? null,
+        unit: resolved.unit ?? null,
+      },
+      source_span: clause.trim(),
+      confidence: resolved.confidence,
+      needs_clarification: false,
+      clarification_question: null,
+    };
   }
 
+  if (resolved.status === 'missing_price') {
+    const canon = resolved.itemName ? canonicalizeItem(resolved.itemName) : null;
+    const category = canon ? inferExpenseCategoryV2(canon.display, kb.inferredCategory) : 'Other';
+    return {
+      intent: 'unknown_or_clarify',
+      entities: {
+        item_name: canon?.display ?? resolved.itemName ?? null,
+        canonical_item: canon?.canonical ?? resolved.canonicalItem ?? null,
+        amount_paise: null,
+        unit_price_paise: null,
+        price_mode: 'missing',
+        currency: kb.inferredCurrency || defaultCurrency,
+        category,
+        quantity: resolved.quantity ?? null,
+        unit: resolved.unit ?? null,
+      },
+      source_span: clause.trim(),
+      confidence: resolved.confidence,
+      needs_clarification: true,
+      clarification_question:
+        resolved.clarificationQuestion ||
+        `How much did you pay for ${canon?.display || resolved.itemName || 'this item'}?`,
+    };
+  }
+
+  if (resolved.status === 'ambiguous_total_vs_each') {
+    const canon = resolved.itemName ? canonicalizeItem(resolved.itemName) : null;
+    const category = canon ? inferExpenseCategoryV2(canon.display, kb.inferredCategory) : 'Other';
+    return {
+      intent: 'unknown_or_clarify',
+      entities: {
+        item_name: canon?.display ?? resolved.itemName ?? null,
+        canonical_item: canon?.canonical ?? resolved.canonicalItem ?? null,
+        amount_paise: null,
+        unit_price_paise: resolved.candidatePricePaise ?? null,
+        price_mode: 'ambiguous',
+        currency: kb.inferredCurrency || defaultCurrency,
+        category,
+        quantity: resolved.quantity ?? null,
+        unit: resolved.unit ?? null,
+      },
+      source_span: clause.trim(),
+      confidence: resolved.confidence,
+      needs_clarification: true,
+      clarification_question:
+        resolved.clarificationQuestion ||
+        'Was that the total price or the price per item?',
+    };
+  }
+
+  // Fallback for multi-unit/bare legacy patterns if resolver returned not_expense
   const nums = [...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)];
   if (nums.length === 0) {
     // Bought/spent with item but missing amount: e.g., "Aloo kharida"
@@ -1279,9 +1362,10 @@ function parseSingleExpenseSubClause(params: {
         entities: {
           item_name: canon.display,
           canonical_item: canon.canonical,
+          price_mode: 'missing',
         },
         source_span: clause.trim(),
-        confidence: 0.6,
+        confidence: 0.92,
         needs_clarification: true,
         clarification_question: `How much did you spend on ${canon.display}?`,
       };
@@ -1312,7 +1396,6 @@ function parseSingleExpenseSubClause(params: {
 
   const rawItem = cleanExpenseItemLabel(clause);
   if (!rawItem) {
-    // e.g., "I spent 100 rupees" -> NO invented product name! item_name = null
     if (!hasCurrencyOrVerb) return null;
     return {
       intent: 'record_expense',
@@ -1320,6 +1403,7 @@ function parseSingleExpenseSubClause(params: {
         item_name: null,
         canonical_item: null,
         amount_paise: Math.round(amount * 100),
+        price_mode: 'total',
         currency: kb.inferredCurrency || defaultCurrency,
         category: 'Other',
       },
@@ -1342,6 +1426,7 @@ function parseSingleExpenseSubClause(params: {
       item_name: canon.display,
       canonical_item: canon.canonical,
       amount_paise: Math.round(amount * 100),
+      price_mode: 'total',
       currency: kb.inferredCurrency || defaultCurrency,
       category,
     },
@@ -2004,7 +2089,7 @@ function splitMajorSemanticSpans(rawText: string): string[] {
         /^(?:total|in\s+total|sab\s+mila(?:ke|kar)|kul)\s+(?:rs\.?|inr|₹|\$)?\s*\d+(?:\.\d+)?(?:\s*(?:rupaye|rupees?|rs\.?|inr))?$/iu.test(
           rightNormAsr.trim()
         );
-      if (rightIsCombinedTotalClause) {
+      if (rightIsCombinedTotalClause || isPriceModifierContinuationClause(nextPart)) {
         current = `${current}${sep}${nextPart}`;
         continue;
       }
@@ -2176,33 +2261,36 @@ function parseExpenseGroupSpan(params: {
     }
   }
 
-  const commaClauses = cleanedGroupSpan
-    .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
-    .split(/(?:\s*,\s*(?:aur|and|और|এবং|আর|మరియు|ಮತ್ತು)?\s*|\s+\b(?:aur|and)\b\s+|\s+(?:और|এবং|আর|మరియు|ಮತ್ತು)\s+)/iu)
-    .map((c) => c.replace(/__DEC__/g, '.').trim())
-    .filter(Boolean);
-
-  const subClauses: string[] = [];
-  for (const cc of commaClauses) {
-    const isUnitPrice =
-      /\b\d+(?:\.\d+)?\s*(?:kg|g|l|ltr|litres?|pcs?|pieces?|packets?|packs?|dozens?|cups?)\s+[a-z\u0900-\u0D7F ]{2,24}\s+(?:at|@|for)?\s*(?:₹|rs\.?|inr|\$)?\s*\d+(?:\.\d+)?\s*(?:per\s+\w+|each|apiece)\b/i.test(
-        cc
-      );
-    const numCount = [
-      ...cc.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
-    ].length;
-    if (!isUnitPrice && numCount >= 2) {
-      subClauses.push(...splitRunOnExpenseClauseByAmounts(cc));
-    } else {
-      subClauses.push(cc);
-    }
-  }
+  const commaClauses = mergeQuantityAndPriceClauses(
+    cleanedGroupSpan
+      .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+      .split(/(?:\s*,\s*(?:aur|and|और|এবং|আর|మరియు|ಮತ್ತು)?\s*|\s+\b(?:aur|and)\b\s+|\s+(?:और|এবং|আর|మరియు|ಮತ್ತು)\s+)/iu)
+      .map((c) => c.replace(/__DEC__/g, '.').trim())
+      .filter(Boolean)
+  );
 
   const wholeHasExpenseVerb =
     hasExplicitExpenseDirective ||
     /(?:\b(?:liya|li|liye|kharid(?:a|i|e)?|kharch(?:a)?|spent|spend|paid|bought|purchased|tha|thi|the|rupaye|rupees?|rs\.?|inr)\b|₹|\$|लिया|ली|लिए|खर्च|खर्चा|खरीदा|खरीदे|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
       normSpan
     );
+
+  const subClauses: string[] = [];
+  for (const cc of commaClauses) {
+    const preResolved = resolveExpenseQuantityAndPrice(cc, defaultCurrency, wholeHasExpenseVerb);
+    if (preResolved.status !== 'not_expense') {
+      subClauses.push(cc);
+      continue;
+    }
+    const numCount = [
+      ...cc.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
+    ].length;
+    if (numCount >= 2) {
+      subClauses.push(...splitRunOnExpenseClauseByAmounts(cc));
+    } else {
+      subClauses.push(cc);
+    }
+  }
 
   const actions: SunioV2Action[] = [];
   for (const sub of subClauses) {
@@ -2240,7 +2328,17 @@ export function convertV2ActionsToOperations(params: {
   for (const act of actions) {
     const e = act.entities || {};
     if (act.intent === 'record_expense') {
-      const paise = typeof e.amount_paise === 'number' ? Math.round(e.amount_paise) : 0;
+      const unitPricePaise =
+        typeof e.unit_price_paise === 'number' && Number.isFinite(e.unit_price_paise) && e.unit_price_paise > 0
+          ? Math.round(e.unit_price_paise)
+          : undefined;
+      const qtyVal = typeof e.quantity === 'number' && Number.isFinite(e.quantity) && e.quantity > 0 ? e.quantity : undefined;
+      const paise =
+        e.price_mode === 'unit' && unitPricePaise && qtyVal
+          ? Math.round(qtyVal * unitPricePaise)
+          : typeof e.amount_paise === 'number'
+          ? Math.round(e.amount_paise)
+          : 0;
       if (paise <= 0) continue;
       const amount = Number((paise / 100).toFixed(2));
       const itemDisplay = e.item_name?.trim() || 'Unspecified';
@@ -2250,7 +2348,10 @@ export function convertV2ActionsToOperations(params: {
         canonicalItem: e.canonical_item?.trim() || (e.item_name ? e.item_name.trim().toLowerCase() : ''),
         amount,
         amountPaise: paise,
-        unitQuantity: typeof e.quantity === 'number' ? e.quantity : undefined,
+        unitPrice: unitPricePaise ? Number((unitPricePaise / 100).toFixed(2)) : undefined,
+        unitPricePaise,
+        priceMode: e.price_mode ?? (unitPricePaise ? 'unit' : 'total'),
+        unitQuantity: qtyVal,
         unit: e.unit?.trim() || undefined,
         currency: (e.currency || defaultCurrency || 'INR').toUpperCase(),
         category: mapV2CategoryToUiCategory(e.category),
@@ -2258,7 +2359,20 @@ export function convertV2ActionsToOperations(params: {
         expense_time: localTimeHm,
       });
     } else if (act.intent === 'update_expense') {
-      const paise = typeof e.amount_paise === 'number' ? Math.round(e.amount_paise) : undefined;
+      const unitPricePaise =
+        typeof e.unit_price_paise === 'number' && Number.isFinite(e.unit_price_paise) && e.unit_price_paise > 0
+          ? Math.round(e.unit_price_paise)
+          : undefined;
+      const qtyVal =
+        typeof e.quantity === 'number' && Number.isFinite(e.quantity) && e.quantity > 0
+          ? e.quantity
+          : undefined;
+      const paise =
+        e.price_mode === 'unit' && unitPricePaise && qtyVal
+          ? Math.round(qtyVal * unitPricePaise)
+          : typeof e.amount_paise === 'number'
+          ? Math.round(e.amount_paise)
+          : undefined;
       ops.push({
         type: 'expense_update',
         targetId: e.target_record_id ? Number(e.target_record_id) : undefined,
@@ -2267,6 +2381,11 @@ export function convertV2ActionsToOperations(params: {
         canonicalItem: e.canonical_item?.trim() || undefined,
         amount: paise && paise > 0 ? Number((paise / 100).toFixed(2)) : undefined,
         amountPaise: paise,
+        unitPrice: unitPricePaise ? Number((unitPricePaise / 100).toFixed(2)) : undefined,
+        unitPricePaise,
+        priceMode: e.price_mode ?? undefined,
+        unitQuantity: qtyVal,
+        unit: e.unit?.trim() || undefined,
         category: e.category ? mapV2CategoryToUiCategory(e.category) : undefined,
         currency: e.currency?.trim().toUpperCase() || undefined,
       });
@@ -2773,6 +2892,120 @@ function tryResolvePendingClarificationSpan(params: {
     }
   }
 
+  // Case 4: Pending expense missing price (Case B follow-up, e.g. "30 rupaye" or "20 each" or "60 total")
+  if (
+    pendingClarification.itemName &&
+    pendingClarification.priceMode === 'missing' &&
+    (!pendingClarification.amountPaise || pendingClarification.amountPaise <= 0)
+  ) {
+    const norm = normalizeAsrCurrencyTerms(replaceNumberWords(cleaned));
+    const nums = [...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)];
+    if (nums.length === 1 && norm.split(/\s+/).length <= 8) {
+      const enteredVal = Number(nums[0][1]);
+      if (Number.isFinite(enteredVal) && enteredVal > 0) {
+        const qty = pendingClarification.quantity ?? 1;
+        const unit = pendingClarification.unit ?? null;
+        const isEachFollowUp =
+          /\b(?:each|apiece|per\s+\w+|har\s*1|har\s*ek|ek\s*ka)\b/i.test(norm);
+        const unitPricePaise = isEachFollowUp ? Math.round(enteredVal * 100) : null;
+        const totalPaise = isEachFollowUp && unitPricePaise ? Math.round(qty * unitPricePaise) : Math.round(enteredVal * 100);
+        const priceMode: PriceMode = isEachFollowUp ? 'unit' : 'total';
+        const canon = canonicalizeItem(pendingClarification.itemName);
+        return {
+          intent: 'record_expense',
+          entities: {
+            item_name: canon.display,
+            canonical_item: pendingClarification.canonicalItem || canon.canonical,
+            category: pendingClarification.category || inferExpenseCategoryV2(canon.display),
+            quantity: pendingClarification.quantity ?? null,
+            unit,
+            unit_price_paise: unitPricePaise,
+            amount_paise: totalPaise,
+            price_mode: priceMode,
+            currency: pendingClarification.currency || defaultCurrency,
+          },
+          source_span: cleaned,
+          confidence: 0.94,
+          needs_clarification: false,
+          clarification_question: null,
+        };
+      }
+    }
+  }
+
+  // Case 5: Pending ambiguous total-vs-each expense (Case D follow-up, e.g. "total", "combined", "each", "har ek")
+  if (
+    pendingClarification.itemName &&
+    pendingClarification.priceMode === 'ambiguous' &&
+    typeof pendingClarification.candidateAmountPaise === 'number' &&
+    pendingClarification.candidateAmountPaise > 0 &&
+    typeof pendingClarification.quantity === 'number' &&
+    pendingClarification.quantity > 1
+  ) {
+    const norm = normalizeAsrCurrencyTerms(replaceNumberWords(cleaned)).toLowerCase();
+    const qty = pendingClarification.quantity;
+    const candidatePaise = pendingClarification.candidateAmountPaise;
+    const isTotalReply =
+      /\b(?:total|in\s+total|combined|all\s+together|all\s+of\s+them|dono|teeno|sab\s+mila(?:ke|kar)|milake|kul)\b/i.test(
+        norm
+      );
+    const isEachReply =
+      /\b(?:each|apiece|per\s+\w+|har\s*1|har\s*ek|single|one|ek\s*ka|separate)\b/i.test(norm);
+    const explicitNums = [...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)].map((m) =>
+      Number(m[1])
+    );
+
+    if (isTotalReply !== isEachReply) {
+      const canon = canonicalizeItem(pendingClarification.itemName);
+      if (isEachReply) {
+        const unitPaise =
+          explicitNums.length === 1 && explicitNums[0] > 0
+            ? Math.round(explicitNums[0] * 100)
+            : candidatePaise;
+        return {
+          intent: 'record_expense',
+          entities: {
+            item_name: canon.display,
+            canonical_item: pendingClarification.canonicalItem || canon.canonical,
+            category: pendingClarification.category || inferExpenseCategoryV2(canon.display),
+            quantity: qty,
+            unit: pendingClarification.unit ?? null,
+            unit_price_paise: unitPaise,
+            amount_paise: Math.round(qty * unitPaise),
+            price_mode: 'unit',
+            currency: pendingClarification.currency || defaultCurrency,
+          },
+          source_span: cleaned,
+          confidence: 0.95,
+          needs_clarification: false,
+          clarification_question: null,
+        };
+      }
+      const totalPaise =
+        explicitNums.length === 1 && explicitNums[0] > 0
+          ? Math.round(explicitNums[0] * 100)
+          : candidatePaise;
+      return {
+        intent: 'record_expense',
+        entities: {
+          item_name: canon.display,
+          canonical_item: pendingClarification.canonicalItem || canon.canonical,
+          category: pendingClarification.category || inferExpenseCategoryV2(canon.display),
+          quantity: qty,
+          unit: pendingClarification.unit ?? null,
+          unit_price_paise: null,
+          amount_paise: totalPaise,
+          price_mode: 'total',
+          currency: pendingClarification.currency || defaultCurrency,
+        },
+        source_span: cleaned,
+        confidence: 0.95,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
   return null;
 }
 
@@ -2794,25 +3027,31 @@ export function parseUtteranceV2Deterministically(params: {
 
   // Defer explicit open-ended workspace questions & ambiguous multi-record edits when not cleanly matched
   if (raw.includes('?')) return null;
-  if (/\b(?:kitna|kitne|how\s+much|what|who|kaun|kya)\b/i.test(raw)) {
-    return null;
-  }
-  if (
-    /\btotal\b/i.test(raw) &&
-    (/\btotal\s+(?:expense|expenses|spending|kharch|kharcha|batao|bata|check|show)\b/i.test(raw) ||
-      !/\b(?:total|in\s+total|sab\s+mila(?:ke|kar)|kul)\s+(?:rs\.?|inr|₹|\$)?\s*\d+(?:\.\d+)?/i.test(
-        normalizeAsrCurrencyTerms(replaceNumberWords(raw))
-      ))
-  ) {
-    return null;
-  }
 
-  // Follow-up resolution for a preceding pending clarification turn (e.g. "Who did you lend INR 500 to?" -> "Rajeyo ko")
+  // Follow-up resolution for a preceding pending clarification turn (e.g. "Who did you lend INR 500 to?" -> "Rajeyo ko", or "total" / "each")
   const followUpAction = tryResolvePendingClarificationSpan({
     raw,
     pendingClarification: params.pendingClarification,
     defaultCurrency: params.defaultCurrency,
   });
+
+  if (!followUpAction) {
+    if (/\b(?:kitna|kitne|how\s+much|what|who|kaun|kya)\b/i.test(raw)) {
+      return null;
+    }
+    const normalizedForTotalCheck = normalizeAsrCurrencyTerms(replaceNumberWords(raw));
+    const hasNumericTotalCue =
+      /\b(?:total|in\s+total|sab\s+mila(?:ke|kar)|milake|milakar|kul|combined)\s+(?:rs\.?|inr|₹|\$)?\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:rupaye|rupees?|rs\.?|inr)?\s+(?:total|in\s+total|sab\s+mila(?:ke|kar)|kul)\b/i.test(
+        normalizedForTotalCheck
+      );
+    if (
+      /\btotal\b/i.test(raw) &&
+      (/\btotal\s+(?:expense|expenses|spending|kharch|kharcha|batao|bata|check|show)\b/i.test(raw) ||
+        !hasNumericTotalCue)
+    ) {
+      return null;
+    }
+  }
   if (followUpAction) {
     const v2Output: SunioV2ParserOutput = {
       actions: [followUpAction],

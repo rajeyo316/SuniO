@@ -339,5 +339,178 @@
       "merge_actions_into_one_blob"
     ],
     "rationale": "Five independent action records across expenses, reminder, and grocery."
+  },
+  {
+    "test_id": "T014",
+    "language": "hi-Latn",
+    "utterance": "Maine do milk liye, ek ka daam 30 rupaye tha.",
+    "expected_actions": [
+      {
+        "intent": "record_expense",
+        "entities": {
+          "item_name": "Milk",
+          "quantity": 2,
+          "unit": "packet",
+          "unit_price_paise": 3000,
+          "amount_paise": 6000,
+          "price_mode": "unit"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "save_30_as_total_expense",
+      "split_price_modifier_as_second_item"
+    ],
+    "rationale": "Case A: 2 milk packets at Rs 30 each must compute Rs 60 total."
+  },
+  {
+    "test_id": "T015",
+    "language": "hi-Latn",
+    "utterance": "Maine ek milk liya.",
+    "expected_actions": [
+      {
+        "intent": "unknown_or_clarify",
+        "entities": {
+          "item_name": "Milk",
+          "quantity": 1,
+          "unit": "packet",
+          "amount_paise": null,
+          "price_mode": "missing"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "interpret_ek_quantity_as_1_rupee"
+    ],
+    "rationale": "Case B: Quantity 1 without price must ask for price and never interpret ek as Rs 1."
+  },
+  {
+    "test_id": "T016",
+    "language": "hi-Latn",
+    "utterance": "Teen chips liye, ek 20 rupaye ka tha.",
+    "expected_actions": [
+      {
+        "intent": "record_expense",
+        "entities": {
+          "item_name": "Chips",
+          "quantity": 3,
+          "unit": "packet",
+          "unit_price_paise": 2000,
+          "amount_paise": 6000,
+          "price_mode": "unit"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "save_20_as_total_expense"
+    ],
+    "rationale": "Case C: 3 packets of chips at Rs 20 each must total Rs 60."
+  },
+  {
+    "test_id": "T017",
+    "language": "hi-Latn",
+    "utterance": "Do chocolate 50 rupaye ki li.",
+    "expected_actions": [
+      {
+        "intent": "unknown_or_clarify",
+        "entities": {
+          "item_name": "Chocolate",
+          "quantity": 2,
+          "unit": "piece",
+          "unit_price_paise": 5000,
+          "amount_paise": null,
+          "price_mode": "ambiguous"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "silently_assume_total_or_each"
+    ],
+    "rationale": "Case D: Ambiguous price for 2 chocolates without total/each cue must ask one specific question."
+  },
+  {
+    "test_id": "T018",
+    "language": "hi-Latn",
+    "utterance": "Do chocolate 50 total ki li.",
+    "expected_actions": [
+      {
+        "intent": "record_expense",
+        "entities": {
+          "item_name": "Chocolate",
+          "quantity": 2,
+          "unit": "piece",
+          "amount_paise": 5000,
+          "price_mode": "total"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "multiply_total_by_quantity"
+    ],
+    "rationale": "Explicit total cue for 2 chocolates must record Rs 50 total."
+  },
+  {
+    "test_id": "T019",
+    "language": "hi-Latn",
+    "utterance": "Do chocolate, ek 50 rupaye ki thi.",
+    "expected_actions": [
+      {
+        "intent": "record_expense",
+        "entities": {
+          "item_name": "Chocolate",
+          "quantity": 2,
+          "unit": "piece",
+          "unit_price_paise": 5000,
+          "amount_paise": 10000,
+          "price_mode": "unit"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "save_50_as_total_expense"
+    ],
+    "rationale": "Explicit unit price for 2 chocolates at Rs 50 each must record Rs 100 total."
+  },
+  {
+    "test_id": "T020",
+    "language": "hi-Latn",
+    "utterance": "Ek litre milk 30 rupaye ka liya.",
+    "expected_actions": [
+      {
+        "intent": "record_expense",
+        "entities": {
+          "item_name": "Milk",
+          "quantity": 1,
+          "unit": "litre",
+          "amount_paise": 3000,
+          "price_mode": "total"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "double_multiply_measure_quantity"
+    ],
+    "rationale": "Case E: 1 litre milk for Rs 30 is Rs 30 total."
+  },
+  {
+    "test_id": "T021",
+    "language": "hi-Latn",
+    "utterance": "Aadha kilo potato 40 rupaye ka.",
+    "expected_actions": [
+      {
+        "intent": "record_expense",
+        "entities": {
+          "item_name": "Potato",
+          "quantity": 0.5,
+          "unit": "kg",
+          "amount_paise": 4000,
+          "price_mode": "total"
+        }
+      }
+    ],
+    "must_not_happen": [
+      "multiply_0_5_by_40"
+    ],
+    "rationale": "Case F: Half kg potato for Rs 40 is Rs 40 total."
   }
 ]

@@ -14,6 +14,8 @@ import type {
   MessageFeedback,
   MoneyLentRecord,
   NotificationStatusInfo,
+  PendingConfirmResultItem,
+  PendingReviewStatus,
   ProcessCommandResponse,
   ReminderRecord,
   ReviewActionDraft,
@@ -191,14 +193,20 @@ export const api = {
     language?: AppLanguage;
     timezone?: string;
     timezoneOffsetMinutes?: number;
+    idempotencyKey?: string;
   }) =>
     requestJson<{
       ok: boolean;
+      alreadyConfirmed?: boolean;
       conversationId: number;
       assistantMessageId: number;
       actions: ExecutedActionRecord[];
+      results?: PendingConfirmResultItem[];
+      savedCount?: number;
+      failedCount?: number;
       replyText: string;
       documentStatus: DocumentProcessingStatus;
+      reviewStatus?: PendingReviewStatus;
     }>('/api/assistant/confirm-actions', {
       method: 'POST',
       body: JSON.stringify({
@@ -211,6 +219,47 @@ export const api = {
             ? payload.timezoneOffsetMinutes
             : new Date().getTimezoneOffset(),
       }),
+    }),
+
+  updatePendingActions: (
+    messageId: number,
+    payload: {
+      items: ReviewActionDraft[];
+      timezone?: string;
+      timezoneOffsetMinutes?: number;
+    }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      conversationId: number;
+      assistantMessageId: number;
+      reviewItems: ReviewActionDraft[];
+      replyText: string;
+      needsClarification: boolean;
+    }>(`/api/assistant/pending/${messageId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        ...payload,
+        timezone:
+          payload.timezone ||
+          (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC'),
+        timezoneOffsetMinutes:
+          typeof payload.timezoneOffsetMinutes === 'number'
+            ? payload.timezoneOffsetMinutes
+            : new Date().getTimezoneOffset(),
+      }),
+    }),
+
+  discardPendingActions: (messageId: number) =>
+    requestJson<{
+      ok: boolean;
+      conversationId: number;
+      assistantMessageId: number;
+      reviewStatus: PendingReviewStatus;
+      replyText: string;
+    }>('/api/assistant/discard-actions', {
+      method: 'POST',
+      body: JSON.stringify({ messageId }),
     }),
 
   editConversationTurn: (

@@ -355,7 +355,7 @@ export function findActiveDuplicateDocument(
     actions = [];
   }
 
-  if (row.status === 'failed') {
+  if (row.status === 'failed' || row.status === 'discarded') {
     db.prepare(`DELETE FROM processed_documents WHERE id = ?`).run(row.id);
     return null;
   }
@@ -405,7 +405,7 @@ export function saveProcessedDocumentMetadata(params: {
   fileSize: number;
   conversationId: number;
   messageId: number;
-  status: 'completed' | 'needs_review' | 'failed';
+  status: 'completed' | 'needs_review' | 'failed' | 'discarded';
   actions: ExecutedActionRecord[];
 }): void {
   const now = new Date().toISOString();

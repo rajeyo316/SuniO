@@ -1,7 +1,9 @@
 import * as React from 'react';
 import { PanelLeft, X } from 'lucide-react';
 
-const SIDEBAR_WIDTH = '16.25rem';
+const SIDEBAR_DEFAULT_WIDTH = 260;
+const SIDEBAR_MIN_WIDTH = 210;
+const SIDEBAR_MAX_WIDTH = 380;
 const SIDEBAR_WIDTH_MOBILE = '17.5rem';
 const SIDEBAR_WIDTH_ICON = '4.25rem';
 const SIDEBAR_KEYBOARD_SHORTCUT = 'b';
@@ -15,6 +17,10 @@ type SidebarContextProps = {
   setOpenMobile: (open: boolean | ((value: boolean) => boolean)) => void;
   isMobile: boolean;
   toggleSidebar: () => void;
+  sidebarWidth: number;
+  setSidebarWidth: (width: number) => void;
+  isResizing: boolean;
+  setIsResizing: (resizing: boolean) => void;
 };
 
 const SidebarContext = React.createContext<SidebarContextProps | null>(null);
@@ -45,6 +51,13 @@ export function SidebarProvider({
   );
   const [openMobile, setOpenMobile] = React.useState(false);
   const [_open, _setOpen] = React.useState(defaultOpen);
+  const [sidebarWidth, setSidebarWidthState] = React.useState<number>(SIDEBAR_DEFAULT_WIDTH);
+  const [isResizing, setIsResizing] = React.useState(false);
+
+  const setSidebarWidth = React.useCallback((width: number) => {
+    const clamped = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)));
+    setSidebarWidthState(clamped);
+  }, []);
 
   const open = openProp ?? _open;
   const setOpen = React.useCallback(
@@ -103,8 +116,12 @@ export function SidebarProvider({
       openMobile,
       setOpenMobile,
       toggleSidebar,
+      sidebarWidth,
+      setSidebarWidth,
+      isResizing,
+      setIsResizing,
     }),
-    [state, open, setOpen, isMobile, openMobile, toggleSidebar]
+    [state, open, setOpen, isMobile, openMobile, toggleSidebar, sidebarWidth, setSidebarWidth, isResizing]
   );
 
   return (
@@ -114,13 +131,15 @@ export function SidebarProvider({
         data-state={state}
         style={
           {
-            '--sidebar-width': SIDEBAR_WIDTH,
+            '--sidebar-width': `${sidebarWidth}px`,
             '--sidebar-width-icon': SIDEBAR_WIDTH_ICON,
             '--sidebar-width-mobile': SIDEBAR_WIDTH_MOBILE,
             ...style,
           } as React.CSSProperties
         }
-        className={`group/sidebar-wrapper flex min-h-[100dvh] w-full bg-[#000000] text-white ${className}`}
+        className={`group/sidebar-wrapper flex min-h-[100dvh] w-full bg-[#000000] text-white ${
+          isResizing ? 'select-none cursor-col-resize' : ''
+        } ${className}`}
         {...props}
       >
         {children}
@@ -141,7 +160,7 @@ export function Sidebar({
   variant?: 'sidebar' | 'floating' | 'inset';
   collapsible?: 'offcanvas' | 'icon' | 'none';
 }) {
-  const { isMobile, state, openMobile, setOpenMobile } = useSidebar();
+  const { isMobile, state, openMobile, setOpenMobile, isResizing } = useSidebar();
 
   if (collapsible === 'none') {
     return (
@@ -189,10 +208,13 @@ export function Sidebar({
   }
 
   const isCollapsed = state === 'collapsed';
+  const widthTransitionClass = isResizing
+    ? 'transition-none'
+    : 'transition-[left,right,width] duration-200 ease-linear';
 
   return (
     <div
-      className="group peer hidden md:block text-white select-none"
+      className="peer hidden md:block text-white select-none"
       data-state={state}
       data-collapsible={isCollapsed ? collapsible : ''}
       data-variant={variant}
@@ -202,7 +224,9 @@ export function Sidebar({
       {/* Smooth width spacer pushing SidebarInset seamlessly */}
       <div
         data-slot="sidebar-gap"
-        className={`relative bg-transparent transition-[width] duration-200 ease-linear ${
+        className={`relative bg-transparent ${
+          isResizing ? 'transition-none' : 'transition-[width] duration-200 ease-linear'
+        } ${
           isCollapsed
             ? collapsible === 'offcanvas'
               ? 'w-0'
@@ -214,7 +238,7 @@ export function Sidebar({
       {/* Fixed desktop sidebar */}
       <div
         data-slot="sidebar-container"
-        className={`fixed inset-y-0 z-[60] hidden h-[100dvh] md:flex transition-[left,right,width] duration-200 ease-linear ${
+        className={`fixed inset-y-0 z-[60] hidden h-[100dvh] md:flex ${widthTransitionClass} ${
           side === 'left' ? 'left-0 border-r border-[#121215]' : 'right-0 border-l border-[#121215]'
         } ${
           isCollapsed
@@ -259,32 +283,111 @@ export function SidebarTrigger({
         onClick?.(event);
         toggleSidebar();
       }}
-      className={`inline-flex items-center justify-center w-8 h-8 rounded-lg text-[#9ca1ae] hover:text-white hover:bg-[#08080b] border border-transparent hover:border-[#18181c] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6BFF]/60 ${className}`}
+      className={`inline-flex items-center justify-center w-8 h-8 rounded-lg text-white hover:text-white hover:bg-white/[0.1] border border-transparent hover:border-white/[0.16] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6BFF]/60 ${className}`}
       {...props}
     >
-      <PanelLeft className="w-[17px] h-[17px] stroke-[1.7]" />
+      <PanelLeft className="w-[17px] h-[17px] stroke-[1.85] text-white" />
       <span className="sr-only">Toggle Sidebar</span>
     </button>
   );
 }
 
 export function SidebarRail({ className = '', ...props }: React.ComponentProps<'button'>) {
-  const { toggleSidebar, state } = useSidebar();
+  const {
+    toggleSidebar,
+    state,
+    open,
+    setOpen,
+    sidebarWidth,
+    setSidebarWidth,
+    isResizing,
+    setIsResizing,
+  } = useSidebar();
+
+  const didDragRef = React.useRef(false);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = open ? sidebarWidth : 68;
+    let moved = false;
+    didDragRef.current = false;
+
+    setIsResizing(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (Math.abs(dx) > 3) {
+        moved = true;
+        didDragRef.current = true;
+      }
+      if (!moved) return;
+
+      const rawNext = startWidth + dx;
+      if (!open && rawNext >= 120) {
+        setOpen(true);
+        setSidebarWidth(Math.max(SIDEBAR_MIN_WIDTH, rawNext));
+      } else if (open && rawNext < 125) {
+        setOpen(false);
+      } else if (open) {
+        setSidebarWidth(rawNext);
+      }
+    };
+
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
 
   return (
     <button
       type="button"
       data-sidebar="rail"
       data-slot="sidebar-rail"
-      aria-label="Toggle Sidebar"
+      aria-label="Resize or toggle sidebar"
       tabIndex={-1}
-      onClick={toggleSidebar}
-      title={state === 'expanded' ? 'Collapse sidebar' : 'Expand sidebar'}
-      className={`hidden sm:flex absolute inset-y-0 -right-2 z-20 w-4 -translate-x-1/2 transition-all ease-linear after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-[#2F6BFF]/45 ${
-        state === 'expanded' ? 'cursor-w-resize' : 'cursor-e-resize'
-      } ${className}`}
+      onPointerDown={handlePointerDown}
+      onClick={(e) => {
+        if (didDragRef.current) {
+          e.preventDefault();
+          didDragRef.current = false;
+          return;
+        }
+        toggleSidebar();
+      }}
+      onDoubleClick={() => {
+        if (!open) setOpen(true);
+        setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+      }}
+      title={
+        state === 'expanded'
+          ? 'Drag to resize · Double-click to reset · Click to collapse'
+          : 'Drag right or click to expand'
+      }
+      className={`group/rail hidden sm:flex items-center justify-center absolute inset-y-0 -right-1.5 z-30 w-3 transition-colors after:pointer-events-none after:absolute after:inset-y-0 after:left-1/2 after:-translate-x-1/2 after:w-px ${
+        isResizing
+          ? 'after:bg-white/30'
+          : 'after:bg-transparent hover:after:bg-white/20'
+      } ${state === 'expanded' ? 'cursor-col-resize' : 'cursor-e-resize'} ${className}`}
       {...props}
-    />
+    >
+      <span
+        aria-hidden="true"
+        className={`relative z-10 h-9 w-[3px] rounded-full transition-all duration-150 ${
+          isResizing
+            ? 'bg-white/60 scale-y-110'
+            : 'bg-transparent group-hover/rail:bg-white/45'
+        }`}
+      />
+    </button>
   );
 }
 

@@ -88,13 +88,27 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
           }
           className="fixed inset-0 z-[200] flex flex-col items-center justify-center overflow-hidden bg-[#000000] select-none"
         >
-          {/* Subtle atmospheric blue-violet radial lighting */}
-          <div
+          {/* Bright-to-soft atmospheric blue-violet radial lighting */}
+          <motion.div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0"
+            initial={
+              reducedMotion
+                ? { opacity: 0.55, scale: 1 }
+                : { opacity: 1, scale: 1.06 }
+            }
+            animate={
+              reducedMotion
+                ? { opacity: 0.55, scale: 1 }
+                : { opacity: 0.42, scale: 1 }
+            }
+            transition={{
+              duration: reducedMotion ? 0.1 : 1.05,
+              ease: EASE_EXPO,
+            }}
             style={{
               background:
-                'radial-gradient(62% 48% at 50% 45%, rgba(47, 107, 255, 0.14) 0%, rgba(90, 76, 245, 0.08) 42%, rgba(0, 0, 0, 0) 76%)',
+                'radial-gradient(66% 52% at 50% 45%, rgba(58, 124, 255, 0.44) 0%, rgba(102, 86, 248, 0.24) 40%, rgba(0, 0, 0, 0) 76%)',
             }}
           />
 
@@ -138,17 +152,17 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
                     duration: reducedMotion ? 0.2 : 0.42,
                     ease: EASE_EXPO,
                   }}
-                  className="flex flex-col items-center justify-center gap-2.5 text-center"
+                  className="flex flex-col items-center justify-center gap-3 text-center"
                 >
                   <img
-                    src="/assets/aistudio/Sunio_primary_logo_png_28a1fbe9.png?v=2"
+                    src="/assets/aistudio/Sunio_loader_logo_transparent.png"
                     alt="Sunio"
-                    width={192}
-                    height={54}
+                    width={220}
+                    height={64}
                     decoding="async"
-                    className="h-11 sm:h-13 w-auto max-w-[220px] object-contain"
+                    className="h-12 sm:h-14 w-auto max-w-[240px] object-contain"
                   />
-                  <span className="text-[12px] sm:text-[13px] tracking-[0.04em] text-white/65">
+                  <span className="text-[12px] sm:text-[13px] tracking-[0.04em] text-white/70">
                     Say It. Sunio Reminds You When It Matters.
                   </span>
                 </motion.div>

@@ -16,6 +16,7 @@ import {
   type DeterministicOperation,
 } from './deterministicParser.ts';
 import type { RetrievedKnowledgeContext } from './knowledgeBase.ts';
+import { resolveExpenseQuantityAndPrice, type PriceMode } from './quantityPriceResolver.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -95,6 +96,8 @@ export interface StructuredConversationAction {
   item_name: string | null;
   title: string | null;
   amount: number | null;
+  unit_price?: number | null;
+  price_mode?: PriceMode | null;
   currency: string | null;
   quantity: number | null;
   unit: string | null;
@@ -388,6 +391,17 @@ export const CONVERSATION_INTENT_SCHEMA = {
           item_name: { type: Type.STRING, nullable: true },
           title: { type: Type.STRING, nullable: true },
           amount: { type: Type.NUMBER, nullable: true },
+          unit_price: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Price per single unit/packet/piece when stated (e.g. 30 for "ek ka daam 30 rupaye tha"). Null if total price is stated.',
+          },
+          price_mode: {
+            type: Type.STRING,
+            enum: ['unit', 'total', 'ambiguous', 'missing'],
+            nullable: true,
+            description: 'Whether amount reflects unit*quantity (unit), combined/measure total (total), unclear multi-item price (ambiguous), or no price given (missing).',
+          },
           currency: { type: Type.STRING, nullable: true },
           quantity: { type: Type.NUMBER, nullable: true },
           unit: { type: Type.STRING, nullable: true },
@@ -472,7 +486,9 @@ export const SUNIO_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       type: Type.OBJECT,
       properties: {
         item_name: { type: Type.STRING, description: 'Product or expense item name, e.g. Milk, Petrol.' },
-        amount: { type: Type.NUMBER, description: 'Numeric cost amount in major currency units.' },
+        amount: { type: Type.NUMBER, description: 'Total expense cost (quantity * unit_price when unit price is stated).' },
+        unit_price: { type: Type.NUMBER, description: 'Optional price per single item/unit when explicitly stated.' },
+        price_mode: { type: Type.STRING, description: 'unit or total' },
         currency: { type: Type.STRING, description: '3-letter currency code such as INR or USD.' },
         category: { type: Type.STRING, description: 'Category such as Groceries, Food, Transport, Bills, Health, Shopping, Other.' },
         date: { type: Type.STRING, description: 'Expense local date YYYY-MM-DD.' },
@@ -835,7 +851,20 @@ CORE UNDERSTANDING RULES:
      * NEVER invent a title like "Reminder" or "Mere liye".
      * Set \`follow_up_question\` to ask ONLY for that missing title (e.g. "What should I remind you about tomorrow at 10 AM?").
      * Still output every other clear action in the same \`actions\` array (e.g. Milk expense ₹100) so valid actions are preserved and saved!
-   - If the user says "Maine 500 rupaye udhaar diye" WITHOUT naming who received it, set \`person_name: null\`, \`missing_fields: ["person_name"]\`, \`needs_clarification: true\`, and ask "Who did you lend INR 500 to?".
+   - If the user says "Maine 500 rupaye udhaar diye" WITHOUT naming who received it, set \`person_name: null\`, \`missing_fields: ["person_name"]\`, \`needs_clarification: true\`, and ask "Who did you lend Rs 500 to?".
+3B. QUANTITY, UNIT PRICE & TOTAL PRICE RULES (CRITICAL):
+   - Always distinguish three numeric values for purchases: \`quantity\` (count/measure), \`unit_price\` (price of one item), and \`amount\` (final total = \`quantity * unit_price\`).
+   - Hindi/Hinglish number words: ek=1, do=2, teen=3, chaar=4, paanch=5, aadha=0.5, dedh=1.5, dhai=2.5.
+   - Unit-price cues ("ek ka daam 30", "ek 20 rupaye ka tha", "har ek ka", "per piece", "each", "per packet"):
+     * "Maine do milk liye, ek ka daam 30 rupaye tha" -> quantity=2, unit="packet", unit_price=30, price_mode="unit", amount=60.
+     * "Teen chips liye, ek 20 rupaye ka tha" -> quantity=3, unit="packet", unit_price=20, price_mode="unit", amount=60.
+   - Quantity WITHOUT price:
+     * "Maine ek milk liya" -> quantity=1, unit="packet", amount=null, unit_price=null, price_mode="missing", missing_fields=["amount"], needs_clarification=true. NEVER interpret "ek" (1) as Rs 1!
+   - Measure units ("Ek litre milk 30 rupaye ka liya", "Aadha kilo potato 40 rupaye ka"):
+     * Measure quantity+unit is ALREADY the purchased bundle: quantity=1, unit="litre", amount=30, price_mode="total", unit_price=null (or quantity=0.5, unit="kg", amount=40, price_mode="total"). NEVER double-multiply measure quantities!
+   - Ambiguous multi-item price ("Do chocolate 50 rupaye ki li" with NO "each"/"total" cue):
+     * NEVER silently guess total vs each! Set quantity=2, unit="piece", amount=null, unit_price=50, price_mode="ambiguous", missing_fields=["price_mode"], needs_clarification=true, and ask one specific question: whether Rs 50 was for both in total or Rs 50 each (Rs 100 total).
+     * By contrast, "Do chocolate 50 total ki li" -> price_mode="total", amount=50; "Do chocolate, ek 50 rupaye ki thi" -> price_mode="unit", unit_price=50, amount=100.
 4. SELF-CORRECTIONS, FOLLOW-UPS & LEARNING MEMORY:
    - Mid-sentence self-correction ("Milk 100 ka liya tha, nahi 120 ka tha"): emit ONLY ONE corrected \`create_expense\` action (Milk, amount: 120). Do NOT create duplicate 100 and 120 actions!
    - Cross-turn follow-ups ("Rajeyo ko" answering "Who did you lend 500 to?"): read Recent conversation turns and emit the complete \`record_money_lent\` action (person_name: "Rajeyo", amount: 500).
@@ -1159,9 +1188,22 @@ export function validateAndConvertStructuredResponse(params: {
       title = null;
     }
 
-    const amount =
+    let amount =
       typeof rawAct.amount === 'number' && Number.isFinite(rawAct.amount) && rawAct.amount >= 0
         ? Number(rawAct.amount.toFixed(2))
+        : null;
+
+    let unitPrice =
+      typeof rawAct.unit_price === 'number' && Number.isFinite(rawAct.unit_price) && rawAct.unit_price > 0
+        ? Number(rawAct.unit_price.toFixed(2))
+        : null;
+
+    let priceMode: PriceMode | null =
+      rawAct.price_mode === 'unit' ||
+      rawAct.price_mode === 'total' ||
+      rawAct.price_mode === 'ambiguous' ||
+      rawAct.price_mode === 'missing'
+        ? rawAct.price_mode
         : null;
 
     const currency =
@@ -1169,12 +1211,12 @@ export function validateAndConvertStructuredResponse(params: {
         ? rawAct.currency.trim().toUpperCase()
         : defaultCurrency;
 
-    const quantity =
+    let quantity =
       typeof rawAct.quantity === 'number' && Number.isFinite(rawAct.quantity) && rawAct.quantity > 0
         ? rawAct.quantity
         : null;
 
-    const unit =
+    let unit =
       typeof rawAct.unit === 'string' && rawAct.unit.trim() ? rawAct.unit.trim() : null;
 
     const personName =
@@ -1243,13 +1285,65 @@ export function validateAndConvertStructuredResponse(params: {
       continue;
     }
 
+    // Deterministic quantity, unit-price & total-price post-validation for non-document text/speech expenses
+    let resolverClarificationOverride: string | null = null;
+    if (actionType === 'create_expense' && !hasAttachments) {
+      const qpr = resolveExpenseQuantityAndPrice(originalText || rawTranscript, currency, true);
+      if (qpr.status === 'missing_price') {
+        itemName = qpr.itemName ?? itemName;
+        quantity = qpr.quantity ?? quantity;
+        unit = qpr.unit ?? unit;
+        amount = null;
+        unitPrice = null;
+        priceMode = 'missing';
+        if (!missingFields.includes('amount')) missingFields.push('amount');
+        resolverClarificationOverride = qpr.clarificationQuestion;
+      } else if (qpr.status === 'ambiguous_total_vs_each') {
+        itemName = qpr.itemName ?? itemName;
+        quantity = qpr.quantity ?? quantity;
+        unit = qpr.unit ?? unit;
+        amount = null;
+        unitPrice = qpr.candidatePricePaise ? Number((qpr.candidatePricePaise / 100).toFixed(2)) : null;
+        priceMode = 'ambiguous';
+        if (!missingFields.includes('price_mode')) missingFields.push('price_mode');
+        resolverClarificationOverride = qpr.clarificationQuestion;
+      } else if (qpr.status === 'resolved') {
+        itemName = qpr.itemName ?? itemName;
+        quantity = qpr.quantity ?? quantity;
+        unit = qpr.unit ?? unit;
+        if (qpr.priceMode === 'unit' && qpr.unitPrice && qpr.totalAmount) {
+          unitPrice = qpr.unitPrice;
+          amount = qpr.totalAmount;
+          priceMode = 'unit';
+        } else if (qpr.priceMode === 'total' && qpr.totalAmount) {
+          amount = qpr.totalAmount;
+          unitPrice = null;
+          priceMode = 'total';
+        }
+      }
+    }
+
+    if (
+      actionType === 'create_expense' &&
+      priceMode === 'unit' &&
+      unitPrice !== null &&
+      unitPrice > 0 &&
+      quantity !== null &&
+      quantity > 0
+    ) {
+      const unitPaise = Math.round(unitPrice * 100);
+      amount = Number((Math.round(quantity * unitPaise) / 100).toFixed(2));
+    }
+
     // Strict server-side field completeness enforcement
     if (actionType === 'create_reminder' && !title && !missingFields.includes('title')) {
       missingFields.push('title');
     }
     if (actionType === 'create_expense') {
       if (!itemName && !missingFields.includes('item_name')) missingFields.push('item_name');
-      if ((amount === null || amount <= 0) && !missingFields.includes('amount')) {
+      if (priceMode === 'ambiguous' && !missingFields.includes('price_mode')) {
+        missingFields.push('price_mode');
+      } else if ((amount === null || amount <= 0) && priceMode !== 'ambiguous' && !missingFields.includes('amount')) {
         missingFields.push('amount');
       }
     }
@@ -1270,6 +1364,8 @@ export function validateAndConvertStructuredResponse(params: {
       item_name: itemName,
       title,
       amount,
+      unit_price: unitPrice,
+      price_mode: priceMode,
       currency,
       quantity,
       unit,
@@ -1291,12 +1387,12 @@ export function validateAndConvertStructuredResponse(params: {
 
     // Handle missing required fields without inventing data
     if (missingFields.length > 0 || actionType === 'unknown_or_clarify') {
-      let specificFollowUp = '';
-      if (actionType === 'create_reminder' && missingFields.includes('title')) {
+      let specificFollowUp = resolverClarificationOverride || '';
+      if (!specificFollowUp && actionType === 'create_reminder' && missingFields.includes('title')) {
         const sched = resolveScheduledAtIso(scheduledAt, originalText, todayDate, offsetMin, nowMs);
         const friendly = formatFriendlySchedule(sched.dueIso, offsetMin);
         specificFollowUp = `What should I remind you about ${friendly}?`;
-      } else if (actionType === 'record_money_lent') {
+      } else if (!specificFollowUp && actionType === 'record_money_lent') {
         if (missingFields.includes('person_name')) {
           specificFollowUp = amount
             ? `Who did you lend ${currency} ${amount} to?`
@@ -1306,8 +1402,10 @@ export function validateAndConvertStructuredResponse(params: {
             ? `How much money did you lend to ${personName}?`
             : 'How much money did you lend?';
         }
-      } else if (actionType === 'create_expense') {
-        if (missingFields.includes('amount')) {
+      } else if (!specificFollowUp && actionType === 'create_expense') {
+        if (missingFields.includes('price_mode')) {
+          specificFollowUp = 'Did that price cover all items in total, or was it the price per item?';
+        } else if (missingFields.includes('amount')) {
           specificFollowUp = itemName
             ? `How much was the expense for ${itemName}?`
             : 'How much was that expense?';
@@ -1316,11 +1414,11 @@ export function validateAndConvertStructuredResponse(params: {
             ? `What item or service was that ${currency} ${amount} expense for?`
             : 'What item was that expense for?';
         }
-      } else if (actionType === 'add_grocery_item' && missingFields.includes('item_name')) {
+      } else if (!specificFollowUp && actionType === 'add_grocery_item' && missingFields.includes('item_name')) {
         specificFollowUp = 'Which grocery item should I add to your list?';
-      } else if (actionType === 'record_repayment' && missingFields.includes('person_name')) {
+      } else if (!specificFollowUp && actionType === 'record_repayment' && missingFields.includes('person_name')) {
         specificFollowUp = 'Who repaid the money?';
-      } else if (actionType === 'correct_existing_action' && missingFields.length > 0) {
+      } else if (!specificFollowUp && actionType === 'correct_existing_action' && missingFields.length > 0) {
         const target = resolveCorrectionTargetRecord(
           correctionRef,
           destination,
@@ -1351,7 +1449,15 @@ export function validateAndConvertStructuredResponse(params: {
           item_name: itemName,
           title,
           amount_paise: amount !== null ? Math.round(amount * 100) : null,
+          unit_price_paise: unitPrice !== null ? Math.round(unitPrice * 100) : null,
+          price_mode: priceMode,
+          quantity,
+          unit,
           currency,
+          category:
+            typeof rawAct.category === 'string' && rawAct.category.trim()
+              ? normalizeV2Category(rawAct.category)
+              : null,
           person: personName,
         },
         source_span: originalText,
@@ -1359,6 +1465,63 @@ export function validateAndConvertStructuredResponse(params: {
         needs_clarification: true,
         clarification_question: specificFollowUp || rawParsed.follow_up_question || null,
       });
+
+      if (actionType !== 'unknown_or_clarify' && actionType !== 'correct_existing_action') {
+        const draftSection: ReviewActionDraft['targetSection'] =
+          actionType === 'create_reminder'
+            ? 'reminders'
+            : actionType === 'add_grocery_item'
+            ? 'grocery'
+            : actionType === 'record_money_lent' || actionType === 'record_repayment'
+            ? 'money_lent'
+            : actionType === 'save_thought'
+            ? 'thoughts'
+            : 'expenses';
+        const draftActionType: ReviewActionDraft['actionType'] =
+          actionType === 'create_reminder'
+            ? 'reminder_add'
+            : actionType === 'add_grocery_item'
+            ? 'grocery_add'
+            : actionType === 'record_money_lent'
+            ? 'money_lent_add'
+            : actionType === 'record_repayment'
+            ? 'money_lent_repaid'
+            : actionType === 'save_thought'
+            ? 'thought_add'
+            : 'expense_add';
+        const sched =
+          actionType === 'create_reminder'
+            ? resolveScheduledAtIso(scheduledAt, originalText, todayDate, offsetMin, nowMs, isAllDay)
+            : null;
+        reviewItems.push({
+          id: actionId,
+          actionType: draftActionType,
+          targetSection: draftSection,
+          label: (title || itemName || personName || '').trim(),
+          amount: amount ?? null,
+          currency,
+          quantity:
+            quantity !== null ? (unit ? `${quantity} ${unit}` : String(quantity)) : undefined,
+          unitQuantity: quantity ?? null,
+          unit: unit ?? null,
+          unitPrice: priceMode === 'ambiguous' ? null : unitPrice,
+          priceMode: priceMode ?? (amount === null ? 'missing' : 'total'),
+          candidateAmount: priceMode === 'ambiguous' ? unitPrice : null,
+          category: category || undefined,
+          date:
+            scheduledAt && /^\d{4}-\d{2}-\d{2}/.test(scheduledAt)
+              ? scheduledAt.slice(0, 10)
+              : todayDate,
+          dueAt: sched?.dueIso ?? null,
+          isAllDay: Boolean(sched?.isAllDay ?? isAllDay),
+          person: personName || undefined,
+          content: notes || undefined,
+          confidence,
+          reason: specificFollowUp || 'Please clarify the missing detail before saving.',
+          needsClarification: true,
+          missingFields: [...missingFields],
+        });
+      }
       continue;
     }
 
@@ -1464,7 +1627,12 @@ export function validateAndConvertStructuredResponse(params: {
 
     // Convert validated structured action -> typed backend operation + SunioV2Action
     if (actionType === 'create_expense' && itemName && amount !== null && amount > 0) {
-      const amountPaise = Math.round(amount * 100);
+      const unitPricePaise = unitPrice !== null && unitPrice > 0 ? Math.round(unitPrice * 100) : undefined;
+      const amountPaise =
+        priceMode === 'unit' && unitPricePaise && quantity !== null && quantity > 0
+          ? Math.round(quantity * unitPricePaise)
+          : Math.round(amount * 100);
+      const exactAmount = Number((amountPaise / 100).toFixed(2));
       const expenseDate =
         scheduledAt && /^\d{4}-\d{2}-\d{2}/.test(scheduledAt)
           ? scheduledAt.slice(0, 10)
@@ -1474,8 +1642,11 @@ export function validateAndConvertStructuredResponse(params: {
         type: 'expense_add',
         item: itemName,
         canonicalItem: itemName.toLowerCase(),
-        amount,
+        amount: exactAmount,
         amountPaise,
+        unitPrice: unitPrice ?? undefined,
+        unitPricePaise,
+        priceMode: priceMode ?? (unitPricePaise ? 'unit' : 'total'),
         currency,
         category: uiCat,
         date: expenseDate,
@@ -1489,6 +1660,8 @@ export function validateAndConvertStructuredResponse(params: {
           item_name: itemName,
           canonical_item: itemName.toLowerCase(),
           amount_paise: amountPaise,
+          unit_price_paise: unitPricePaise ?? null,
+          price_mode: priceMode ?? (unitPricePaise ? 'unit' : 'total'),
           currency,
           category: normalizeV2Category(uiCat),
           quantity,

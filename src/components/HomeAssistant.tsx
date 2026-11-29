@@ -19,6 +19,7 @@ import {
   RefreshCcwIcon,
   ThumbsDownIcon,
   ThumbsUpIcon,
+  Trash2,
   X,
   XIcon,
 } from 'lucide-react';
@@ -47,6 +48,8 @@ import {
   InputGroupButton,
   InputGroupTextarea,
 } from '@/components/ui/input-group';
+import { Button } from '@/components/ui/button';
+import { toast } from '@/components/ui/toast';
 import {
   Message,
   MessageActionButton,
@@ -54,6 +57,7 @@ import {
   MessageFooter,
 } from '@/components/ui/message';
 import { api } from '../lib/api';
+import { formatCurrencyLabel, formatCurrencySymbol } from '../lib/utils';
 import { LiveTranscribeFallbackClient } from '../lib/liveAudioClient';
 import {
   evaluateCalcSteps,
@@ -71,6 +75,8 @@ import type {
   ElevenLabsMessageItem,
   ExecutedActionRecord,
   MessageFeedback,
+  PendingConfirmResultItem,
+  PendingReviewStatus,
   ProcessTraceStep,
   ReviewActionDraft,
   UserProfile,
@@ -305,7 +311,12 @@ function HomeAssistantStage({
   const [reviewDraftsByMsgId, setReviewDraftsByMsgId] = useState<
     Record<number, Array<ReviewActionDraft & { selected: boolean }>>
   >({});
+  const [editingReviewMsgId, setEditingReviewMsgId] = useState<number | null>(null);
+  const [savingPendingEditsMsgId, setSavingPendingEditsMsgId] = useState<number | null>(null);
+  const [discardingReviewMsgId, setDiscardingReviewMsgId] = useState<number | null>(null);
   const [confirmingReviewMsgId, setConfirmingReviewMsgId] = useState<number | null>(null);
+  const confirmingReviewRef = useRef<Set<number>>(new Set());
+  const confirmIdemKeyByMsgRef = useRef<Record<number, string>>({});
   const composerFormRef = useRef<HTMLFormElement>(null);
   const composerFileInputRef = useRef<HTMLInputElement>(null);
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
@@ -379,6 +390,7 @@ function HomeAssistantStage({
     at: number;
     speechResponse: string;
     actions: ExecutedActionRecord[];
+    reviewItems?: ReviewActionDraft[];
     needsClarification: boolean;
     clarificationQuestion: string | null;
   } | null>(null);
@@ -512,6 +524,8 @@ function HomeAssistantStage({
           needs_clarification: res.needsClarification,
           clarification_question: res.clarificationQuestion,
           actions: res.actions,
+          review_items: res.reviewItems,
+          review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
           trace_steps: res.processSteps,
           reasoning: res.reasoning,
           thinking_ms: res.thinkingMs,
@@ -529,52 +543,40 @@ function HomeAssistantStage({
                   ...m,
                   processing: false,
                   actions: res.actions,
+                  reviewItems: res.reviewItems,
+                  reviewStatus: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
                   needsClarification: res.needsClarification,
                   clarificationQuestion: res.clarificationQuestion,
                   assistantMessageId: res.assistantMessageId,
+                  conversationId: res.conversationId,
                 }
               : m
           )
         );
-
-        if (res.actions.length > 0) {
-          void onDataMutated().catch(() => {});
-        }
-
-        const createdReminder = res.actions.some(
-          (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
-        );
-        if (createdReminder && latestNotifPermRef.current === 'default') {
-          void onRequestNotificationPermission().catch(() => {});
-        }
 
         lastAgentTurnResultRef.current = {
           normText: normalizeEchoText(res.transcript || text),
           at: Date.now(),
           speechResponse: res.replyText,
           actions: res.actions,
+          reviewItems: res.reviewItems,
           needsClarification: res.needsClarification,
           clarificationQuestion: res.clarificationQuestion,
         };
 
-        // Keep live ElevenLabs agent informed about EVERY outcome so it never falls back to a generic greeting
+        // Keep live ElevenLabs agent informed about EVERY outcome so it never falls back to a generic greeting or claims an unconfirmed save
         if (isAgentConnectedRef.current && conversationApiRef.current) {
           try {
-            if (res.actions.length > 0 && res.needsClarification) {
-              const summaryList = res.actions
-                .map((a) => `${SECTION_LABELS[a.targetSection]}: ${a.summary}`)
+            if (res.reviewItems && res.reviewItems.length > 0) {
+              const summaryList = res.reviewItems
+                .map((d) => `${SECTION_LABELS[d.targetSection]}: ${d.label || 'Needs details'}`)
                 .join('; ');
+              const clarifyPart =
+                res.needsClarification && res.clarificationQuestion
+                  ? ` Also ask: ${res.clarificationQuestion}`
+                  : '';
               conversationApiRef.current.sendContextualUpdate(
-                `Sunio saved: ${summaryList}. Sunio also needs clarification: ${
-                  res.clarificationQuestion || 'Please ask for the missing detail.'
-                }. Confirm what was saved and ask only the clarification question concisely.`
-              );
-            } else if (res.actions.length > 0) {
-              const summaryList = res.actions
-                .map((a) => `${SECTION_LABELS[a.targetSection]}: ${a.summary}`)
-                .join('; ');
-              conversationApiRef.current.sendContextualUpdate(
-                `Sunio saved to user's workspace: ${summaryList}. Reply naturally confirming: "${res.replyText}". Do NOT repeat any greeting.`
+                `Sunio prepared a confirmation preview (${summaryList}). Nothing is saved to the database yet. Read back what you understood concisely and ask the user to tap Confirm & Save, Edit, or Discard in the app.${clarifyPart}`
               );
             } else if (res.needsClarification && res.clarificationQuestion) {
               conversationApiRef.current.sendContextualUpdate(
@@ -590,14 +592,14 @@ function HomeAssistantStage({
           }
         }
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Unable to save action.';
+        const msg = err instanceof Error ? err.message : 'Unable to process request.';
         setAgentMessages((prev) =>
           prev.map((m) => (m.id === turnMsgId ? { ...m, processing: false } : m))
         );
         setAgentError(msg);
       }
     },
-    [onConversationUpdated, onDataMutated, onRequestNotificationPermission]
+    [onConversationUpdated]
   );
 
   const invokeElevenLabsClientTool = useCallback(
@@ -620,9 +622,16 @@ function HomeAssistantStage({
         if (recent && recent.normText === norm && Date.now() - recent.at < 4500) {
           return JSON.stringify({
             ok: true,
+            pendingConfirmation: Boolean(recent.reviewItems && recent.reviewItems.length > 0),
             speechResponse: recent.speechResponse,
             needsClarification: recent.needsClarification,
             clarificationQuestion: recent.clarificationQuestion,
+            pendingItems: (recent.reviewItems || []).map((d) => ({
+              section: d.targetSection,
+              label: d.label,
+              amount: d.amount ?? null,
+              quantity: d.quantity ?? null,
+            })),
             actions: recent.actions.map((a) => ({
               section: a.targetSection,
               summary: a.summary,
@@ -643,18 +652,6 @@ function HomeAssistantStage({
 
       if (res.conversationId) {
         agentLinkedConvIdRef.current = res.conversationId;
-      }
-
-      if (res.actions.length > 0) {
-        void onDataMutated().catch(() => {});
-        if (
-          res.actions.some(
-            (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
-          ) &&
-          latestNotifPermRef.current === 'default'
-        ) {
-          void onRequestNotificationPermission().catch(() => {});
-        }
       }
 
       if (res.conversationId && res.assistantMessageId) {
@@ -685,10 +682,46 @@ function HomeAssistantStage({
           needs_clarification: res.needsClarification,
           clarification_question: res.clarificationQuestion,
           actions: res.actions,
+          review_items: res.reviewItems,
+          review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
           feedback: null,
           created_at: nowIso,
         });
         await onConversationUpdated(res.conversationId, syncedMsgs);
+
+        if (res.reviewItems && res.reviewItems.length > 0) {
+          setAgentMessages((prev) => {
+            const hasTurn = prev.some((m) => m.assistantMessageId === res.assistantMessageId);
+            if (hasTurn) {
+              return prev.map((m) =>
+                m.assistantMessageId === res.assistantMessageId
+                  ? {
+                      ...m,
+                      reviewItems: res.reviewItems,
+                      reviewStatus: res.reviewStatus ?? 'pending',
+                      needsClarification: res.needsClarification,
+                      clarificationQuestion: res.clarificationQuestion,
+                    }
+                  : m
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: `el-tool-${res.assistantMessageId}`,
+                role: 'user',
+                text: res.transcript || candidateTranscript || 'Voice action',
+                createdAt: nowIso,
+                reviewItems: res.reviewItems,
+                reviewStatus: res.reviewStatus ?? 'pending',
+                needsClarification: res.needsClarification,
+                clarificationQuestion: res.clarificationQuestion,
+                assistantMessageId: res.assistantMessageId,
+                conversationId: res.conversationId,
+              },
+            ];
+          });
+        }
       }
 
       if (candidateTranscript) {
@@ -697,6 +730,7 @@ function HomeAssistantStage({
           at: Date.now(),
           speechResponse: res.speechResponse || res.replyText,
           actions: res.actions,
+          reviewItems: res.reviewItems,
           needsClarification: res.needsClarification,
           clarificationQuestion: res.clarificationQuestion,
         };
@@ -704,9 +738,16 @@ function HomeAssistantStage({
 
       return JSON.stringify({
         ok: res.ok,
+        pendingConfirmation: Boolean(res.reviewItems && res.reviewItems.length > 0),
         speechResponse: res.speechResponse || res.replyText,
         needsClarification: res.needsClarification,
         clarificationQuestion: res.clarificationQuestion,
+        pendingItems: (res.reviewItems || []).map((d) => ({
+          section: d.targetSection,
+          label: d.label,
+          amount: d.amount ?? null,
+          quantity: d.quantity ?? null,
+        })),
         actions: res.actions.map((a) => ({
           section: a.targetSection,
           summary: a.summary,
@@ -714,7 +755,7 @@ function HomeAssistantStage({
         data: res.data,
       });
     },
-    [onConversationUpdated, onDataMutated, onRequestNotificationPermission]
+    [onConversationUpdated]
   );
 
   const agentClientTools = useMemo(
@@ -1134,7 +1175,7 @@ function HomeAssistantStage({
         'Reading document',
         'Understanding content',
         'Organizing information',
-        'Saving records',
+        'Preparing preview',
       ];
       const activeIdx =
         uploadProgress !== null && uploadProgress < 100
@@ -1158,16 +1199,17 @@ function HomeAssistantStage({
     }
 
     if (/\b(actually|nahi|sorry|wait|oops|change|instead|make it|update)\b/i.test(raw)) {
-      steps.push('Resolving speech corrections before saving');
+      steps.push('Resolving speech corrections before preview');
     }
 
     if (parsedPreview.items.length > 0) {
       const labels = parsedPreview.items.map((i) => i.label).slice(0, 3).join(', ');
+      const curSym = formatCurrencyLabel(currency);
       const total =
         parsedPreview.runningExpenseTotal > 0
-          ? ` (${currency} ${parsedPreview.runningExpenseTotal.toFixed(0)})`
+          ? ` (${curSym} ${parsedPreview.runningExpenseTotal.toFixed(0)})`
           : parsedPreview.runningLentTotal > 0
-          ? ` (${currency} ${parsedPreview.runningLentTotal.toFixed(0)})`
+          ? ` (${curSym} ${parsedPreview.runningLentTotal.toFixed(0)})`
           : '';
       steps.push(`Calculating amounts for ${labels}${total}`);
     } else if (parsedPreview.mathPreview) {
@@ -1177,11 +1219,11 @@ function HomeAssistantStage({
     if (/\b(remind|reminder|yaad|kal|tomorrow|baje|alarm|am|pm|schedule)\b/i.test(raw)) {
       const tz =
         typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'local time';
-      steps.push(`Scheduling reminder time in ${tz}`);
+      steps.push(`Parsing reminder time in ${tz}`);
     }
 
     if (/\b(grocery|groceries|sabzi|aloo|tamatar|pyaz|matar|milk|bread|eggs|list|buy|need|lena hai|daal dena|dal dena)\b/i.test(raw)) {
-      steps.push('Updating grocery shopping list');
+      steps.push('Organizing grocery items');
     }
 
     if (/\b(udhaar|udhar|lent|lend|borrowed|diya|diye|repaid|wapas)\b/i.test(raw)) {
@@ -1192,7 +1234,7 @@ function HomeAssistantStage({
       steps.push('Checking saved records & context');
     }
 
-    steps.push('Saving confirmed updates');
+    steps.push('Preparing confirmation preview');
 
     return steps.map((content, idx) => ({
       content,
@@ -1302,6 +1344,7 @@ function HomeAssistantStage({
           thinking_ms: res.thinkingMs,
           feedback: null,
           review_items: res.reviewItems,
+          review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
           document_status: res.documentStatus,
           created_at: nowIso,
         };
@@ -1317,16 +1360,6 @@ function HomeAssistantStage({
         await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
         setPendingUserTurn(null);
         setOrbState('completed');
-        if (res.actions.length > 0) {
-          void onDataMutated().catch(() => {});
-        }
-
-        const createdReminder = res.actions.some(
-          (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
-        );
-        if (createdReminder && notificationPermission === 'default') {
-          void onRequestNotificationPermission().catch(() => {});
-        }
 
         setTimeout(() => {
           setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
@@ -1342,10 +1375,7 @@ function HomeAssistantStage({
     [
       conversationId,
       language,
-      notificationPermission,
       onConversationUpdated,
-      onDataMutated,
-      onRequestNotificationPermission,
     ]
   );
 
@@ -1426,6 +1456,8 @@ function HomeAssistantStage({
           needs_clarification: res.needsClarification,
           clarification_question: res.clarificationQuestion,
           actions: res.actions,
+          review_items: res.reviewItems,
+          review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
           trace_steps: res.processSteps,
           reasoning: res.reasoning,
           thinking_ms: res.thinkingMs,
@@ -1504,6 +1536,8 @@ function HomeAssistantStage({
           needs_clarification: res.needsClarification,
           clarification_question: res.clarificationQuestion,
           actions: res.actions,
+          review_items: res.reviewItems,
+          review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
           trace_steps: res.processSteps,
           reasoning: res.reasoning,
           thinking_ms: res.thinkingMs,
@@ -1673,6 +1707,23 @@ function HomeAssistantStage({
     let fatalSpeechError = false;
     let mediaCaptureStarted = false;
 
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    // Synchronously pre-create and resume AudioContext inside user pointer gesture so tap #1 never gets suspended
+    let preWarmedCtx: AudioContext | null = null;
+    if (AudioCtx) {
+      try {
+        preWarmedCtx = new AudioCtx();
+        audioCtxRef.current = preWarmedCtx;
+        if (preWarmedCtx.state === 'suspended') {
+          void preWarmedCtx.resume();
+        }
+      } catch {
+        preWarmedCtx = null;
+      }
+    }
+
     const ensureTranscribeFallback = (stream: MediaStream) => {
       if (transcribeFallbackRef.current || !isListeningActiveRef.current) return;
       const sttClient = new LiveTranscribeFallbackClient();
@@ -1717,14 +1768,14 @@ function HomeAssistantStage({
         }
         mediaStreamRef.current = stream;
 
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const audioCtx = new AudioCtx();
-          audioCtxRef.current = audioCtx;
-          const source = audioCtx.createMediaStreamSource(stream);
-          const analyser = audioCtx.createAnalyser();
+        const activeAudioCtx = preWarmedCtx || (AudioCtx ? new AudioCtx() : null);
+        if (activeAudioCtx) {
+          audioCtxRef.current = activeAudioCtx;
+          if (activeAudioCtx.state === 'suspended') {
+            void activeAudioCtx.resume();
+          }
+          const source = activeAudioCtx.createMediaStreamSource(stream);
+          const analyser = activeAudioCtx.createAnalyser();
           analyser.fftSize = 256;
           source.connect(analyser);
           const dataArray = new Uint8Array(analyser.frequencyBinCount);
@@ -1813,6 +1864,8 @@ function HomeAssistantStage({
       }
     };
 
+    let coldSpeechRetries = 0;
+
     const mountRecognition = () => {
       if (!SpeechRec || !isListeningActiveRef.current || fatalSpeechError) return;
       const rec = new SpeechRec();
@@ -1856,6 +1909,22 @@ function HomeAssistantStage({
 
       rec.onerror = (event) => {
         const code = event?.error || '';
+        // On cold first tap, SpeechRecognition can briefly fire 'aborted'/'audio-capture' while the mic hardware spins up.
+        if (
+          (code === 'aborted' || code === 'audio-capture') &&
+          coldSpeechRetries < 1 &&
+          isListeningActiveRef.current &&
+          !liveTranscriptRef.current.trim()
+        ) {
+          coldSpeechRetries += 1;
+          void beginMediaCapture();
+          setTimeout(() => {
+            if (isListeningActiveRef.current && !fatalSpeechError) {
+              mountRecognition();
+            }
+          }, 220);
+          return;
+        }
         if (
           code === 'not-allowed' ||
           code === 'service-not-allowed' ||
@@ -1908,12 +1977,10 @@ function HomeAssistantStage({
       }
     };
 
-    // Start SpeechRecognition synchronously inside user click gesture, then initialize MediaRecorder/Analyser once started (or after 350ms fallback)
+    // Start SpeechRecognition AND media capture immediately inside user click gesture so tap #1 never misses initial audio
     if (SpeechRec) {
       mountRecognition();
-      mediaStartTimerRef.current = setTimeout(() => {
-        void beginMediaCapture();
-      }, 350);
+      void beginMediaCapture();
     } else {
       setSpeechNotice(
         'Live browser captions unavailable here. Speak naturally or type below.'
@@ -2042,12 +2109,17 @@ function HomeAssistantStage({
     stopListening,
   ]);
 
-  const handleVoicePillStart = useCallback(async () => {
-    if (isAgentActive) {
-      await handleStopAgentSession();
-    }
+  const handleVoicePillStart = useCallback(() => {
     setAgentPanelOpen(false);
     setAgentError(null);
+    if (isAgentActive) {
+      void handleStopAgentSession().finally(() => {
+        if (orbState !== 'listening' && orbState !== 'understanding') {
+          void startListening();
+        }
+      });
+      return;
+    }
 
     if (orbState !== 'listening' && orbState !== 'understanding') {
       void startListening();
@@ -2217,57 +2289,222 @@ function HomeAssistantStage({
     setEditDraft(draft);
   };
 
-  const getReviewDrafts = (msg: ConversationMessage) => {
-    if (reviewDraftsByMsgId[msg.id]) {
-      return reviewDraftsByMsgId[msg.id];
+  const getReviewDrafts = (messageId: number, items?: ReviewActionDraft[]) => {
+    if (reviewDraftsByMsgId[messageId]) {
+      return reviewDraftsByMsgId[messageId];
     }
-    return (msg.review_items || []).map((item) => ({
+    return (items || []).map((item) => ({
       ...item,
       selected: true,
     }));
   };
 
   const updateReviewDraft = (
-    msg: ConversationMessage,
+    messageId: number,
+    items: ReviewActionDraft[] | undefined,
     draftId: string,
     patch: Partial<ReviewActionDraft & { selected: boolean }>
   ) => {
     setReviewDraftsByMsgId((prev) => {
-      const base = prev[msg.id] ?? (msg.review_items || []).map((it) => ({ ...it, selected: true }));
+      const base = prev[messageId] ?? (items || []).map((it) => ({ ...it, selected: true }));
       return {
         ...prev,
-        [msg.id]: base.map((it) => (it.id === draftId ? { ...it, ...patch } : it)),
+        [messageId]: base.map((it) => (it.id === draftId ? { ...it, ...patch } : it)),
       };
     });
   };
 
-  const handleConfirmReviewItems = async (msg: ConversationMessage) => {
-    const drafts = getReviewDrafts(msg);
+  const removeReviewDraft = (
+    messageId: number,
+    items: ReviewActionDraft[] | undefined,
+    draftId: string
+  ) => {
+    setReviewDraftsByMsgId((prev) => {
+      const base = prev[messageId] ?? (items || []).map((it) => ({ ...it, selected: true }));
+      return {
+        ...prev,
+        [messageId]: base.filter((it) => it.id !== draftId),
+      };
+    });
+  };
+
+  const handleSavePendingEdits = async (messageId: number, items?: ReviewActionDraft[]) => {
+    const drafts = getReviewDrafts(messageId, items);
+    const cleanedItems: ReviewActionDraft[] = drafts.map(({ selected: _sel, ...rest }) => rest);
+    setSavingPendingEditsMsgId(messageId);
+    setErrorMessage(null);
+    try {
+      const res = await api.updatePendingActions(messageId, { items: cleanedItems });
+      setReviewDraftsByMsgId((prev) => ({
+        ...prev,
+        [messageId]: res.reviewItems.map((it) => ({ ...it, selected: true })),
+      }));
+      setEditingReviewMsgId(null);
+      setAgentMessages((prev) =>
+        prev.map((m) =>
+          m.assistantMessageId === messageId
+            ? {
+                ...m,
+                reviewItems: res.reviewItems,
+                needsClarification: res.needsClarification,
+              }
+            : m
+        )
+      );
+      await onConversationUpdated(res.conversationId);
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to save edits.');
+    } finally {
+      setSavingPendingEditsMsgId(null);
+    }
+  };
+
+  const handleConfirmReviewItems = async (
+    messageId: number,
+    convId: number | undefined,
+    items: ReviewActionDraft[] | undefined
+  ) => {
+    if (confirmingReviewRef.current.has(messageId)) return;
+    const drafts = getReviewDrafts(messageId, items);
     const approved = drafts.filter((d) => d.selected).map(({ selected: _sel, ...rest }) => rest);
     if (approved.length === 0) {
       setErrorMessage('Select at least one item to confirm and save.');
       return;
     }
-    setConfirmingReviewMsgId(msg.id);
+
+    confirmingReviewRef.current.add(messageId);
+    setConfirmingReviewMsgId(messageId);
     setErrorMessage(null);
+    if (!confirmIdemKeyByMsgRef.current[messageId]) {
+      confirmIdemKeyByMsgRef.current[messageId] = makeIdempotencyKey();
+    }
+
     try {
       const res = await api.confirmReviewedActions({
-        messageId: msg.id,
-        conversationId: msg.conversation_id,
+        messageId,
+        conversationId: convId,
         approvedItems: approved,
         language,
+        idempotencyKey: confirmIdemKeyByMsgRef.current[messageId],
       });
-      await onConversationUpdated(res.conversationId);
-      await onDataMutated();
+
+      setEditingReviewMsgId((curr) => (curr === messageId ? null : curr));
       setReviewDraftsByMsgId((prev) => {
         const next = { ...prev };
-        delete next[msg.id];
+        delete next[messageId];
         return next;
       });
+      setAgentMessages((prev) =>
+        prev.map((m) =>
+          m.assistantMessageId === messageId
+            ? {
+                ...m,
+                actions: res.actions,
+                reviewItems: [],
+                reviewStatus: res.reviewStatus ?? 'confirmed',
+                confirmResults: res.results,
+                needsClarification: false,
+                clarificationQuestion: null,
+              }
+            : m
+        )
+      );
+
+      await onConversationUpdated(res.conversationId);
+      await onDataMutated();
+
+      const savedActions = (res.actions || []).filter(
+        (a) => !a.actionType.endsWith('_delete') && a.actionType !== 'grocery_remove'
+      );
+      if (savedActions.length > 0) {
+        const groupedBySection = new Map<ActionTargetSection, ExecutedActionRecord[]>();
+        for (const action of savedActions) {
+          const existing = groupedBySection.get(action.targetSection) || [];
+          existing.push(action);
+          groupedBySection.set(action.targetSection, existing);
+        }
+
+        for (const [section, sectionActions] of groupedBySection.entries()) {
+          const categoryLabel = SECTION_LABELS[section] || section;
+          const summaryList = sectionActions
+            .map((a) => a.summary)
+            .filter(Boolean)
+            .slice(0, 3)
+            .join(' · ');
+          const extraCount = sectionActions.length > 3 ? ` +${sectionActions.length - 3} more` : '';
+          const firstRecordId = sectionActions[0]?.recordId;
+
+          const toastId = toast.add({
+            category: categoryLabel,
+            title: `${categoryLabel} set`,
+            description: summaryList ? `${summaryList}${extraCount}` : `Saved to ${categoryLabel}.`,
+            actionProps: {
+              children: 'View',
+              onClick() {
+                toast.close(toastId);
+                onNavigateSection(section, firstRecordId);
+              },
+            },
+          });
+        }
+      } else if (res.results && res.results.some((r) => r.status === 'saved')) {
+        const savedResults = res.results.filter((r) => r.status === 'saved');
+        const toastId = toast.add({
+          title: 'Changes saved',
+          description: savedResults.map((r) => r.summary).filter(Boolean).join(' · '),
+          actionProps: {
+            children: 'Undo',
+            onClick() {
+              toast.close(toastId);
+            },
+          },
+        });
+      }
+
+      const createdReminder = res.actions.some(
+        (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
+      );
+      if (createdReminder && latestNotifPermRef.current === 'default') {
+        void onRequestNotificationPermission().catch(() => {});
+      }
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to confirm selected items.');
     } finally {
-      setConfirmingReviewMsgId(null);
+      confirmingReviewRef.current.delete(messageId);
+      setConfirmingReviewMsgId((curr) => (curr === messageId ? null : curr));
+    }
+  };
+
+  const handleDiscardReviewItems = async (messageId: number) => {
+    if (confirmingReviewRef.current.has(messageId)) return;
+    setDiscardingReviewMsgId(messageId);
+    setErrorMessage(null);
+    try {
+      const res = await api.discardPendingActions(messageId);
+      setEditingReviewMsgId((curr) => (curr === messageId ? null : curr));
+      setReviewDraftsByMsgId((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      setAgentMessages((prev) =>
+        prev.map((m) =>
+          m.assistantMessageId === messageId
+            ? {
+                ...m,
+                reviewItems: [],
+                reviewStatus: 'discarded',
+                needsClarification: false,
+                clarificationQuestion: null,
+              }
+            : m
+        )
+      );
+      await onConversationUpdated(res.conversationId);
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to discard pending items.');
+    } finally {
+      setDiscardingReviewMsgId((curr) => (curr === messageId ? null : curr));
     }
   };
 
@@ -2368,6 +2605,554 @@ function HomeAssistantStage({
     );
     setCustomCalcSteps(next);
     setEditingCalcStepId(null);
+  };
+
+  const formatPendingDueDisplay = (dueAt?: string | null, isAllDay?: boolean) => {
+    if (!dueAt) return 'Time needed';
+    const ts = Date.parse(dueAt);
+    if (Number.isNaN(ts)) return dueAt;
+    const d = new Date(ts);
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+    const tomorrow = new Date(now.getTime() + 86400000);
+    const tomorrowKey = `${tomorrow.getFullYear()}-${tomorrow.getMonth()}-${tomorrow.getDate()}`;
+    const targetKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    const dayPrefix =
+      targetKey === todayKey
+        ? 'Today'
+        : targetKey === tomorrowKey
+        ? 'Tomorrow'
+        : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    if (isAllDay) return `${dayPrefix} (All day)`;
+    const timePart = d.toLocaleTimeString(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    return `${dayPrefix}, ${timePart}`;
+  };
+
+  const renderPendingReviewCard = (opts: {
+    messageId: number;
+    conversationId?: number;
+    items?: ReviewActionDraft[];
+    reviewStatus?: PendingReviewStatus | null;
+    confirmResults?: PendingConfirmResultItem[];
+  }) => {
+    const { messageId, conversationId: convId, items, reviewStatus, confirmResults } = opts;
+    const drafts = getReviewDrafts(messageId, items);
+    const failedConfirmResults = (confirmResults || []).filter((r) => r.status === 'failed');
+
+    if (reviewStatus === 'discarded') {
+      return null;
+    }
+
+    if (reviewStatus === 'confirmed' || drafts.length === 0) {
+      if (failedConfirmResults.length === 0) return null;
+      return (
+        <div className="mt-2.5 rounded-xl bg-amber-500/[0.06] border border-amber-500/25 px-3.5 py-2.5 space-y-1.5">
+          <div className="flex items-center gap-1.5 text-[11.5px] uppercase tracking-[0.08em] text-amber-300">
+            <CircleAlertIcon className="w-3.5 h-3.5 shrink-0" />
+            <span>Some items could not be saved</span>
+          </div>
+          <ul className="space-y-1 text-[13px] text-amber-200/90">
+            {failedConfirmResults.map((item) => (
+              <li key={item.draftId} className="flex items-start gap-2">
+                <span className="text-amber-400">•</span>
+                <span>
+                  <span className="font-medium text-white">{item.label}</span>
+                  {item.error ? ` — ${item.error}` : ''}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    }
+
+    const isEditing = editingReviewMsgId === messageId;
+    const isConfirming = confirmingReviewMsgId === messageId;
+    const isSavingEdits = savingPendingEditsMsgId === messageId;
+    const isDiscarding = discardingReviewMsgId === messageId;
+    const isBusy = isConfirming || isSavingEdits || isDiscarding;
+
+    const categoryOrder: ActionTargetSection[] = [
+      'expenses',
+      'grocery',
+      'reminders',
+      'money_lent',
+      'thoughts',
+    ];
+    const grouped = categoryOrder
+      .map((sec) => ({
+        section: sec,
+        label: SECTION_LABELS[sec],
+        items: drafts.filter((d) => d.targetSection === sec),
+      }))
+      .filter((g) => g.items.length > 0);
+
+    const flaggedCount = drafts.filter((d) => d.needsClarification).length;
+    const selectedCount = drafts.filter((d) => d.selected).length;
+
+    return (
+      <div className="mt-3 rounded-xl bg-[#050507] border border-white/[0.1] p-3.5 space-y-3">
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.07]">
+          <div className="flex items-center gap-2">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#2F6BFF]" />
+            <span className="text-[13px] font-medium text-white">
+              I understood the following:
+            </span>
+          </div>
+          {flaggedCount > 0 && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-md">
+              <CircleAlertIcon className="w-3 h-3" />
+              {flaggedCount} {flaggedCount === 1 ? 'item needs' : 'items need'} details
+            </span>
+          )}
+        </div>
+
+        {!isEditing ? (
+          <div className="space-y-3">
+            {grouped.map((group) => (
+              <div key={group.section} className="space-y-1.5">
+                <div className="text-[11px] uppercase tracking-[0.09em] text-[#87CEFA]/90 font-medium">
+                  {group.label}
+                </div>
+                <div className="space-y-1.5">
+                  {group.items.map((draft) => {
+                    const sym = formatCurrencySymbol(draft.currency || currency);
+                    const isDeleteOp =
+                      draft.actionType.endsWith('_delete') || draft.actionType === 'grocery_remove';
+                    const isCompleteOp =
+                      draft.actionType.endsWith('_complete') || draft.actionType === 'money_lent_repaid';
+                    const isUpdateOp = draft.actionType.endsWith('_update');
+
+                    const formatNum = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+                    const pluralUnit = (u: string, q: number) => {
+                      if (q === 1 || u === 'kg' || u === 'g' || u === 'ml' || u === 'dozen' || u.endsWith('s')) {
+                        return u;
+                      }
+                      return u === 'box' ? 'boxes' : `${u}s`;
+                    };
+
+                    let detailText = '';
+                    if (isDeleteOp) {
+                      detailText = 'Remove';
+                    } else if (draft.actionType === 'money_lent_repaid') {
+                      detailText = 'Mark as repaid';
+                    } else if (isCompleteOp) {
+                      detailText = 'Mark completed';
+                    } else if (draft.targetSection === 'expenses') {
+                      const qtyPart =
+                        typeof draft.unitQuantity === 'number' && draft.unitQuantity > 0
+                          ? draft.unit
+                            ? `${draft.unitQuantity} ${pluralUnit(draft.unit, draft.unitQuantity)}`
+                            : `${draft.unitQuantity}`
+                          : '';
+                      if (
+                        draft.priceMode === 'unit' &&
+                        draft.unitQuantity &&
+                        draft.unitPrice &&
+                        typeof draft.amount === 'number' &&
+                        draft.amount > 0
+                      ) {
+                        detailText = `${qtyPart} × ${sym}${formatNum(draft.unitPrice)} = ${sym}${formatNum(draft.amount)}`;
+                      } else if (
+                        draft.priceMode === 'ambiguous' &&
+                        draft.candidateAmount &&
+                        draft.unitQuantity
+                      ) {
+                        detailText = `${qtyPart} · ${sym}${formatNum(draft.candidateAmount)} (Total or each?)`;
+                      } else if (typeof draft.amount === 'number' && draft.amount > 0) {
+                        detailText = qtyPart
+                          ? `${qtyPart} · ${sym}${formatNum(draft.amount)}`
+                          : `${sym}${formatNum(draft.amount)}`;
+                      } else {
+                        detailText = qtyPart ? `${qtyPart} · Amount needed` : 'Amount needed';
+                      }
+                    } else if (draft.targetSection === 'money_lent') {
+                      detailText =
+                        typeof draft.amount === 'number' && draft.amount > 0
+                          ? `${sym}${formatNum(draft.amount)}`
+                          : 'Amount needed';
+                    } else if (draft.targetSection === 'grocery') {
+                      detailText = draft.quantity?.trim() ? draft.quantity.trim() : '';
+                    } else if (draft.targetSection === 'reminders') {
+                      detailText = formatPendingDueDisplay(draft.dueAt, draft.isAllDay);
+                    }
+
+                    const isAmbiguousExpense =
+                      draft.targetSection === 'expenses' &&
+                      draft.priceMode === 'ambiguous' &&
+                      typeof draft.candidateAmount === 'number' &&
+                      draft.candidateAmount > 0 &&
+                      typeof draft.unitQuantity === 'number' &&
+                      draft.unitQuantity > 1;
+                    const candidateEachTotal = isAmbiguousExpense
+                      ? Number(
+                          (
+                            Math.round(
+                              (draft.unitQuantity || 1) * Math.round((draft.candidateAmount || 0) * 100)
+                            ) / 100
+                          ).toFixed(2)
+                        )
+                      : null;
+
+                    return (
+                      <div
+                        key={draft.id}
+                        className={`flex flex-col gap-1.5 rounded-lg px-2.5 py-1.5 border ${
+                          draft.needsClarification
+                            ? 'bg-amber-500/[0.05] border-amber-500/25'
+                            : 'bg-white/[0.02] border-white/[0.06]'
+                        }`}
+                      >
+                        <label className="flex items-start gap-2.5 cursor-pointer min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={draft.selected}
+                            onChange={(e) =>
+                              updateReviewDraft(messageId, items, draft.id, {
+                                selected: e.target.checked,
+                              })
+                            }
+                            className="mt-1 rounded border-[#252730] bg-[#000000] accent-[#2F6BFF] shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13.5px] text-white leading-snug">
+                              <span className="font-medium">
+                                {draft.label || 'Missing title'}
+                              </span>
+                              {isUpdateOp && (
+                                <span className="ml-1.5 text-[11px] text-[#87CEFA]">(Update)</span>
+                              )}
+                              {detailText && (
+                                <span
+                                  className={
+                                    draft.needsClarification
+                                      ? 'text-amber-300'
+                                      : 'text-[#d6d8df]'
+                                  }
+                                >
+                                  {' '}
+                                  — {detailText}
+                                </span>
+                              )}
+                            </div>
+                            {draft.targetSection === 'expenses' &&
+                              (draft.category || draft.date) && (
+                                <div className="text-[11px] text-[#686c76] mt-0.5">
+                                  {[draft.category, draft.date].filter(Boolean).join(' · ')}
+                                </div>
+                              )}
+                            {draft.needsClarification && draft.reason && (
+                              <div className="text-[11.5px] text-amber-300/95 mt-0.5">
+                                {draft.reason}
+                              </div>
+                            )}
+                          </div>
+                        </label>
+                        {isAmbiguousExpense && candidateEachTotal !== null && (
+                          <div className="flex flex-wrap items-center gap-2 pl-6 pb-0.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateReviewDraft(messageId, items, draft.id, {
+                                  priceMode: 'total',
+                                  unitPrice: null,
+                                  amount: draft.candidateAmount ?? null,
+                                  needsClarification: false,
+                                  missingFields: [],
+                                  reason: undefined,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.14] text-white transition-colors cursor-pointer"
+                            >
+                              {sym}
+                              {formatNum(draft.candidateAmount!)} Total
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateReviewDraft(messageId, items, draft.id, {
+                                  priceMode: 'unit',
+                                  unitPrice: draft.candidateAmount ?? null,
+                                  amount: candidateEachTotal,
+                                  needsClarification: false,
+                                  missingFields: [],
+                                  reason: undefined,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-[#2F6BFF]/20 hover:bg-[#2F6BFF]/35 border border-[#2F6BFF]/40 text-white transition-colors cursor-pointer"
+                            >
+                              {sym}
+                              {formatNum(draft.candidateAmount!)} Each ({sym}
+                              {formatNum(candidateEachTotal)})
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {drafts.map((draft) => {
+              const needsAmt =
+                draft.actionType === 'expense_add' ||
+                draft.actionType === 'expense_update' ||
+                draft.actionType === 'money_lent_add' ||
+                draft.actionType === 'money_lent_update';
+              const isExpenseDraft =
+                draft.actionType === 'expense_add' || draft.actionType === 'expense_update';
+              const needsDate =
+                draft.actionType === 'expense_add' ||
+                draft.actionType === 'expense_update' ||
+                draft.actionType === 'reminder_add' ||
+                draft.actionType === 'reminder_update' ||
+                draft.actionType === 'money_lent_add' ||
+                draft.actionType === 'money_lent_update';
+              return (
+                <div
+                  key={draft.id}
+                  className="rounded-lg bg-[#030304] border border-white/[0.08] p-2.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] uppercase tracking-[0.08em] text-[#87CEFA]">
+                      {SECTION_LABELS[draft.targetSection]}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeReviewDraft(messageId, items, draft.id)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#686c76] hover:text-red-300 cursor-pointer"
+                      aria-label={`Remove ${draft.label || 'item'}`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={draft.label}
+                      onChange={(e) =>
+                        updateReviewDraft(messageId, items, draft.id, {
+                          label: e.target.value,
+                          ...(draft.targetSection === 'money_lent'
+                            ? { person: e.target.value }
+                            : draft.targetSection === 'thoughts'
+                            ? { content: e.target.value }
+                            : {}),
+                        })
+                      }
+                      placeholder="Item / title / person / note"
+                      className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                    />
+                    {needsAmt && (
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={draft.amount ?? ''}
+                        onChange={(e) => {
+                          const rawVal = e.target.value;
+                          const nextAmt = rawVal === '' ? null : Number(rawVal);
+                          updateReviewDraft(messageId, items, draft.id, {
+                            amount: nextAmt,
+                            ...(isExpenseDraft
+                              ? {
+                                  priceMode: 'total',
+                                  unitPrice: null,
+                                  needsClarification: nextAmt === null || nextAmt <= 0,
+                                }
+                              : {}),
+                          });
+                        }}
+                        placeholder={`Total (${formatCurrencyLabel(draft.currency || currency)})`}
+                        className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                      />
+                    )}
+                    {isExpenseDraft && (
+                      <>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={draft.unitQuantity ?? ''}
+                          onChange={(e) => {
+                            const rawVal = e.target.value;
+                            const nextQty = rawVal === '' ? null : Number(rawVal);
+                            const up = draft.unitPrice;
+                            const recomputed =
+                              nextQty !== null && nextQty > 0 && typeof up === 'number' && up > 0
+                                ? Number((Math.round(nextQty * Math.round(up * 100)) / 100).toFixed(2))
+                                : draft.amount;
+                            updateReviewDraft(messageId, items, draft.id, {
+                              unitQuantity: nextQty,
+                              amount: recomputed ?? null,
+                            });
+                          }}
+                          placeholder="Qty (e.g. 2)"
+                          className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                        />
+                        <input
+                          type="text"
+                          value={draft.unit ?? ''}
+                          onChange={(e) =>
+                            updateReviewDraft(messageId, items, draft.id, {
+                              unit: e.target.value || null,
+                            })
+                          }
+                          placeholder="Unit (packet / kg / litre)"
+                          className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                        />
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={draft.unitPrice ?? ''}
+                          onChange={(e) => {
+                            const rawVal = e.target.value;
+                            const nextUp = rawVal === '' ? null : Number(rawVal);
+                            const qty = draft.unitQuantity && draft.unitQuantity > 0 ? draft.unitQuantity : 1;
+                            if (nextUp !== null && nextUp > 0) {
+                              const recomputed = Number(
+                                (Math.round(qty * Math.round(nextUp * 100)) / 100).toFixed(2)
+                              );
+                              updateReviewDraft(messageId, items, draft.id, {
+                                unitPrice: nextUp,
+                                unitQuantity: draft.unitQuantity ?? qty,
+                                priceMode: 'unit',
+                                amount: recomputed,
+                                needsClarification: false,
+                              });
+                            } else {
+                              updateReviewDraft(messageId, items, draft.id, {
+                                unitPrice: null,
+                                priceMode: 'total',
+                              });
+                            }
+                          }}
+                          placeholder={`Unit price (${formatCurrencyLabel(draft.currency || currency)})`}
+                          className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                        />
+                      </>
+                    )}
+                    {draft.actionType === 'grocery_add' || draft.actionType === 'grocery_update' ? (
+                      <input
+                        type="text"
+                        value={draft.quantity || ''}
+                        onChange={(e) =>
+                          updateReviewDraft(messageId, items, draft.id, {
+                            quantity: e.target.value,
+                          })
+                        }
+                        placeholder="Quantity (e.g. 1 kg)"
+                        className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                      />
+                    ) : null}
+                    {needsDate && (
+                      <input
+                        type="text"
+                        value={draft.dueAt || draft.date || ''}
+                        onChange={(e) =>
+                          updateReviewDraft(messageId, items, draft.id, {
+                            ...(draft.targetSection === 'reminders'
+                              ? { dueAt: e.target.value }
+                              : { date: e.target.value }),
+                          })
+                        }
+                        placeholder={
+                          draft.targetSection === 'reminders' ? 'ISO or YYYY-MM-DD' : 'YYYY-MM-DD'
+                        }
+                        className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                      />
+                    )}
+                    {draft.targetSection === 'expenses' && (
+                      <input
+                        type="text"
+                        value={draft.category || ''}
+                        onChange={(e) =>
+                          updateReviewDraft(messageId, items, draft.id, {
+                            category: e.target.value,
+                          })
+                        }
+                        placeholder="Category"
+                        className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-white/[0.07]">
+          {isEditing ? (
+            <>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  setEditingReviewMsgId(null);
+                  setReviewDraftsByMsgId((prev) => {
+                    const next = { ...prev };
+                    delete next[messageId];
+                    return next;
+                  });
+                }}
+                className="px-3 py-1.5 rounded-lg border border-white/[0.1] text-[12.5px] text-[#9ea3b0] hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleSavePendingEdits(messageId, items)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2F6BFF] text-white text-[12.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {isSavingEdits ? 'Updating Preview…' : 'Update Preview'}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleDiscardReviewItems(messageId)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.1] text-[12.5px] text-[#9ea3b0] hover:text-red-300 hover:border-red-500/35 hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-3.5 h-3.5" />
+                {isDiscarding ? 'Discarding…' : 'Discard'}
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setEditingReviewMsgId(messageId)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.12] bg-white/[0.03] text-[12.5px] text-white hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit
+              </button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={isBusy || selectedCount === 0}
+                onClick={() => void handleConfirmReviewItems(messageId, convId, items)}
+                className="h-8 gap-1.5 rounded-lg border-white/20 bg-white/[0.06] text-white hover:bg-white/[0.14] hover:border-white/30 px-3.5 text-[12.5px] font-medium"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {isConfirming ? 'Saving…' : 'Confirm'}
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    );
   };
 
   const renderActionRow = (action: ExecutedActionRecord, assistantMsgId?: number) => {
@@ -2528,7 +3313,7 @@ function HomeAssistantStage({
                   <div className="text-center pt-1 sm:pt-3">
                     <SplitHeading
                       revealKey="home-headline"
-                      className="text-[32px] sm:text-[48px] lg:text-[54px] leading-[0.95] text-white tracking-[-0.02em]"
+                      className="text-[32px] sm:text-[46px] lg:text-[52px] leading-[1.02] text-white tracking-[-0.03em]"
                     >
                       I'M ALL EARS.
                     </SplitHeading>
@@ -2744,6 +3529,20 @@ function HomeAssistantStage({
                             )}
 
                           {item.role === 'user' &&
+                            !item.processing &&
+                            item.assistantMessageId &&
+                            item.reviewStatus !== 'discarded' &&
+                            ((item.reviewItems && item.reviewItems.length > 0) ||
+                              (item.confirmResults && item.confirmResults.some((r) => r.status === 'failed'))) &&
+                            renderPendingReviewCard({
+                              messageId: item.assistantMessageId,
+                              conversationId: item.conversationId ?? agentLinkedConvIdRef.current ?? undefined,
+                              items: item.reviewItems,
+                              reviewStatus: item.reviewStatus,
+                              confirmResults: item.confirmResults,
+                            })}
+
+                          {item.role === 'user' &&
                             item.actions &&
                             item.actions.length > 0 && (
                               <div className="mt-2.5 pt-2 border-t border-[#121215]">
@@ -2910,136 +3709,13 @@ function HomeAssistantStage({
                               </div>
                             )}
 
-                            {msg.review_items && msg.review_items.length > 0 && (
-                              <div className="mt-3 pt-3 border-t border-[#121215] space-y-2.5">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-[11px] uppercase tracking-[0.08em] text-amber-300">
-                                    Review &amp; Confirm Before Saving
-                                  </span>
-                                  <span className="text-[11px] text-[#686c76]">
-                                    Edit fields or uncheck anything to skip
-                                  </span>
-                                </div>
-                                <div className="space-y-2">
-                                  {getReviewDrafts(msg).map((draft) => {
-                                    const sectionLabel =
-                                      draft.targetSection === 'expenses'
-                                        ? 'Expense'
-                                        : draft.targetSection === 'grocery'
-                                        ? 'Grocery'
-                                        : draft.targetSection === 'reminders'
-                                        ? 'Reminder'
-                                        : draft.targetSection === 'money_lent'
-                                        ? 'Money Lent'
-                                        : 'Thought';
-                                    const needsAmt =
-                                      draft.actionType === 'expense_add' ||
-                                      draft.actionType === 'money_lent_add';
-                                    const needsDate =
-                                      draft.actionType === 'expense_add' ||
-                                      draft.actionType === 'reminder_add' ||
-                                      draft.actionType === 'money_lent_add';
-                                    return (
-                                      <div
-                                        key={draft.id}
-                                        className="rounded-xl bg-[#050507] border border-[#121215] p-2.5 space-y-2"
-                                      >
-                                        <div className="flex items-center justify-between gap-2">
-                                          <label className="inline-flex items-center gap-2 cursor-pointer">
-                                            <input
-                                              type="checkbox"
-                                              checked={draft.selected}
-                                              onChange={(e) =>
-                                                updateReviewDraft(msg, draft.id, {
-                                                  selected: e.target.checked,
-                                                })
-                                              }
-                                              className="rounded border-[#252730] bg-[#000000] accent-[#2F6BFF]"
-                                            />
-                                            <span className="text-[11px] uppercase tracking-[0.08em] text-[#2F6BFF]">
-                                              {sectionLabel}
-                                            </span>
-                                          </label>
-                                          {draft.reason && (
-                                            <span className="text-[11px] text-amber-300/90">
-                                              {draft.reason}
-                                            </span>
-                                          )}
-                                        </div>
-                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                          <input
-                                            type="text"
-                                            value={draft.label}
-                                            onChange={(e) =>
-                                              updateReviewDraft(msg, draft.id, {
-                                                label: e.target.value,
-                                              })
-                                            }
-                                            placeholder="Item / title / note"
-                                            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
-                                          />
-                                          {needsAmt && (
-                                            <input
-                                              type="number"
-                                              step="0.01"
-                                              value={draft.amount ?? ''}
-                                              onChange={(e) =>
-                                                updateReviewDraft(msg, draft.id, {
-                                                  amount: Number(e.target.value) || undefined,
-                                                })
-                                              }
-                                              placeholder={`Amount (${draft.currency || currency})`}
-                                              className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
-                                            />
-                                          )}
-                                          {draft.actionType === 'grocery_add' && (
-                                            <input
-                                              type="text"
-                                              value={draft.quantity || ''}
-                                              onChange={(e) =>
-                                                updateReviewDraft(msg, draft.id, {
-                                                  quantity: e.target.value,
-                                                })
-                                              }
-                                              placeholder="Quantity (optional)"
-                                              className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
-                                            />
-                                          )}
-                                          {needsDate && (
-                                            <input
-                                              type="text"
-                                              value={draft.dueAt || draft.date || ''}
-                                              onChange={(e) =>
-                                                updateReviewDraft(msg, draft.id, {
-                                                  ...(draft.actionType === 'reminder_add'
-                                                    ? { dueAt: e.target.value }
-                                                    : { date: e.target.value }),
-                                                })
-                                              }
-                                              placeholder="YYYY-MM-DD"
-                                              className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
-                                            />
-                                          )}
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                                <div className="flex justify-end">
-                                  <button
-                                    type="button"
-                                    disabled={confirmingReviewMsgId === msg.id}
-                                    onClick={() => void handleConfirmReviewItems(msg)}
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2F6BFF] text-white text-[12.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                    {confirmingReviewMsgId === msg.id
-                                      ? 'Saving…'
-                                      : 'Confirm & Save Selected'}
-                                  </button>
-                                </div>
-                              </div>
-                            )}
+                            {renderPendingReviewCard({
+                              messageId: msg.id,
+                              conversationId: msg.conversation_id,
+                              items: msg.review_items,
+                              reviewStatus: msg.review_status,
+                              confirmResults: msg.confirm_results,
+                            })}
 
                             {hasReminderAction && notificationPermission !== 'granted' && (
                               <div className="mt-2.5 pt-2 border-t border-white/[0.07] flex items-center justify-between gap-3 text-[12px] text-[#52555e]">
@@ -3409,7 +4085,7 @@ function HomeAssistantStage({
                   ariaLabel="Dictate"
                   idleLabel="Dictate"
                   className="ml-auto"
-                  onStart={() => void handleVoicePillStart()}
+                  onStart={() => handleVoicePillStart()}
                   onStop={handleVoicePillStop}
                 />
                 <InputGroupButton

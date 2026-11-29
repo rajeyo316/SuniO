@@ -18,6 +18,7 @@ import type {
   UserProfile,
   WorkspaceSection,
 } from '../types';
+import { formatCurrencyLabel } from '../lib/utils';
 import { SplitHeading } from './SunioMotion';
 import { GreetingText } from './GreetingText';
 import MagicBento, { type MagicBentoItem } from './MagicBento';
@@ -94,7 +95,7 @@ export function HomeView({
   inboxUnreadCount,
   onNavigateSection,
 }: HomeViewProps) {
-  const currency = profile?.currency || 'INR';
+  const currency = formatCurrencyLabel(profile?.currency);
 
   const overview = useMemo(() => {
     const { today, month } = getLocalDatePrefix();

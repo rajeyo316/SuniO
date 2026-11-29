@@ -4,6 +4,7 @@ import {
   opSymbol,
   type LiveCalculationResult,
 } from '../lib/liveCalculator';
+import { formatCurrencyLabel } from '../lib/utils';
 
 interface LiveCalculatorProps {
   calculation: LiveCalculationResult;
@@ -32,10 +33,12 @@ export function LiveCalculator({
     return null;
   }
 
+  const displayCurrency = formatCurrencyLabel(currency);
+
   const formattedResult =
     calculation.mathResultPaise !== null
       ? calculation.items.length > 0 && calculation.mathSteps.length === 0
-        ? `${currency} ${formatPaiseAmount(calculation.mathResultPaise)}`
+        ? `${displayCurrency} ${formatPaiseAmount(calculation.mathResultPaise)}`
         : formatPaiseAmount(calculation.mathResultPaise)
       : null;
 
@@ -43,7 +46,7 @@ export function LiveCalculator({
     calculation.mathEquation ||
     (calculation.items.length > 0
       ? calculation.items
-          .map((item) => `${item.label} ${currency} ${formatPaiseAmount(item.amountPaise)}`)
+          .map((item) => `${item.label} ${displayCurrency} ${formatPaiseAmount(item.amountPaise)}`)
           .join(' + ')
       : calculation.recognizedExpression);
 
@@ -251,7 +254,7 @@ export function LiveCalculator({
         <div className="text-[12.5px] text-[#52555e] flex flex-wrap gap-x-3 gap-y-1">
           {calculation.items.map((item) => (
             <span key={item.id}>
-              {item.label}: {currency} {formatPaiseAmount(item.amountPaise)}
+              {item.label}: {displayCurrency} {formatPaiseAmount(item.amountPaise)}
               {item.detail ? ` (${item.detail})` : ''}
             </span>
           ))}

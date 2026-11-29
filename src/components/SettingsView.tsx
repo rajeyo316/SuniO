@@ -48,7 +48,6 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [name, setName] = useState(profile?.name || '');
   const [language, setLanguage] = useState<AppLanguage>(profile?.language || 'English');
-  const [currency, setCurrency] = useState(profile?.currency || 'INR');
   const [timezone, setTimezone] = useState(profile?.timezone || 'Asia/Kolkata');
   const [savedBanner, setSavedBanner] = useState(false);
 
@@ -66,7 +65,6 @@ export function SettingsView({
   useEffect(() => {
     setName(profile?.name || '');
     setLanguage(profile?.language || 'English');
-    setCurrency(profile?.currency || 'INR');
     setTimezone(profile?.timezone || 'Asia/Kolkata');
   }, [profile]);
 
@@ -155,7 +153,7 @@ export function SettingsView({
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveProfile({ name, language, currency, timezone });
+    await onSaveProfile({ name, language, timezone });
     setSavedBanner(true);
     setTimeout(() => setSavedBanner(false), 2500);
   };
@@ -185,7 +183,7 @@ export function SettingsView({
           Profile &amp; Language
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <label className="flex flex-col gap-1.5">
             <span className="text-[12px] text-[#686c76]">Your Name</span>
             <input
@@ -221,17 +219,6 @@ export function SettingsView({
                 </option>
               ))}
             </select>
-          </label>
-
-          <label className="flex flex-col gap-1.5">
-            <span className="text-[12px] text-[#686c76]">Default Currency</span>
-            <input
-              type="text"
-              maxLength={5}
-              value={currency}
-              onChange={(e) => setCurrency(e.target.value.toUpperCase())}
-              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
-            />
           </label>
 
           <label className="flex flex-col gap-1.5">

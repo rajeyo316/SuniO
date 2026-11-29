@@ -37,6 +37,7 @@ import {
   SidebarMenuItem,
   SidebarRail,
   SidebarSeparator,
+  SidebarTrigger,
   useSidebar,
 } from '@/components/ui/sidebar';
 import type { Conversation, UserProfile, WorkspaceSection } from '../types';
@@ -100,24 +101,41 @@ export function AppSidebar({
 
   const initials = getProfileInitials(profile?.name);
   const displayName = profile?.name?.trim() || 'Your Profile';
-  const profileSubtitle = `${profile?.language || 'English'} · ${profile?.currency || 'INR'}`;
 
   return (
     <Sidebar collapsible="icon">
-      {/* Header: Sunio Logo (tap to start new conversation) */}
+      {/* Header: Sunio Primary Logo + white Sidebar Toggle (collapsed shows symbol only, hover smoothly reveals white toggle) */}
       <SidebarHeader
-        className={`border-b border-[#121215] min-h-12 justify-center ${
-          isCollapsed ? 'items-center px-2 py-3' : 'px-3.5 py-3'
+        className={`!flex-row items-center border-b border-[#121215] h-14 min-h-14 !py-0 ${
+          isCollapsed ? 'justify-center !px-2' : 'justify-between gap-2 !pl-[23px] !pr-3'
         }`}
       >
-        <button
-          type="button"
-          onClick={handleNewChat}
-          className="cursor-pointer focus:outline-none flex items-center"
-          aria-label="Sunio New Conversation"
-        >
-          <SunioLogo compact={isCollapsed} />
-        </button>
+        {isCollapsed ? (
+          <div className="group/symbol relative flex h-10 w-10 items-center justify-center rounded-xl">
+            <button
+              type="button"
+              onClick={handleNewChat}
+              tabIndex={-1}
+              className="flex h-full w-full items-center justify-center cursor-pointer focus:outline-none transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] opacity-100 scale-100 group-hover/symbol:opacity-0 group-hover/symbol:scale-75 group-focus-within/symbol:opacity-0 group-focus-within/symbol:scale-75"
+              aria-label="Sunio New Conversation"
+            >
+              <SunioLogo compact />
+            </button>
+            <SidebarTrigger className="absolute inset-0 m-auto h-9 w-9 rounded-xl opacity-0 scale-75 pointer-events-none transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover/symbol:opacity-100 group-hover/symbol:scale-100 group-hover/symbol:pointer-events-auto group-focus-within/symbol:opacity-100 group-focus-within/symbol:scale-100 group-focus-within/symbol:pointer-events-auto focus-visible:opacity-100 focus-visible:scale-100 focus-visible:pointer-events-auto bg-[#070709] border-white/[0.14] hover:bg-white/[0.12] hover:border-white/[0.24]" />
+          </div>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="cursor-pointer focus:outline-none flex items-center justify-start min-w-0 py-1"
+              aria-label="Sunio New Conversation"
+            >
+              <SunioLogo compact={false} />
+            </button>
+            <SidebarTrigger className="hidden md:inline-flex shrink-0" />
+          </>
+        )}
       </SidebarHeader>
 
       <SidebarContent>
@@ -126,49 +144,66 @@ export function AppSidebar({
           <SidebarGroupContent>
             <SidebarMenu>
               <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="New Conversation"
-                  isActive={activeSection === 'conversation' && activeConversationId === null}
-                  onClick={handleNewChat}
-                  className={`rounded-xl border ${
-                    activeSection === 'conversation' && activeConversationId === null
-                      ? 'border-[#18181c] bg-[#070709] text-white'
-                      : 'border-[#121215] bg-[#030304] hover:border-[#1e1e24] hover:bg-[#060608] text-white'
-                  }`}
-                >
-                  <MessageSquarePlus
-                    className={`w-4 h-4 shrink-0 stroke-[1.75] ${
-                      activeSection === 'conversation' && activeConversationId === null
-                        ? 'text-white'
-                        : 'text-[#8c919e]'
-                    }`}
-                  />
-                  {!isCollapsed && (
-                    <span className="flex-1 truncate font-medium text-white">
-                      New Conversation
-                    </span>
-                  )}
-                </SidebarMenuButton>
+                {(() => {
+                  const isNewChatActive =
+                    activeSection === 'conversation' && activeConversationId === null;
+                  return (
+                    <SidebarMenuButton
+                      tooltip="New Conversation"
+                      isActive={isNewChatActive}
+                      onClick={handleNewChat}
+                      className={`rounded-xl border ${
+                        isNewChatActive
+                          ? 'border-[#18181c] bg-[#070709] text-white'
+                          : 'border-[#121215] bg-[#030304] hover:border-[#1e1e24] hover:bg-[#060608] text-white'
+                      }`}
+                    >
+                      <MessageSquarePlus
+                        className={`w-[17px] h-[17px] shrink-0 stroke-[1.65] transition-colors ${
+                          isNewChatActive ? 'text-[#2F6BFF]' : 'text-[#8c919e]'
+                        }`}
+                      />
+                      {!isCollapsed && (
+                        <span className="flex-1 truncate font-medium text-white">
+                          New Conversation
+                        </span>
+                      )}
+                      {isNewChatActive && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-[#2F6BFF]"
+                        />
+                      )}
+                    </SidebarMenuButton>
+                  );
+                })()}
               </SidebarMenuItem>
 
               <SidebarMenuItem>
-                <SidebarMenuButton
-                  tooltip="Home"
-                  isActive={activeSection === 'home'}
-                  onClick={() => handleNavClick('home')}
-                  className={
-                    activeSection === 'home'
-                      ? 'bg-[#070709] text-white border border-[#121215]'
-                      : 'border border-transparent'
-                  }
-                >
-                  <Home
-                    className={`w-[17px] h-[17px] shrink-0 stroke-[1.65] ${
-                      activeSection === 'home' ? 'text-white' : 'text-current'
-                    }`}
-                  />
-                  {!isCollapsed && <span className="flex-1 truncate">Home</span>}
-                </SidebarMenuButton>
+                {(() => {
+                  const isHomeActive = activeSection === 'home';
+                  return (
+                    <SidebarMenuButton
+                      tooltip="Home"
+                      isActive={isHomeActive}
+                      onClick={() => handleNavClick('home')}
+                      className="border border-transparent"
+                    >
+                      <Home
+                        className={`w-[17px] h-[17px] shrink-0 stroke-[1.65] transition-colors ${
+                          isHomeActive ? 'text-[#2F6BFF]' : 'text-current'
+                        }`}
+                      />
+                      {!isCollapsed && <span className="flex-1 truncate">Home</span>}
+                      {isHomeActive && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-[#2F6BFF]"
+                        />
+                      )}
+                    </SidebarMenuButton>
+                  );
+                })()}
               </SidebarMenuItem>
             </SidebarMenu>
           </SidebarGroupContent>
@@ -311,9 +346,6 @@ export function AppSidebar({
                           <span className="truncate text-[13px] font-medium text-white">
                             {displayName}
                           </span>
-                          <span className="truncate text-[11px] text-[#686c76]">
-                            {profileSubtitle}
-                          </span>
                         </div>
                         <ChevronsUpDown className="ml-auto w-4 h-4 shrink-0 text-[#686c76]" />
                       </>
@@ -336,7 +368,6 @@ export function AppSidebar({
                   </div>
                   <div className="min-w-0">
                     <div className="truncate text-[13px] font-medium text-white">{displayName}</div>
-                    <div className="truncate text-[11px] text-[#686c76]">{profileSubtitle}</div>
                   </div>
                 </div>
 

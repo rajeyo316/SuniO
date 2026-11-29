@@ -11,8 +11,8 @@ import { MoneyLentView } from './components/MoneyLentView';
 import { RemindersView } from './components/RemindersView';
 import { SettingsView } from './components/SettingsView';
 import { ThoughtsView } from './components/ThoughtsView';
-import { SunioLogo } from './components/SunioMotion';
 import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
+import { Toaster } from '@/components/ui/toast';
 import { AppSidebar } from '@/components/app-sidebar';
 import type {
   AppLanguage,
@@ -38,18 +38,6 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   }
   return outputArray;
 }
-
-const SECTION_TITLES: Record<WorkspaceSection, string> = {
-  home: 'Home',
-  conversation: 'Sunio Assistant',
-  expenses: 'Expenses',
-  reminders: 'Reminders',
-  grocery: 'Grocery',
-  money_lent: 'Money Lent',
-  thoughts: 'Thoughts',
-  inbox: 'Inbox',
-  settings: 'Settings',
-};
 
 export default function App() {
   const [showHelloLoader, setShowHelloLoader] = useState(true);
@@ -420,27 +408,7 @@ export default function App() {
         />
 
         <SidebarInset>
-          <header className="shrink-0 h-12 md:h-11 px-3 sm:px-5 border-b border-[#121215]/75 bg-[#000000]/80 backdrop-blur-md flex items-center justify-between gap-4 z-20">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <SidebarTrigger className="-ml-1" />
-              <span
-                className="hidden md:inline-block h-4 w-px bg-[#121215]"
-                aria-hidden="true"
-              />
-              <span className="text-[12.5px] font-medium text-[#686c76] truncate">
-                {SECTION_TITLES[activeSection]}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleNewConversation}
-              className="md:hidden cursor-pointer flex items-center"
-              aria-label="Sunio New Conversation"
-            >
-              <SunioLogo compact />
-            </button>
-          </header>
+          <SidebarTrigger className="md:hidden fixed top-3 left-3 z-30 bg-[#050507]/85 border border-white/[0.12] backdrop-blur-md" />
 
           <div className="relative flex-1 min-h-0 overflow-hidden">
             {activeSection !== 'settings' && (
@@ -576,6 +544,7 @@ export default function App() {
           </div>
         </SidebarInset>
       </SidebarProvider>
+      <Toaster />
     </>
   );
 }

@@ -43,6 +43,8 @@
               "item_name": {"type": ["string", "null"]},
               "canonical_item": {"type": ["string", "null"]},
               "amount_paise": {"type": ["integer", "null"], "minimum": 0},
+              "unit_price_paise": {"type": ["integer", "null"], "minimum": 0},
+              "price_mode": {"type": ["string", "null"], "enum": ["unit", "total", "ambiguous", "missing", null]},
               "currency": {"type": ["string", "null"]},
               "category": {
                 "type": ["string", "null"],

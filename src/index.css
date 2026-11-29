@@ -52,8 +52,8 @@
   --sunio-text-muted: #52555e;
   --sunio-blue: #2F6BFF;
   --sunio-violet: #5A4CF5;
-  --font-display: 'Mdnichrometest', sans-serif;
-  --font-display-dark: 'Mdnichrometest Dark', sans-serif;
+  --font-display: 'Syne', 'Neuemontreal', sans-serif;
+  --font-display-dark: 'Syne', 'Neuemontreal', sans-serif;
   --font-sans: 'Neuemontreal', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
@@ -145,12 +145,15 @@ body::-webkit-scrollbar {
 .font-display {
   font-family: var(--font-display);
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.03em;
+  font-synthesis-weight: none;
 }
 
 .font-display-dark {
   font-family: var(--font-display-dark);
-  font-weight: 400;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-synthesis-weight: none;
 }
 
 .font-ui {
@@ -172,6 +175,8 @@ body::-webkit-scrollbar {
 .split-mask-line {
   overflow: hidden;
   display: block;
+  padding-block: 0.06em;
+  margin-block: -0.06em;
 }
 
 /* Custom minimal scrollbar */
@@ -1698,3 +1703,17 @@ body::-webkit-scrollbar {
   filter: blur(4px);
 }
 
+@keyframes sunio-toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.sunio-toast-in {
+  animation: sunio-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}

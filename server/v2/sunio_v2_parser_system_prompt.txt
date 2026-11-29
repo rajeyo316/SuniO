@@ -26,6 +26,14 @@ PRODUCT EXTRACTION
 - Category is a separate broad label: Groceries, Food, Shopping, Travel, Bills, Education, Health, Other.
 - One product per record. Do not use a sentence or a list as one product.
 
+QUANTITY, UNIT PRICE & TOTAL PRICE RULES
+- Distinguish quantity, unit_price, and total_amount (total_amount = quantity * unit_price).
+- "Maine do milk liye, ek ka daam 30 rupaye tha" => quantity=2, unit="packet", unit_price_paise=3000, amount_paise=6000, price_mode="unit".
+- "Maine ek milk liya" (quantity without price) => quantity=1, unit="packet", amount_paise=null, needs_clarification=true. NEVER treat "ek" (1) as ₹1.
+- "Teen chips liye, ek 20 rupaye ka tha" => quantity=3, unit="packet", unit_price_paise=2000, amount_paise=6000, price_mode="unit".
+- "Do chocolate 50 rupaye ki li" (unclear total vs each) => needs_clarification=true; ask one specific question (never silently assume).
+- "Ek litre milk 30 rupaye ka liya" or "Aadha kilo potato 40 rupaye ka" => quantity=1 ("litre") / 0.5 ("kg"), amount_paise=3000 / 4000, price_mode="total". Never double-multiply.
+
 EXAMPLE A
 Input: "Milk 30 ka liya, chocolate 20 ki li, aur kal 8 baje dawai yaad dilana."
 Output actions: record_expense(milk, 3000 paise), record_expense(chocolate, 2000 paise), create_reminder(title=take medicine, tomorrow 08:00).

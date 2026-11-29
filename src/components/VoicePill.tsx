@@ -453,6 +453,14 @@ export default function VoicePill({
     }
   };
 
+  const onLostPointerCapture = (e: React.PointerEvent<HTMLButtonElement>): void => {
+    const s = st.current;
+    if (e.pointerId !== s.pointerId) return;
+    s.pointerId = null;
+    setPressed(false);
+    if (s.sliding) settleSlide();
+  };
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>): void => {
     if (e.key === 'Escape') {
       end('escape');
@@ -575,7 +583,7 @@ export default function VoicePill({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onLostPointerCapture={onPointerUp}
+      onLostPointerCapture={onLostPointerCapture}
       onKeyDown={onKeyDown}
       onClick={onClick}
       onContextMenu={(e) => e.preventDefault()}

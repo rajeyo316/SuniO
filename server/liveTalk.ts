@@ -22,6 +22,7 @@ import {
   getRelevantContextFromDb,
   logAndFormatGeminiError,
 } from './conversationIntelligence.ts';
+import { resolveExpenseQuantityAndPrice, type PriceMode } from './quantityPriceResolver.ts';
 import {
   resolveLocalDateTimeToIso,
   resolveTimezoneContext,
@@ -144,11 +145,13 @@ Language preference: ${requestedLang}. ${getLiveLanguageInstruction(requestedLan
 BEHAVIOR RULES:
 1. Speak concisely (1-2 crisp sentences), like a helpful human assistant. Zero emojis or markdown formatting in spoken replies.
 2. Understand the user's meaning, tense, and multiple intentions in one turn. You may call multiple tools in the same turn (e.g. create_expense + create_reminder + add_grocery_item + record_money_lent).
-3. For mid-sentence corrections ("Milk 100 ka liya tha, nahi 120 ka tha"), call create_expense ONCE with the final corrected amount (120). For cross-turn changes/cancellations, call correct_existing_action.
-4. For reminders, NEVER invent a missing title. If user says "kal subah 10 baje ka reminder laga dena" without stating what to remind about, do NOT call create_reminder—ask one brief follow-up question for the reminder title while saving any other clear items.
-5. For grocery items, preserve exact user quantities ("1 kg", "0.5 kg") and leave quantity omitted when unspecified.
-6. For personal notes/observations ("Ye baat yaad rakhna"), call save_thought—do not confuse them with timed reminders.
-7. Ask a brief question ONLY when essential information is genuinely unclear.
+3. Tool calls stage a pending confirmation preview in the app and NEVER save directly until the user taps Confirm. Tell the user what you understood and ask them to confirm, edit, or discard in the app.
+4. For mid-sentence corrections ("Milk 100 ka liya tha, nahi 120 ka tha"), call create_expense ONCE with the final corrected amount (120). For cross-turn changes/cancellations, call correct_existing_action.
+5. For reminders, NEVER invent a missing title. If user says "kal subah 10 baje ka reminder laga dena" without stating what to remind about, do NOT call create_reminder—ask one brief follow-up question for the reminder title while staging any other clear items.
+6. For grocery items, preserve exact user quantities ("1 kg", "0.5 kg") and leave quantity omitted when unspecified.
+7. For personal notes/observations ("Ye baat yaad rakhna"), call save_thought—do not confuse them with timed reminders.
+8. Ask a brief question ONLY when essential information is genuinely unclear.
+9. For expenses, distinguish quantity, unit_price, and total amount (total = quantity * unit_price). Never treat a bare quantity like "ek milk" as 1 rupee; if price is missing or if multiple countable items have one price without "each"/"total" (e.g. "do chocolate 50 rupaye ki"), ask one brief clarification question before staging. For measure units like "1 litre milk 30 rupaye ka", treat 30 as the total amount without multiplying twice.
 
 Current workspace snapshot: ${snapshot}`;
 
@@ -247,15 +250,109 @@ Current workspace snapshot: ${snapshot}`;
                   response: ctx,
                 });
               } else if (call.name === 'create_expense') {
+                const expenseCallCount = message.toolCall.functionCalls.filter(
+                  (fc) => fc.name === 'create_expense'
+                ).length;
+                const speechNorm = lastUserSpeechBuffer.trim();
+                const qpr =
+                  expenseCallCount === 1 && speechNorm
+                    ? resolveExpenseQuantityAndPrice(
+                        speechNorm,
+                        typeof args.currency === 'string' ? args.currency : 'INR',
+                        true
+                      )
+                    : null;
+
+                let unitPriceVal =
+                  typeof args.unit_price === 'number' && Number.isFinite(args.unit_price) && args.unit_price > 0
+                    ? Number(args.unit_price.toFixed(2))
+                    : undefined;
+                let qtyVal =
+                  typeof args.quantity === 'number' && Number.isFinite(args.quantity) && args.quantity > 0
+                    ? args.quantity
+                    : undefined;
+                let unitStr = typeof args.unit === 'string' && args.unit.trim() ? args.unit.trim() : undefined;
+                let priceMode: PriceMode | undefined =
+                  args.price_mode === 'unit' ||
+                  args.price_mode === 'total' ||
+                  args.price_mode === 'ambiguous' ||
+                  args.price_mode === 'missing'
+                    ? args.price_mode
+                    : undefined;
+                let amountVal =
+                  typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : 0;
+
+                if (qpr && qpr.status === 'missing_price') {
+                  functionResponses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: {
+                      ok: false,
+                      needsClarification: true,
+                      question: qpr.clarificationQuestion || 'How much did that item cost?',
+                    },
+                  });
+                  continue;
+                }
+                if (qpr && qpr.status === 'ambiguous_total_vs_each') {
+                  functionResponses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: {
+                      ok: false,
+                      needsClarification: true,
+                      question:
+                        qpr.clarificationQuestion ||
+                        'Was that the total price for all items or the price per item?',
+                    },
+                  });
+                  continue;
+                }
+                if (qpr && qpr.status === 'resolved') {
+                  qtyVal = qpr.quantity ?? qtyVal;
+                  unitStr = qpr.unit ?? unitStr;
+                  priceMode = qpr.priceMode;
+                  if (qpr.priceMode === 'unit' && qpr.unitPrice && qpr.totalAmount) {
+                    unitPriceVal = qpr.unitPrice;
+                    amountVal = qpr.totalAmount;
+                  } else if (qpr.totalAmount) {
+                    amountVal = qpr.totalAmount;
+                    unitPriceVal = undefined;
+                  }
+                } else if (priceMode === 'missing' || priceMode === 'ambiguous' || amountVal <= 0) {
+                  functionResponses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: {
+                      ok: false,
+                      needsClarification: true,
+                      question:
+                        priceMode === 'ambiguous'
+                          ? 'Was that price in total or per item?'
+                          : 'How much did you pay for that item?',
+                    },
+                  });
+                  continue;
+                } else if (priceMode === 'unit' && unitPriceVal && qtyVal) {
+                  amountVal = Number((Math.round(qtyVal * Math.round(unitPriceVal * 100)) / 100).toFixed(2));
+                }
+
+                const unitPricePaise = unitPriceVal ? Math.round(unitPriceVal * 100) : undefined;
+                const amountPaise = Math.round(amountVal * 100);
                 writeOperations.push({
                   type: 'expense_add',
-                  item: String(args.item_name || ''),
-                  amount: Number(args.amount || 0),
+                  item: qpr?.itemName || String(args.item_name || ''),
+                  canonicalItem: qpr?.canonicalItem || undefined,
+                  amount: Number((amountPaise / 100).toFixed(2)),
+                  amountPaise,
+                  unitPrice: unitPriceVal,
+                  unitPricePaise,
+                  priceMode: priceMode || (unitPriceVal ? 'unit' : 'total'),
                   currency: typeof args.currency === 'string' ? args.currency : undefined,
                   category: typeof args.category === 'string' ? args.category : undefined,
                   date: typeof args.date === 'string' ? args.date : undefined,
-                  unitQuantity: typeof args.quantity === 'number' ? args.quantity : undefined,
-                  unit: typeof args.unit === 'string' ? args.unit : undefined,
+                  unitQuantity: qtyVal,
+                  unit: unitStr,
                   notes: typeof args.notes === 'string' ? args.notes : undefined,
                 });
                 writeCallIds.push({ id: call.id, name: call.name });
@@ -406,7 +503,7 @@ Current workspace snapshot: ${snapshot}`;
 
             if (writeOperations.length > 0) {
               try {
-                const committed = executeLiveToolOperations({
+                const staged = executeLiveToolOperations({
                   operations: writeOperations,
                   conversationId: activeConversationId,
                   userText: lastUserSpeechBuffer.trim(),
@@ -414,27 +511,34 @@ Current workspace snapshot: ${snapshot}`;
                   timezone: tzCtx.timezone,
                   timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
                 });
-                activeConversationId = committed.conversationId;
+                activeConversationId = staged.conversationId;
                 sendJson(ws, {
-                  type: 'actions_committed',
-                  conversationId: committed.conversationId,
-                  assistantMessageId: committed.assistantMessageId,
-                  actions: committed.executedActions,
-                  confirmationText: committed.confirmationText,
+                  type: 'actions_pending',
+                  conversationId: staged.conversationId,
+                  assistantMessageId: staged.assistantMessageId,
+                  reviewItems: staged.reviewItems,
+                  reviewStatus: staged.reviewStatus,
+                  confirmationText: staged.confirmationText,
                 });
                 for (let idx = 0; idx < writeCallIds.length; idx++) {
                   const wc = writeCallIds[idx];
-                  const committedAct = committed.executedActions[idx];
+                  const stagedDraft = staged.reviewItems[idx];
                   functionResponses.push({
                     id: wc.id,
                     name: wc.name,
                     response: {
                       ok: true,
-                      savedCount: committed.executedActions.length,
-                      action: committedAct
-                        ? { section: committedAct.targetSection, summary: committedAct.summary }
+                      pendingConfirmation: true,
+                      pendingCount: staged.reviewItems.length,
+                      item: stagedDraft
+                        ? {
+                            section: stagedDraft.targetSection,
+                            label: stagedDraft.label,
+                            amount: stagedDraft.amount ?? null,
+                            quantity: stagedDraft.quantity ?? null,
+                          }
                         : null,
-                      confirmationText: committed.confirmationText,
+                      confirmationText: staged.confirmationText,
                     },
                   });
                 }

@@ -12,6 +12,8 @@ import type {
   InboxEventRecord,
   MessageFeedback,
   MoneyLentRecord,
+  PendingConfirmResultItem,
+  PendingReviewStatus,
   ProcessTraceStep,
   ReminderRecord,
   ReviewActionDraft,
@@ -390,6 +392,12 @@ export function initDatabase(): void {
   if (!messageCols.some((c) => c.name === 'document_status')) {
     db.exec(`ALTER TABLE messages ADD COLUMN document_status TEXT`);
   }
+  if (!messageCols.some((c) => c.name === 'review_status')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN review_status TEXT`);
+  }
+  if (!messageCols.some((c) => c.name === 'confirm_results_json')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN confirm_results_json TEXT NOT NULL DEFAULT '[]'`);
+  }
 
   const reminderCols = db.prepare(`PRAGMA table_info(reminders)`).all() as Array<{ name: string }>;
   if (!reminderCols.some((c) => c.name === 'timezone')) {
@@ -426,6 +434,15 @@ export function initDatabase(): void {
   }
   if (!expenseCols.some((c) => c.name === 'correction_of_id')) {
     db.exec(`ALTER TABLE expenses ADD COLUMN correction_of_id INTEGER`);
+  }
+  if (!expenseCols.some((c) => c.name === 'unit_price')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN unit_price REAL`);
+  }
+  if (!expenseCols.some((c) => c.name === 'unit_price_paise')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN unit_price_paise INTEGER`);
+  }
+  if (!expenseCols.some((c) => c.name === 'price_mode')) {
+    db.exec(`ALTER TABLE expenses ADD COLUMN price_mode TEXT NOT NULL DEFAULT 'total'`);
   }
 
   const groceryCols = db.prepare(`PRAGMA table_info(groceries)`).all() as Array<{ name: string }>;
@@ -567,7 +584,7 @@ export function listConversations(): Conversation[] {
 export function getConversationMessages(conversationId: number): ConversationMessage[] {
   const rows = db
     .prepare(
-      `SELECT id, conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, review_items_json, document_status, trace_steps_json, reasoning, thinking_ms, feedback, created_at
+      `SELECT id, conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, review_items_json, review_status, confirm_results_json, document_status, trace_steps_json, reasoning, thinking_ms, feedback, created_at
        FROM messages
        WHERE conversation_id = ?
        ORDER BY id ASC`
@@ -583,6 +600,8 @@ export function getConversationMessages(conversationId: number): ConversationMes
     clarification_question: string | null;
     actions_json: string;
     review_items_json: string;
+    review_status: PendingReviewStatus | null;
+    confirm_results_json: string;
     document_status: DocumentProcessingStatus | null;
     trace_steps_json: string;
     reasoning: string | null;
@@ -604,6 +623,12 @@ export function getConversationMessages(conversationId: number): ConversationMes
     } catch {
       parsedReviewItems = [];
     }
+    let parsedConfirmResults: PendingConfirmResultItem[] = [];
+    try {
+      parsedConfirmResults = JSON.parse(r.confirm_results_json || '[]') as PendingConfirmResultItem[];
+    } catch {
+      parsedConfirmResults = [];
+    }
     let parsedTrace: ProcessTraceStep[] = [];
     try {
       parsedTrace = JSON.parse(r.trace_steps_json || '[]') as ProcessTraceStep[];
@@ -621,6 +646,8 @@ export function getConversationMessages(conversationId: number): ConversationMes
       clarification_question: r.clarification_question,
       actions: parsed,
       review_items: parsedReviewItems.length > 0 ? parsedReviewItems : undefined,
+      review_status: r.review_status ?? (parsedReviewItems.length > 0 ? 'pending' : null),
+      confirm_results: parsedConfirmResults.length > 0 ? parsedConfirmResults : undefined,
       document_status: r.document_status ?? null,
       trace_steps: parsedTrace,
       reasoning: r.reasoning ?? null,

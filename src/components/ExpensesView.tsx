@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
+import { formatCurrencyLabel } from '../lib/utils';
 import type { ExpenseRecord } from '../types';
 import { MagneticButton, SplitHeading } from './SunioMotion';
 
@@ -40,9 +41,20 @@ export function ExpensesView({
   const [newCategory, setNewCategory] = useState('Food & Dining');
   const [newDate, setNewDate] = useState(new Date().toISOString().slice(0, 10));
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [editForm, setEditForm] = useState<{ item: string; amount: string; category: string; date: string }>({
+  const [editForm, setEditForm] = useState<{
+    item: string;
+    amount: string;
+    quantity: string;
+    unit: string;
+    unitPrice: string;
+    category: string;
+    date: string;
+  }>({
     item: '',
     amount: '',
+    quantity: '',
+    unit: '',
+    unitPrice: '',
     category: 'Other',
     date: '',
   });
@@ -67,7 +79,32 @@ export function ExpensesView({
     [filtered]
   );
 
-  const displayCurrency = items[0]?.currency || defaultCurrency || 'INR';
+  const displayCurrency = formatCurrencyLabel(items[0]?.currency || defaultCurrency);
+  const inputCurrencyLabel = formatCurrencyLabel(defaultCurrency);
+
+  const formatExpenseBreakdown = (row: ExpenseRecord): string | null => {
+    const qty = typeof row.quantity === 'number' && row.quantity > 0 ? row.quantity : null;
+    const unit = row.unit?.trim() || '';
+    const unitPrice = typeof row.unit_price === 'number' && row.unit_price > 0 ? row.unit_price : null;
+    const curLabel = formatCurrencyLabel(row.currency);
+    const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+    const unitDisplay =
+      unit && qty !== null && qty !== 1 && !['kg', 'g', 'ml', 'dozen'].includes(unit) && !unit.endsWith('s')
+        ? unit === 'box'
+          ? 'boxes'
+          : `${unit}s`
+        : unit;
+
+    if (row.price_mode === 'unit' && qty && unitPrice) {
+      const qtyStr = unitDisplay ? `${qty} ${unitDisplay}` : String(qty);
+      const perUnitSuffix = unit ? `/${unit}` : ' each';
+      return `${qtyStr} × ${curLabel} ${fmt(unitPrice)}${perUnitSuffix}`;
+    }
+    if (qty) {
+      return unitDisplay ? `${qty} ${unitDisplay}` : `Qty ${qty}`;
+    }
+    return null;
+  };
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,17 +133,35 @@ export function ExpensesView({
     setEditForm({
       item: row.item,
       amount: String(row.amount),
+      quantity: row.quantity ? String(row.quantity) : '',
+      unit: row.unit || '',
+      unitPrice: row.unit_price ? String(row.unit_price) : '',
       category: row.category,
       date: row.date,
     });
   };
 
   const handleSaveEdit = async (id: number) => {
-    const amt = Number(editForm.amount);
+    const qtyNum = editForm.quantity.trim() ? Number(editForm.quantity) : undefined;
+    const unitPriceNum = editForm.unitPrice.trim() ? Number(editForm.unitPrice) : undefined;
+    const hasUnitMode =
+      typeof qtyNum === 'number' &&
+      Number.isFinite(qtyNum) &&
+      qtyNum > 0 &&
+      typeof unitPriceNum === 'number' &&
+      Number.isFinite(unitPriceNum) &&
+      unitPriceNum > 0;
+    const amt = hasUnitMode
+      ? Number((Math.round(qtyNum! * Math.round(unitPriceNum! * 100)) / 100).toFixed(2))
+      : Number(editForm.amount);
     if (!editForm.item.trim() || !Number.isFinite(amt) || amt <= 0) return;
     const updated = await api.updateExpense(id, {
       item: editForm.item.trim(),
       amount: amt,
+      quantity: qtyNum && Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : null,
+      unit: editForm.unit.trim() || '',
+      unit_price: hasUnitMode ? unitPriceNum : null,
+      price_mode: hasUnitMode ? 'unit' : 'total',
       category: editForm.category,
       date: editForm.date,
     });
@@ -167,7 +222,7 @@ export function ExpensesView({
             type="number"
             step="0.01"
             min="0.01"
-            placeholder={`Amount (${defaultCurrency})`}
+            placeholder={`Amount (${inputCurrencyLabel})`}
             value={newAmount}
             onChange={(e) => setNewAmount(e.target.value)}
             required
@@ -246,37 +301,86 @@ export function ExpensesView({
                 }`}
               >
                 {isEditing ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 items-center">
-                    <input
-                      type="text"
-                      value={editForm.item}
-                      onChange={(e) => setEditForm((f) => ({ ...f, item: e.target.value }))}
-                      className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white"
-                    />
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={editForm.amount}
-                      onChange={(e) => setEditForm((f) => ({ ...f, amount: e.target.value }))}
-                      className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
-                    />
-                    <select
-                      value={editForm.category}
-                      onChange={(e) => setEditForm((f) => ({ ...f, category: e.target.value }))}
-                      className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white"
-                    >
-                      {CATEGORIES.filter((c) => c !== 'All').map((c) => (
-                        <option key={c} value={c} className="bg-[#030304]">
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="flex items-center justify-end gap-1.5">
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-center">
+                      <input
+                        type="text"
+                        value={editForm.item}
+                        onChange={(e) => setEditForm((f) => ({ ...f, item: e.target.value }))}
+                        placeholder="Item"
+                        className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={editForm.quantity}
+                        onChange={(e) => {
+                          const qStr = e.target.value;
+                          const q = Number(qStr);
+                          const up = Number(editForm.unitPrice);
+                          const nextAmt =
+                            qStr && Number.isFinite(q) && q > 0 && editForm.unitPrice && Number.isFinite(up) && up > 0
+                              ? String(Number((Math.round(q * Math.round(up * 100)) / 100).toFixed(2)))
+                              : editForm.amount;
+                          setEditForm((f) => ({ ...f, quantity: qStr, amount: nextAmt }));
+                        }}
+                        placeholder="Qty"
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
+                      />
+                      <input
+                        type="text"
+                        value={editForm.unit}
+                        onChange={(e) => setEditForm((f) => ({ ...f, unit: e.target.value }))}
+                        placeholder="Unit"
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={editForm.unitPrice}
+                        onChange={(e) => {
+                          const upStr = e.target.value;
+                          const up = Number(upStr);
+                          const q = Number(editForm.quantity || '1');
+                          const nextAmt =
+                            upStr && Number.isFinite(up) && up > 0 && Number.isFinite(q) && q > 0
+                              ? String(Number((Math.round(q * Math.round(up * 100)) / 100).toFixed(2)))
+                              : editForm.amount;
+                          setEditForm((f) => ({ ...f, unitPrice: upStr, amount: nextAmt }));
+                        }}
+                        placeholder={`Unit (${inputCurrencyLabel})`}
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={editForm.amount}
+                        onChange={(e) =>
+                          setEditForm((f) => ({ ...f, amount: e.target.value, unitPrice: '' }))
+                        }
+                        placeholder={`Total (${inputCurrencyLabel})`}
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <select
+                        value={editForm.category}
+                        onChange={(e) => setEditForm((f) => ({ ...f, category: e.target.value }))}
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13px] text-white"
+                      >
+                        {CATEGORIES.filter((c) => c !== 'All').map((c) => (
+                          <option key={c} value={c} className="bg-[#030304]">
+                            {c}
+                          </option>
+                        ))}
+                      </select>
                       <input
                         type="date"
                         value={editForm.date}
                         onChange={(e) => setEditForm((f) => ({ ...f, date: e.target.value }))}
-                        className="w-28 bg-[#000000] border border-[#121215] rounded-md px-2 py-1.5 text-[12px] text-white"
+                        className="w-32 bg-[#000000] border border-[#121215] rounded-md px-2 py-1.5 text-[12px] text-white"
                       />
                       <button
                         type="button"
@@ -299,7 +403,14 @@ export function ExpensesView({
                 ) : (
                   <div className="flex items-center justify-between gap-4">
                     <div className="min-w-0">
-                      <div className="text-[14.5px] font-medium text-white truncate">{row.item}</div>
+                      <div className="flex items-baseline gap-2 min-w-0">
+                        <span className="text-[14.5px] font-medium text-white truncate">{row.item}</span>
+                        {formatExpenseBreakdown(row) && (
+                          <span className="text-[12px] text-[#87CEFA]/90 tabular-nums shrink-0">
+                            {formatExpenseBreakdown(row)}
+                          </span>
+                        )}
+                      </div>
                       <div className="mt-0.5 text-[12.5px] text-[#686c76] flex items-center gap-2">
                         <span>{row.category}</span>
                         <span>·</span>
@@ -312,7 +423,7 @@ export function ExpensesView({
 
                     <div className="flex items-center gap-4 shrink-0">
                       <span className="text-[15px] font-medium text-white tabular-nums">
-                        {row.currency} {Number(row.amount).toFixed(2)}
+                        {formatCurrencyLabel(row.currency)} {Number(row.amount).toFixed(2)}
                       </span>
                       <div className="flex items-center gap-1">
                         <button

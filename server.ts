@@ -24,12 +24,14 @@ import {
 } from './server/db.ts';
 import {
   confirmReviewedDocumentActions,
+  discardPendingDraftActions,
   executeElevenLabsToolCommand,
   invalidateConversationContextCache,
   invalidateWorkspaceSnapshotCache,
   processAssistantCommand,
   transcribeAudioWithGemini35,
   updateExistingActionRecord,
+  updatePendingDraftActions,
 } from './server/actionEngine.ts';
 import {
   deleteProcessedDocumentsForConversation,
@@ -300,12 +302,20 @@ async function startServer(): Promise<void> {
 
   app.post('/api/assistant/confirm-actions', (req: Request, res: Response) => {
     try {
-      const { messageId, approvedItems, language, timezone, timezoneOffsetMinutes } = req.body as {
+      const {
+        messageId,
+        approvedItems,
+        language,
+        timezone,
+        timezoneOffsetMinutes,
+        idempotencyKey,
+      } = req.body as {
         messageId?: number;
         approvedItems?: ReviewActionDraft[];
         language?: AppLanguage;
         timezone?: string;
         timezoneOffsetMinutes?: number;
+        idempotencyKey?: string;
       };
 
       const msgId = Number(messageId);
@@ -329,6 +339,7 @@ async function startServer(): Promise<void> {
         timezone: timezone?.trim() || 'UTC',
         timezoneOffsetMinutes:
           typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
       });
 
       res.json(confirmed);
@@ -336,9 +347,66 @@ async function startServer(): Promise<void> {
       const rawMessage = err instanceof Error ? err.message : 'Unable to confirm items.';
       const status = /not found/i.test(rawMessage)
         ? 404
-        : /valid positive amount|required/i.test(rawMessage)
+        : /discarded|already confirmed/i.test(rawMessage)
+        ? 409
+        : /valid positive amount|required|select at least|missing|provide|specify|enter/i.test(rawMessage)
         ? 400
         : 500;
+      res.status(status).json({ error: sanitizeUserFacingText(rawMessage) });
+    }
+  });
+
+  app.patch('/api/assistant/pending/:messageId', (req: Request, res: Response) => {
+    try {
+      const msgId = Number(req.params.messageId);
+      if (!Number.isInteger(msgId) || msgId <= 0) {
+        res.status(400).json({ error: 'Valid assistant message ID is required.' });
+        return;
+      }
+      const { items, timezone, timezoneOffsetMinutes } = req.body as {
+        items?: ReviewActionDraft[];
+        timezone?: string;
+        timezoneOffsetMinutes?: number;
+      };
+      if (!Array.isArray(items)) {
+        res.status(400).json({ error: 'Pending items array is required.' });
+        return;
+      }
+      const updated = updatePendingDraftActions({
+        messageId: msgId,
+        items,
+        timezone: timezone?.trim() || 'UTC',
+        timezoneOffsetMinutes:
+          typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+      });
+      res.json(updated);
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : 'Unable to update pending items.';
+      const status = /not found/i.test(rawMessage)
+        ? 404
+        : /discarded|already been confirmed/i.test(rawMessage)
+        ? 409
+        : 400;
+      res.status(status).json({ error: sanitizeUserFacingText(rawMessage) });
+    }
+  });
+
+  app.post('/api/assistant/discard-actions', (req: Request, res: Response) => {
+    try {
+      const msgId = Number((req.body as { messageId?: number } | undefined)?.messageId);
+      if (!Number.isInteger(msgId) || msgId <= 0) {
+        res.status(400).json({ error: 'Valid assistant message ID is required.' });
+        return;
+      }
+      const discarded = discardPendingDraftActions({ messageId: msgId });
+      res.json(discarded);
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : 'Unable to discard pending items.';
+      const status = /not found/i.test(rawMessage)
+        ? 404
+        : /already confirmed/i.test(rawMessage)
+        ? 409
+        : 400;
       res.status(status).json({ error: sanitizeUserFacingText(rawMessage) });
     }
   });
@@ -521,7 +589,19 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/expenses', (req: Request, res: Response) => {
-    const { item, amount, currency, category, date, expense_time, notes } = req.body as {
+    const {
+      item,
+      amount,
+      currency,
+      category,
+      date,
+      expense_time,
+      notes,
+      quantity,
+      unit,
+      unit_price,
+      price_mode,
+    } = req.body as {
       item?: string;
       amount?: number;
       currency?: string;
@@ -529,8 +609,27 @@ async function startServer(): Promise<void> {
       date?: string;
       expense_time?: string;
       notes?: string;
+      quantity?: number;
+      unit?: string;
+      unit_price?: number;
+      price_mode?: 'unit' | 'total' | 'ambiguous' | 'missing';
     };
-    if (!item?.trim() || typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+    const qtyVal = typeof quantity === 'number' && Number.isFinite(quantity) && quantity > 0 ? quantity : null;
+    const unitStr = typeof unit === 'string' ? unit.trim() : '';
+    const unitPricePaise =
+      price_mode !== 'total' && typeof unit_price === 'number' && Number.isFinite(unit_price) && unit_price > 0
+        ? Math.round(unit_price * 100)
+        : null;
+    const unitPriceVal = unitPricePaise ? Number((unitPricePaise / 100).toFixed(2)) : null;
+    const effectiveMode = price_mode || (unitPricePaise ? 'unit' : 'total');
+    const amountPaise =
+      effectiveMode === 'unit' && unitPricePaise && qtyVal
+        ? Math.round(qtyVal * unitPricePaise)
+        : typeof amount === 'number' && Number.isFinite(amount) && amount > 0
+        ? Math.round(amount * 100)
+        : 0;
+    const finalAmount = Number((amountPaise / 100).toFixed(2));
+    if (!item?.trim() || amountPaise <= 0) {
       res.status(400).json({ error: 'Item and a positive amount are required.' });
       return;
     }
@@ -541,18 +640,36 @@ async function startServer(): Promise<void> {
     const cat = category?.trim() || 'Other';
     const expDate = date?.trim() || tzCtx.todayYmd;
     const expTime = expense_time?.trim() || tzCtx.localTimeHm;
+    const curSummary = cur === 'INR' ? 'Rs' : cur;
 
     const info = db
       .prepare(
-        `INSERT INTO expenses (item, amount, currency, category, date, expense_time, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO expenses (item, canonical_item, amount, amount_paise, unit_price, unit_price_paise, price_mode, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(item.trim(), amount, cur, cat, expDate, expTime, notes?.trim() || '', now, now);
+      .run(
+        item.trim(),
+        item.trim().toLowerCase(),
+        finalAmount,
+        amountPaise,
+        unitPriceVal,
+        unitPricePaise,
+        effectiveMode,
+        cur,
+        cat,
+        qtyVal,
+        unitStr,
+        expDate,
+        expTime,
+        notes?.trim() || '',
+        now,
+        now
+      );
     const id = Number(info.lastInsertRowid);
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'expense_add', 'expenses', ?, ?, ?)`
-    ).run(id, `${item.trim()} (${cur} ${amount.toFixed(2)})`, now);
+    ).run(id, `${item.trim()} (${curSummary} ${finalAmount.toFixed(2)})`, now);
     invalidateWorkspaceContextCache();
     invalidateWorkspaceSnapshotCache();
 

@@ -45,6 +45,7 @@ import {
   resolveActiveUserKey,
   retrieveRelevantLearningMemory,
 } from './learningMemory.ts';
+import { resolveExpenseQuantityAndPrice, type PriceMode } from './quantityPriceResolver.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -52,6 +53,8 @@ import type {
   AssistantAttachmentInput,
   DocumentProcessingStatus,
   ExecutedActionRecord,
+  PendingConfirmResultItem,
+  PendingReviewStatus,
   ProcessCommandResponse,
   ProcessTraceStep,
   ReviewActionDraft,
@@ -178,6 +181,16 @@ export function convertCurrencyDeterministically(
   const usdValue = amount / fromRate;
   const converted = Math.round(usdValue * toRate * 100) / 100;
   return { amount, converted, from, to };
+}
+
+function formatCurrencyForSummary(currency?: string | null): string {
+  const clean = (currency || '').trim().toUpperCase();
+  return !clean || clean === 'INR' ? 'Rs' : clean;
+}
+
+function formatCurrencySymbolForPreview(currency?: string | null): string {
+  const clean = (currency || '').trim().toUpperCase();
+  return !clean || clean === 'INR' ? '₹' : `${clean} `;
 }
 
 export function validateAndNormalizeDate(
@@ -348,15 +361,19 @@ function sanitizeOperations(
   const valid: ParsedOperation[] = [];
   for (const op of ops) {
     if (
-      typeof op.unitPrice === 'number' &&
-      Number.isFinite(op.unitPrice) &&
-      op.unitPrice > 0 &&
+      (op.unitPricePaise ||
+        (typeof op.unitPrice === 'number' && Number.isFinite(op.unitPrice) && op.unitPrice > 0)) &&
       typeof op.unitQuantity === 'number' &&
       Number.isFinite(op.unitQuantity) &&
-      op.unitQuantity > 0
+      op.unitQuantity > 0 &&
+      op.priceMode !== 'total'
     ) {
-      op.amount = Number((op.unitQuantity * op.unitPrice).toFixed(2));
-      op.amountPaise = Math.round(op.amount * 100);
+      const unitPaise = op.unitPricePaise ?? Math.round((op.unitPrice ?? 0) * 100);
+      op.unitPricePaise = unitPaise;
+      op.unitPrice = Number((unitPaise / 100).toFixed(2));
+      op.amountPaise = Math.round(op.unitQuantity * unitPaise);
+      op.amount = Number((op.amountPaise / 100).toFixed(2));
+      op.priceMode = 'unit';
     }
 
     if (op.type === 'expense_add') {
@@ -537,14 +554,32 @@ function executeOperationsInTx(params: {
         const date = validateAndNormalizeDate(op.date, today);
         const expenseTime =
           op.expense_time?.trim() || localNow.toISOString().slice(11, 16);
-        const amountPaise = op.amountPaise ?? Math.round(Number(op.amount) * 100);
+        const unitQty =
+          typeof op.unitQuantity === 'number' && Number.isFinite(op.unitQuantity) && op.unitQuantity > 0
+            ? op.unitQuantity
+            : null;
+        const unitStr = op.unit?.trim() || '';
+        const unitPricePaise =
+          op.priceMode !== 'total' &&
+          (typeof op.unitPricePaise === 'number' && op.unitPricePaise > 0
+            ? Math.round(op.unitPricePaise)
+            : typeof op.unitPrice === 'number' && Number.isFinite(op.unitPrice) && op.unitPrice > 0
+            ? Math.round(op.unitPrice * 100)
+            : null);
+        const unitPriceVal = unitPricePaise ? Number((unitPricePaise / 100).toFixed(2)) : null;
+        const priceMode: PriceMode = op.priceMode ?? (unitPricePaise ? 'unit' : 'total');
+        const amountPaise =
+          priceMode === 'unit' && unitPricePaise && unitQty
+            ? Math.round(unitQty * unitPricePaise)
+            : op.amountPaise ?? Math.round(Number(op.amount) * 100);
+        const amountVal = Number((amountPaise / 100).toFixed(2));
         const canonicalItem =
           op.canonicalItem ??
           (op.item.trim() === 'Unspecified' ? '' : op.item.trim().toLowerCase());
         const recentCutoff = new Date(nowDate.getTime() - 15000).toISOString();
         const duplicateExpense = db
           .prepare(
-            `SELECT id, item, amount, currency, category, date FROM expenses
+            `SELECT id, item, amount, currency, category, date, quantity, unit, unit_price, price_mode FROM expenses
              WHERE message_id != ?
                AND LOWER(TRIM(item)) = LOWER(TRIM(?))
                AND ABS(amount - ?) < 0.01
@@ -552,8 +587,19 @@ function executeOperationsInTx(params: {
                AND created_at >= ?
              ORDER BY id DESC LIMIT 1`
           )
-          .get(params.assistantMessageId, op.item.trim(), Number(op.amount), date, recentCutoff) as
-          | { id: number; item: string; amount: number; currency: string; category: string; date: string }
+          .get(params.assistantMessageId, op.item.trim(), amountVal, date, recentCutoff) as
+          | {
+              id: number;
+              item: string;
+              amount: number;
+              currency: string;
+              category: string;
+              date: string;
+              quantity: number | null;
+              unit: string | null;
+              unit_price: number | null;
+              price_mode: PriceMode | null;
+            }
           | undefined;
 
         if (duplicateExpense) {
@@ -563,13 +609,17 @@ function executeOperationsInTx(params: {
             actionType: 'expense_add',
             targetSection: 'expenses',
             recordId: duplicateExpense.id,
-            summary: `${duplicateExpense.item} (${duplicateExpense.currency} ${Number(duplicateExpense.amount).toFixed(2)})`,
+            summary: `${duplicateExpense.item} (${formatCurrencyForSummary(duplicateExpense.currency)} ${Number(duplicateExpense.amount).toFixed(2)})`,
             editableFields: {
               item: duplicateExpense.item,
               amount: Number(duplicateExpense.amount),
               currency: duplicateExpense.currency,
               category: duplicateExpense.category,
               date: duplicateExpense.date,
+              unitQuantity: duplicateExpense.quantity,
+              unit: duplicateExpense.unit || undefined,
+              unitPrice: duplicateExpense.unit_price,
+              priceMode: duplicateExpense.price_mode || undefined,
             },
           });
           continue;
@@ -577,20 +627,23 @@ function executeOperationsInTx(params: {
 
         const info = db
           .prepare(
-            `INSERT INTO expenses (conversation_id, message_id, item, canonical_item, amount, amount_paise, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO expenses (conversation_id, message_id, item, canonical_item, amount, amount_paise, unit_price, unit_price_paise, price_mode, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             params.conversationId,
             params.assistantMessageId,
             op.item.trim(),
             canonicalItem,
-            Number(op.amount),
+            amountVal,
             amountPaise,
+            unitPriceVal,
+            unitPricePaise,
+            priceMode,
             currency,
             category,
-            typeof op.unitQuantity === 'number' ? op.unitQuantity : null,
-            op.unit || '',
+            unitQty,
+            unitStr,
             date,
             expenseTime,
             op.notes?.trim() || '',
@@ -599,7 +652,7 @@ function executeOperationsInTx(params: {
           );
         const recordId = Number(info.lastInsertRowid);
         checkAndRecordIdempotency(idx, 'expenses', recordId);
-        const summary = `${op.item.trim()} (${currency} ${Number(op.amount).toFixed(2)})`;
+        const summary = `${op.item.trim()} (${formatCurrencyForSummary(currency)} ${amountVal.toFixed(2)})`;
         db.prepare(
           `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
            VALUES (?, 'expense_add', 'expenses', ?, ?, ?)`
@@ -613,10 +666,14 @@ function executeOperationsInTx(params: {
           summary,
           editableFields: {
             item: op.item.trim(),
-            amount: Number(op.amount),
+            amount: amountVal,
             currency,
             category,
             date,
+            unitQuantity: unitQty,
+            unit: unitStr || undefined,
+            unitPrice: unitPriceVal,
+            priceMode,
           },
         });
       } else if (op.type === 'expense_update') {
@@ -627,26 +684,64 @@ function executeOperationsInTx(params: {
             canonical_item: string;
             amount: number;
             amount_paise: number | null;
+            unit_price: number | null;
+            unit_price_paise: number | null;
+            price_mode: PriceMode | null;
+            quantity: number | null;
+            unit: string | null;
             currency: string;
             category: string;
             date: string;
           };
           const nextItem = op.item?.trim() || existing.item;
           const nextCanon = op.canonicalItem?.trim() || existing.canonical_item || nextItem.toLowerCase();
-          const nextAmount =
-            typeof op.amount === 'number' && op.amount > 0 ? Number(op.amount) : existing.amount;
+          const nextQty =
+            typeof op.unitQuantity === 'number' && Number.isFinite(op.unitQuantity) && op.unitQuantity > 0
+              ? op.unitQuantity
+              : existing.quantity;
+          const nextUnit = op.unit !== undefined ? op.unit.trim() : existing.unit || '';
+          const nextPriceMode: PriceMode = op.priceMode ?? existing.price_mode ?? 'total';
+          const nextUnitPricePaise =
+            nextPriceMode === 'total'
+              ? null
+              : typeof op.unitPricePaise === 'number' && op.unitPricePaise > 0
+              ? Math.round(op.unitPricePaise)
+              : typeof op.unitPrice === 'number' && Number.isFinite(op.unitPrice) && op.unitPrice > 0
+              ? Math.round(op.unitPrice * 100)
+              : existing.unit_price_paise;
+          const nextUnitPrice = nextUnitPricePaise ? Number((nextUnitPricePaise / 100).toFixed(2)) : null;
           const nextPaise =
-            typeof op.amountPaise === 'number' && op.amountPaise > 0
+            nextPriceMode === 'unit' && nextUnitPricePaise && nextQty
+              ? Math.round(nextQty * nextUnitPricePaise)
+              : typeof op.amountPaise === 'number' && op.amountPaise > 0
               ? op.amountPaise
-              : Math.round(nextAmount * 100);
+              : typeof op.amount === 'number' && op.amount > 0
+              ? Math.round(Number(op.amount) * 100)
+              : existing.amount_paise ?? Math.round(existing.amount * 100);
+          const nextAmount = Number((nextPaise / 100).toFixed(2));
           const nextCurrency = (op.currency || existing.currency).toUpperCase();
           const nextCat = op.category?.trim() || existing.category;
           const nextDate = validateAndNormalizeDate(op.date, existing.date);
           db.prepare(
-            `UPDATE expenses SET item = ?, canonical_item = ?, amount = ?, amount_paise = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
-          ).run(nextItem, nextCanon, nextAmount, nextPaise, nextCurrency, nextCat, nextDate, now, id);
+            `UPDATE expenses SET item = ?, canonical_item = ?, amount = ?, amount_paise = ?, unit_price = ?, unit_price_paise = ?, price_mode = ?, quantity = ?, unit = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
+          ).run(
+            nextItem,
+            nextCanon,
+            nextAmount,
+            nextPaise,
+            nextUnitPrice,
+            nextUnitPricePaise,
+            nextPriceMode,
+            nextQty,
+            nextUnit,
+            nextCurrency,
+            nextCat,
+            nextDate,
+            now,
+            id
+          );
           checkAndRecordIdempotency(idx, 'expenses', id);
-          const summary = `Updated: ${nextItem} (${nextCurrency} ${nextAmount.toFixed(2)})`;
+          const summary = `Updated: ${nextItem} (${formatCurrencyForSummary(nextCurrency)} ${nextAmount.toFixed(2)})`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
              VALUES (?, 'expense_update', 'expenses', ?, ?, ?)`
@@ -673,6 +768,10 @@ function executeOperationsInTx(params: {
               currency: nextCurrency,
               category: nextCat,
               date: nextDate,
+              unitQuantity: nextQty,
+              unit: nextUnit || undefined,
+              unitPrice: nextUnitPrice,
+              priceMode: nextPriceMode,
             },
           });
         }
@@ -1053,7 +1152,7 @@ function executeOperationsInTx(params: {
             actionType: 'money_lent_add',
             targetSection: 'money_lent',
             recordId: duplicateLent.id,
-            summary: `${duplicateLent.person} (${duplicateLent.currency} ${Number(duplicateLent.amount).toFixed(2)})`,
+            summary: `${duplicateLent.person} (${formatCurrencyForSummary(duplicateLent.currency)} ${Number(duplicateLent.amount).toFixed(2)})`,
             editableFields: {
               person: duplicateLent.person,
               amount: Number(duplicateLent.amount),
@@ -1083,7 +1182,7 @@ function executeOperationsInTx(params: {
           );
         const recordId = Number(info.lastInsertRowid);
         checkAndRecordIdempotency(idx, 'money_lent', recordId);
-        const summary = `${op.person.trim()} (${currency} ${Number(op.amount).toFixed(2)})`;
+        const summary = `${op.person.trim()} (${formatCurrencyForSummary(currency)} ${Number(op.amount).toFixed(2)})`;
         db.prepare(
           `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
            VALUES (?, 'money_lent_add', 'money_lent', ?, ?, ?)`
@@ -1120,7 +1219,7 @@ function executeOperationsInTx(params: {
           db.prepare(
             `UPDATE money_lent SET person = ?, amount = ?, amount_paise = ?, currency = ?, date = ?, updated_at = ? WHERE id = ?`
           ).run(nextPerson, nextAmount, nextAmountPaise, nextCurrency, nextDate, now, id);
-          const summary = `Updated: ${nextPerson} (${nextCurrency} ${nextAmount.toFixed(2)})`;
+          const summary = `Updated: ${nextPerson} (${formatCurrencyForSummary(nextCurrency)} ${nextAmount.toFixed(2)})`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
              VALUES (?, 'money_lent_update', 'money_lent', ?, ?, ?)`
@@ -1180,7 +1279,7 @@ function executeOperationsInTx(params: {
             now,
             match.id
           );
-          const summary = `Settled: ${match.person} (${match.currency} ${Number(match.amount).toFixed(2)})`;
+          const summary = `Settled: ${match.person} (${formatCurrencyForSummary(match.currency)} ${Number(match.amount).toFixed(2)})`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
              VALUES (?, 'money_lent_repaid', 'money_lent', ?, ?, ?)`
@@ -1745,7 +1844,10 @@ function getPendingClarificationForConversation(
     .prepare(
       `SELECT intent_type, entities_json
        FROM recognized_intents
-       WHERE message_id = ? AND intent_type = 'unknown_or_clarify'
+       WHERE message_id = ?
+         AND (intent_type = 'unknown_or_clarify'
+              OR entities_json LIKE '%"price_mode":"missing"%'
+              OR entities_json LIKE '%"price_mode":"ambiguous"%')
        ORDER BY id DESC LIMIT 1`
     )
     .get(lastMsg.id) as { intent_type: string; entities_json: string } | undefined;
@@ -1766,6 +1868,13 @@ function getPendingClarificationForConversation(
 
   try {
     const entities = JSON.parse(intentRow.entities_json || '{}') as Record<string, unknown>;
+    const priceModeVal =
+      entities.price_mode === 'unit' ||
+      entities.price_mode === 'total' ||
+      entities.price_mode === 'ambiguous' ||
+      entities.price_mode === 'missing'
+        ? (entities.price_mode as PendingClarificationHint['priceMode'])
+        : null;
     return {
       intentType: intentRow.intent_type,
       amountPaise: typeof entities.amount_paise === 'number' ? entities.amount_paise : null,
@@ -1775,6 +1884,19 @@ function getPendingClarificationForConversation(
       relativeMinutes:
         typeof entities.relative_minutes === 'number' ? entities.relative_minutes : null,
       title: typeof entities.title === 'string' ? entities.title : null,
+      itemName: typeof entities.item_name === 'string' ? entities.item_name : null,
+      canonicalItem: typeof entities.canonical_item === 'string' ? entities.canonical_item : null,
+      category:
+        typeof entities.category === 'string'
+          ? (entities.category as PendingClarificationHint['category'])
+          : null,
+      quantity: typeof entities.quantity === 'number' ? entities.quantity : null,
+      unit: typeof entities.unit === 'string' ? entities.unit : null,
+      priceMode: priceModeVal,
+      candidateAmountPaise:
+        priceModeVal === 'ambiguous' && typeof entities.unit_price_paise === 'number'
+          ? entities.unit_price_paise
+          : null,
       question: lastMsg.clarification_question,
     };
   } catch {
@@ -1807,8 +1929,8 @@ function tryDeterministicWorkspaceQuery(
     const replyText =
       rows.length === 0
         ? 'No pending money lent records right now.'
-        : `Pending money lent totals ${defaultCurrency} ${total.toFixed(2)}: ${rows
-            .map((r) => `${r.person} (${r.currency} ${Number(r.amount).toFixed(0)})`)
+        : `Pending money lent totals ${formatCurrencyForSummary(defaultCurrency)} ${total.toFixed(2)}: ${rows
+            .map((r) => `${r.person} (${formatCurrencyForSummary(r.currency)} ${Number(r.amount).toFixed(0)})`)
             .join(', ')}.`;
     return {
       ruleLabel: 'query_money_lent',
@@ -1919,7 +2041,7 @@ function tryDeterministicWorkspaceQuery(
     const replyText =
       row.cnt === 0
         ? 'No expenses recorded yet.'
-        : `Total recorded expenses across ${row.cnt} entries: ${defaultCurrency} ${Number(row.total).toFixed(2)}.`;
+        : `Total recorded expenses across ${row.cnt} entries: ${formatCurrencyForSummary(defaultCurrency)} ${Number(row.total).toFixed(2)}.`;
     return {
       ruleLabel: 'query_expenses',
       parsed: {
@@ -1997,7 +2119,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
           reasoning: `Marked ${match.person}'s pending lending record as repaid.`,
           needsClarification: false,
           clarificationQuestion: '',
-          replyText: `Marked ${match.person} (${match.currency} ${Number(match.amount).toFixed(2)}) as repaid.`,
+          replyText: `Mark ${match.person} (${formatCurrencyForSummary(match.currency)} ${Number(match.amount).toFixed(2)}) as repaid?`,
           conversationTitle: `Repaid: ${match.person}`,
           operations: [{ type: 'money_lent_repaid', targetId: match.id, person: match.person }],
           v2Output: {
@@ -2092,7 +2214,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
             reasoning: `Updated existing "${recentLentFromConv.label}" money lent record in place to ${newAmount}.`,
             needsClarification: false,
             clarificationQuestion: '',
-            replyText: `Updated ${recentLentFromConv.label} to ${params.defaultCurrency} ${newAmount.toFixed(2)}.`,
+            replyText: `Update ${recentLentFromConv.label} to ${formatCurrencyForSummary(params.defaultCurrency)} ${newAmount.toFixed(2)}?`,
             conversationTitle: `Updated ${recentLentFromConv.label}`,
             operations: [
               {
@@ -2141,7 +2263,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
             reasoning: `Updated existing "${matchedExp.item}" record in place to ${newAmount} without duplicating.`,
             needsClarification: false,
             clarificationQuestion: '',
-            replyText: `Updated ${matchedExp.item} to ${params.defaultCurrency} ${newAmount.toFixed(2)}.`,
+            replyText: `Update ${matchedExp.item} to ${formatCurrencyForSummary(params.defaultCurrency)} ${newAmount.toFixed(2)}?`,
             conversationTitle: `Updated ${matchedExp.item}`,
             operations: [
               {
@@ -2611,7 +2733,7 @@ export async function processAssistantCommand(params: {
       (!hasGeminiKey ||
         (!deterministicPrecheck.needsClarification && deterministicPrecheck.operations.length > 0) ||
         (deterministicPrecheck.needsClarification &&
-          /^(?:v2_unknown_or_clarify|inline_correction|lend_clarify|remind)/i.test(
+          /^(?:v2_unknown_or_clarify|v2_multi_action_segmented|v2_followup_|inline_correction|lend_clarify|remind)/i.test(
             deterministicPrecheck.ruleLabel
           )))
   );
@@ -3122,21 +3244,34 @@ export async function processAssistantCommand(params: {
 
   const persistStartedAt = Date.now();
   const safeOperations = sanitizeOperations(parsed.operations, localTodayYmd);
-  const reviewItems = Array.isArray(parsed.reviewItems) ? parsed.reviewItems : [];
+  const prebuiltReviewItems = Array.isArray(parsed.reviewItems) ? parsed.reviewItems : [];
+  const pendingDrafts = operationsToPendingDrafts({
+    operations: safeOperations,
+    existingReviewItems: prebuiltReviewItems,
+    defaultCurrency,
+    todayYmd: localTodayYmd,
+    timezoneOffsetMinutes: activeOffsetMin,
+    v2Actions: parsed.v2Output?.actions,
+    prefixId: `draft-${conversationId || 'new'}-${Date.now()}`,
+  });
   const computedDocStatus: DocumentProcessingStatus | undefined = hasAttachments
     ? parsed.documentStatus ||
       (parsed.documentQuality === 'unreadable'
         ? 'failed'
-        : reviewItems.length > 0
+        : pendingDrafts.length > 0
         ? 'needs_review'
         : 'completed')
     : undefined;
 
-  // Rule 17: Clear actions execute even if another action in the same turn requires clarification
-  const needsClarification = Boolean(parsed.needsClarification || parsed.v2Output?.needs_clarification);
+  // Rule 17: Keep valid items alongside any uncertain item that needs clarification
+  const hasFlaggedPending = pendingDrafts.some((d) => d.needsClarification);
+  const needsClarification = Boolean(
+    parsed.needsClarification || parsed.v2Output?.needs_clarification || hasFlaggedPending
+  );
   const clarificationQuestion = needsClarification
     ? parsed.clarificationQuestion ||
       parsed.v2Output?.clarification_question ||
+      pendingDrafts.find((d) => d.needsClarification)?.reason ||
       parsed.replyText ||
       'Could you please clarify?'
     : null;
@@ -3188,32 +3323,22 @@ export async function processAssistantCommand(params: {
     );
   const assistantMessageId = Number(assistantMsgInfo.lastInsertRowid);
 
-  let executedActions: ExecutedActionRecord[] = [];
-  if (safeOperations.length > 0) {
-    executedActions = executeOperationsInTx({
-      operations: safeOperations,
-      conversationId,
-      assistantMessageId,
-      source: params.source,
-      defaultCurrency,
-      timezone: activeTimezone,
-      timezoneOffsetMinutes: activeOffsetMin,
-      rawInputText: finalUserTranscript,
-      idempotencyPrefix: cleanIdempotencyKey
-        ? `idem:${cleanIdempotencyKey}`
-        : `msg:${conversationId}:${assistantMessageId}`,
-    });
+  // Strict confirmation-before-save: NEVER write expenses, groceries, reminders, money_lent, or thoughts before explicit user confirmation.
+  const executedActions: ExecutedActionRecord[] = [];
+  const reviewStatus: PendingReviewStatus | null =
+    pendingDrafts.length > 0 ? 'pending' : null;
 
-    for (const act of executedActions) {
+  if (pendingDrafts.length > 0) {
+    for (const draft of pendingDrafts) {
       processSteps.push({
-        content: `Confirmed saved (${act.targetSection.replace('_', ' ')}): ${act.summary}`,
+        content: `Prepared preview (${draft.targetSection.replace('_', ' ')}): ${draft.label || 'Needs details'}`,
         status: 'completed',
       });
     }
   } else if (!useFastMathPath) {
     processSteps.push({
       content: needsClarification
-        ? 'Requested clarification before saving'
+        ? 'Requested clarification before preparing action'
         : deterministicCalc.mathSteps.length > 0 && deterministicCalc.mathEquation
         ? `Calculated ${deterministicCalc.mathEquation}`
         : 'Prepared direct conversational response',
@@ -3221,7 +3346,7 @@ export async function processAssistantCommand(params: {
     });
   }
 
-  // Persist structured v2 intent tracking & integer-paise calculation entries
+  // Persist structured v2 intent tracking & pure math steps (do NOT log is_expense=1 before user confirmation)
   const recordIntentAndCalcTx = db.transaction(() => {
     const v2ActionsToPersist = parsed.v2Output?.actions || [];
     if (v2ActionsToPersist.length > 0) {
@@ -3236,20 +3361,6 @@ export async function processAssistantCommand(params: {
           act.intent,
           JSON.stringify(act.entities),
           act.confidence ?? 1.0,
-          now
-        );
-      }
-    } else if (executedActions.length > 0) {
-      const insertIntent = db.prepare(
-        `INSERT INTO recognized_intents (conversation_id, message_id, intent_type, entities_json, confidence, created_at)
-         VALUES (?, ?, ?, ?, 1.0, ?)`
-      );
-      for (const act of executedActions) {
-        insertIntent.run(
-          conversationId,
-          assistantMessageId,
-          act.actionType,
-          JSON.stringify(act.editableFields),
           now
         );
       }
@@ -3268,10 +3379,7 @@ export async function processAssistantCommand(params: {
       );
     }
 
-    if (
-      !needsClarification &&
-      (deterministicCalc.mathSteps.length > 0 || deterministicCalc.items.length > 0)
-    ) {
+    if (!needsClarification && deterministicCalc.mathSteps.length > 0) {
       const insertCalc = db.prepare(
         `INSERT INTO calculation_entries (conversation_id, message_id, label, operator, amount_paise, is_expense, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -3287,62 +3395,54 @@ export async function processAssistantCommand(params: {
           now
         );
       }
-      for (const item of deterministicCalc.items) {
-        insertCalc.run(
-          conversationId,
-          assistantMessageId,
-          item.label,
-          '+',
-          item.amountPaise,
-          item.kind === 'expense' ? 1 : 0,
-          now
-        );
-      }
     }
   });
   recordIntentAndCalcTx();
 
-  const rawReplyText =
-    hasAttachments &&
-    executedActions.length === 0 &&
-    parsed.replyText &&
-    parsed.replyText.trim()
-      ? parsed.replyText.trim()
-      : buildConfirmedReplyText({
-          executedActions,
-          defaultCurrency,
-          geminiReply: parsed.replyText,
-          language: activeLanguage,
-          mathEquation:
-            fastMathEquationOverride ||
-            (deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null),
-          needsClarification,
-          clarificationQuestion,
-          rawUserText: finalUserTranscript,
-          allowGreeting: isPureOpeningGreeting,
-        });
-  const replyText =
-    reviewItems.length > 0 && executedActions.length === 0 && !rawReplyText.toLowerCase().includes('review')
-      ? sanitizeUserFacingText(
-          `${rawReplyText} Please review and confirm the ${reviewItems.length} flagged item(s) below before saving.`
-        )
-      : sanitizeUserFacingText(rawReplyText);
+  let replyText = '';
+  if (pendingDrafts.length > 0) {
+    replyText = sanitizeUserFacingText(
+      buildPendingPreviewReplyText(pendingDrafts, {
+        clarificationQuestion,
+        defaultCurrency,
+        timezoneOffsetMinutes: activeOffsetMin,
+      })
+    );
+  } else {
+    const rawReplyText =
+      hasAttachments && parsed.replyText && parsed.replyText.trim()
+        ? parsed.replyText.trim()
+        : buildConfirmedReplyText({
+            executedActions: [],
+            defaultCurrency,
+            geminiReply: parsed.replyText,
+            language: activeLanguage,
+            mathEquation:
+              fastMathEquationOverride ||
+              (deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null),
+            needsClarification,
+            clarificationQuestion,
+            rawUserText: finalUserTranscript,
+            allowGreeting: isPureOpeningGreeting,
+          });
+    replyText = sanitizeUserFacingText(rawReplyText);
+  }
 
   const thinkingMs = Math.max(15, Date.now() - startedAt);
   const actionPersistenceMs = Math.max(1, Date.now() - persistStartedAt);
-  const actionBreakdown =
-    executedActions.length > 0
-      ? executedActions
-          .map((a) => `${a.targetSection.replace('_', ' ')}: ${a.summary}`)
+  const pendingBreakdown =
+    pendingDrafts.length > 0
+      ? pendingDrafts
+          .map((d) => `${d.targetSection.replace('_', ' ')}: ${d.label || 'Needs details'}`)
           .join('; ')
       : '';
   const rawFinalReasoning =
-    parsed.reasoning && actionBreakdown
-      ? `${parsed.reasoning}\n\nVerified saved: ${actionBreakdown}.`
+    parsed.reasoning && pendingBreakdown
+      ? `${parsed.reasoning}\n\nStaged for confirmation: ${pendingBreakdown}.`
       : parsed.reasoning ||
-        (actionBreakdown
-          ? `Identified and verified ${executedActions.length} update(s): ${actionBreakdown}.`
-          : `Answered directly using your current ${defaultCurrency} workspace snapshot.`);
+        (pendingBreakdown
+          ? `Prepared ${pendingDrafts.length} pending item(s) for confirmation: ${pendingBreakdown}.`
+          : `Answered directly using your current ${formatCurrencyForSummary(defaultCurrency)} workspace snapshot.`);
   const finalReasoning = sanitizeUserFacingText(rawFinalReasoning);
   const sanitizedSteps = processSteps.map((st) => ({
     ...st,
@@ -3351,17 +3451,17 @@ export async function processAssistantCommand(params: {
 
   db.prepare(
     `UPDATE messages
-     SET raw_text = ?, actions_json = ?, trace_steps_json = ?, reasoning = ?, thinking_ms = ?, needs_clarification = ?, clarification_question = ?, review_items_json = ?, document_status = ?
+     SET raw_text = ?, actions_json = '[]', trace_steps_json = ?, reasoning = ?, thinking_ms = ?, needs_clarification = ?, clarification_question = ?, review_items_json = ?, review_status = ?, document_status = ?
      WHERE id = ?`
   ).run(
     replyText,
-    JSON.stringify(executedActions),
     JSON.stringify(sanitizedSteps),
     finalReasoning,
     thinkingMs,
     needsClarification ? 1 : 0,
     clarificationQuestion,
-    JSON.stringify(reviewItems),
+    JSON.stringify(pendingDrafts),
+    reviewStatus,
     computedDocStatus ?? null,
     assistantMessageId
   );
@@ -3377,64 +3477,15 @@ export async function processAssistantCommand(params: {
         conversationId,
         messageId: assistantMessageId,
         status: computedDocStatus || 'completed',
-        actions: executedActions,
+        actions: [],
       });
     }
   }
 
   appendConversationContextCache(conversationId, [
     { role: 'user', raw_text: finalUserTranscript, actions_json: '[]' },
-    { role: 'assistant', raw_text: replyText, actions_json: JSON.stringify(executedActions) },
+    { role: 'assistant', raw_text: replyText, actions_json: '[]' },
   ]);
-
-  // Stage 9: Learning Memory & Pipeline Audit Logging (never learn uncertain guesses; no raw audio stored)
-  if (learningMemoryHints.length > 0 && executedActions.length > 0) {
-    const matchedIds = learningMemoryHints
-      .filter((m) => executedActions.some((a) => a.targetSection === m.target_section))
-      .map((m) => m.id);
-    bumpLearningMemoryUsage(matchedIds, activeUserKey);
-  }
-
-  if (executedActions.length > 0) {
-    const v2Acts = parsed.v2Output?.actions || [];
-    for (let i = 0; i < executedActions.length; i++) {
-      const act = executedActions[i];
-      const matchedV2 = v2Acts[i] || v2Acts.find((v) => !v.needs_clarification);
-      const confidence = matchedV2?.confidence ?? 0.92;
-      const phraseText = (matchedV2?.source_span || finalUserTranscript).trim();
-      const shorthand =
-        (act.editableFields.item || act.editableFields.person || act.editableFields.title || '')
-          .trim()
-          .toLowerCase();
-
-      // Only persist clean confirmed vocabulary/patterns; never pollute learning_memory with bare contextual corrections
-      const isBareCorrectionPhrase =
-        act.actionType.endsWith('_update') &&
-        /\b(?:actually|nahi|nai|instead|not)\b/i.test(phraseText) &&
-        (!shorthand || !phraseText.toLowerCase().includes(shorthand));
-
-      if (!isBareCorrectionPhrase && confidence >= 0.8) {
-        recordConfirmedLearningMemory({
-          userKey: activeUserKey,
-          originalPhrase: phraseText,
-          normalizedMeaning: act.summary,
-          detectedIntent: matchedV2?.intent || act.actionType,
-          extractedEntities: {
-            ...act.editableFields,
-            actionType: act.actionType,
-          },
-          userShorthand: shorthand,
-          languagePreference: activeLanguage,
-          confirmedAction: act.summary,
-          targetSection: act.targetSection,
-          category: act.editableFields.category || '',
-          confidenceScore: confidence,
-          isUserCorrection: false,
-          isConfirmed: true,
-        });
-      }
-    }
-  }
 
   const timings = {
     transcriptionMs,
@@ -3466,11 +3517,11 @@ export async function processAssistantCommand(params: {
     })),
     extractedEntities: (parsed.v2Output?.actions || []).map((a) => a.entities),
     validationErrors: allValidationErrors,
-    executionResults: executedActions.map((a) => ({
-      actionType: a.actionType,
-      targetSection: a.targetSection,
-      recordId: a.recordId,
-      summary: a.summary,
+    executionResults: pendingDrafts.map((d) => ({
+      status: 'pending_confirmation',
+      actionType: d.actionType,
+      targetSection: d.targetSection,
+      label: d.label,
     })),
     memoryHitsCount: learningMemoryHints.length,
     modelUsed,
@@ -3482,7 +3533,7 @@ export async function processAssistantCommand(params: {
     model: modelUsed,
     memoryHits: learningMemoryHints.length,
     ...timings,
-    actionCount: executedActions.length,
+    pendingCount: pendingDrafts.length,
   });
 
   const responsePayload: ProcessCommandResponse = {
@@ -3501,7 +3552,8 @@ export async function processAssistantCommand(params: {
     thinkingMs,
     timings,
     documentStatus: computedDocStatus,
-    reviewItems: reviewItems.length > 0 ? reviewItems : undefined,
+    reviewItems: pendingDrafts.length > 0 ? pendingDrafts : undefined,
+    reviewStatus,
   };
 
   if (cleanIdempotencyKey) {
@@ -3514,23 +3566,951 @@ export async function processAssistantCommand(params: {
   return responsePayload;
 }
 
-export function confirmReviewedDocumentActions(params: {
+function operationsToPendingDrafts(params: {
+  operations: ParsedOperation[];
+  existingReviewItems?: ReviewActionDraft[];
+  defaultCurrency: string;
+  todayYmd: string;
+  timezoneOffsetMinutes: number;
+  v2Actions?: SunioV2ParserOutput['actions'];
+  prefixId: string;
+}): ReviewActionDraft[] {
+  const drafts: ReviewActionDraft[] = [];
+  const defaultCur = (params.defaultCurrency || 'INR').toUpperCase();
+
+  for (let i = 0; i < params.operations.length; i++) {
+    const op = params.operations[i];
+    const id = `${params.prefixId}-${i}`;
+
+    if (op.type === 'expense_add') {
+      drafts.push({
+        id,
+        actionType: 'expense_add',
+        targetSection: 'expenses',
+        label: (op.item || '').trim(),
+        amount: op.amount ?? null,
+        unitQuantity: op.unitQuantity ?? null,
+        unit: op.unit ?? null,
+        unitPrice: op.unitPrice ?? null,
+        priceMode: op.priceMode ?? (op.unitPrice ? 'unit' : 'total'),
+        currency: (op.currency || defaultCur).toUpperCase(),
+        category: op.category?.trim() || 'Other',
+        date: validateAndNormalizeDate(op.date, params.todayYmd),
+        content: op.notes?.trim() || null,
+        confidence: 0.95,
+      });
+    } else if (op.type === 'expense_update') {
+      drafts.push({
+        id,
+        actionType: 'expense_update',
+        targetSection: 'expenses',
+        label: (op.item || op.matchQuery || 'Expense').trim(),
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.item ?? null,
+        amount: op.amount ?? null,
+        unitQuantity: op.unitQuantity ?? null,
+        unit: op.unit ?? null,
+        unitPrice: op.unitPrice ?? null,
+        priceMode: op.priceMode ?? undefined,
+        currency: (op.currency || defaultCur).toUpperCase(),
+        category: op.category?.trim() || undefined,
+        date: op.date ? validateAndNormalizeDate(op.date, params.todayYmd) : null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'expense_delete') {
+      drafts.push({
+        id,
+        actionType: 'expense_delete',
+        targetSection: 'expenses',
+        label: (op.item || op.matchQuery || 'Expense').trim(),
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.item ?? null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'reminder_add') {
+      drafts.push({
+        id,
+        actionType: 'reminder_add',
+        targetSection: 'reminders',
+        label: (op.title || '').trim(),
+        dueAt: op.due_at || null,
+        isAllDay: Boolean(op.isAllDay),
+        confidence: 0.95,
+      });
+    } else if (op.type === 'reminder_update') {
+      drafts.push({
+        id,
+        actionType: 'reminder_update',
+        targetSection: 'reminders',
+        label: (op.title || op.matchQuery || 'Reminder').trim(),
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.title ?? null,
+        dueAt: op.due_at || null,
+        isAllDay: op.isAllDay,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'reminder_delete' || op.type === 'reminder_complete') {
+      drafts.push({
+        id,
+        actionType: op.type,
+        targetSection: 'reminders',
+        label: (op.title || op.matchQuery || 'Reminder').trim(),
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.title ?? null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'grocery_add') {
+      drafts.push({
+        id,
+        actionType: 'grocery_add',
+        targetSection: 'grocery',
+        label: (op.item || '').trim(),
+        quantity: op.quantity?.trim() || '',
+        category: op.category?.trim() || 'Groceries',
+        date: op.needed_date ? validateAndNormalizeDate(op.needed_date, params.todayYmd) : null,
+        confidence: 0.95,
+      });
+    } else if (op.type === 'grocery_update') {
+      drafts.push({
+        id,
+        actionType: 'grocery_update',
+        targetSection: 'grocery',
+        label: (op.item || op.matchQuery || 'Grocery item').trim(),
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.item ?? null,
+        quantity: op.quantity?.trim() ?? '',
+        date: op.needed_date ?? null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'grocery_remove' || op.type === 'grocery_complete') {
+      drafts.push({
+        id,
+        actionType: op.type,
+        targetSection: 'grocery',
+        label: (op.item || op.matchQuery || 'Grocery item').trim(),
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.item ?? null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'money_lent_add') {
+      drafts.push({
+        id,
+        actionType: 'money_lent_add',
+        targetSection: 'money_lent',
+        label: (op.person || '').trim(),
+        person: (op.person || '').trim(),
+        amount: op.amount ?? null,
+        currency: (op.currency || defaultCur).toUpperCase(),
+        date: validateAndNormalizeDate(op.date, params.todayYmd),
+        content: op.notes?.trim() || null,
+        confidence: 0.95,
+      });
+    } else if (op.type === 'money_lent_update') {
+      drafts.push({
+        id,
+        actionType: 'money_lent_update',
+        targetSection: 'money_lent',
+        label: (op.person || op.matchQuery || 'Money Lent').trim(),
+        person: (op.person || op.matchQuery || '').trim() || undefined,
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.person ?? null,
+        amount: op.amount ?? null,
+        currency: (op.currency || defaultCur).toUpperCase(),
+        date: op.date ? validateAndNormalizeDate(op.date, params.todayYmd) : null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'money_lent_repaid' || op.type === 'money_lent_delete') {
+      drafts.push({
+        id,
+        actionType: op.type,
+        targetSection: 'money_lent',
+        label: (op.person || op.matchQuery || 'Money Lent').trim(),
+        person: (op.person || op.matchQuery || '').trim() || undefined,
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.person ?? null,
+        confidence: 0.92,
+      });
+    } else if (op.type === 'thought_add') {
+      drafts.push({
+        id,
+        actionType: 'thought_add',
+        targetSection: 'thoughts',
+        label: (op.content || '').trim(),
+        content: (op.content || '').trim(),
+        topic: op.topic?.trim() || 'General',
+        confidence: 0.95,
+      });
+    } else if (op.type === 'thought_update' || op.type === 'thought_delete') {
+      drafts.push({
+        id,
+        actionType: op.type,
+        targetSection: 'thoughts',
+        label: (op.content || op.matchQuery || 'Thought').trim(),
+        content: op.content?.trim() || null,
+        topic: op.topic?.trim() || undefined,
+        targetId: op.targetId ?? null,
+        matchQuery: op.matchQuery ?? op.content ?? null,
+        confidence: 0.92,
+      });
+    }
+  }
+
+  // Merge existing review items (e.g. from document extraction or incomplete items) without duplicating
+  if (params.existingReviewItems && params.existingReviewItems.length > 0) {
+    for (const item of params.existingReviewItems) {
+      const dup = drafts.some(
+        (d) =>
+          d.actionType === item.actionType &&
+          d.label.toLowerCase() === (item.label || '').trim().toLowerCase() &&
+          (d.amount ?? null) === (item.amount ?? null)
+      );
+      if (!dup) {
+        drafts.push({
+          ...item,
+          id: item.id || `${params.prefixId}-r-${drafts.length}`,
+        });
+      }
+    }
+  }
+
+  // Also capture partial/incomplete deterministic v2 clarify actions if not already represented
+  if (params.v2Actions && params.v2Actions.length > 0) {
+    for (let i = 0; i < params.v2Actions.length; i++) {
+      const act = params.v2Actions[i];
+      if (!act.needs_clarification) continue;
+      const e = act.entities || {};
+      const hasPartialEntity = Boolean(
+        e.item_name || e.title || e.person || e.due_at_local || typeof e.amount_paise === 'number'
+      );
+      if (!hasPartialEntity) continue;
+
+      const labelGuess = (e.title || e.item_name || e.person || '').trim();
+      const alreadyPresent = drafts.some(
+        (d) =>
+          (labelGuess && d.label.toLowerCase() === labelGuess.toLowerCase()) ||
+          (d.needsClarification && d.reason === act.clarification_question)
+      );
+      if (alreadyPresent) continue;
+
+      const amt = typeof e.amount_paise === 'number' ? Number((e.amount_paise / 100).toFixed(2)) : null;
+      if (e.due_at_local || /\b(?:remind|reminder|yaad)\b/i.test(act.source_span || '')) {
+        drafts.push({
+          id: `${params.prefixId}-c-${i}`,
+          actionType: 'reminder_add',
+          targetSection: 'reminders',
+          label: e.title || '',
+          dueAt: e.due_at_local || null,
+          confidence: act.confidence ?? 0.65,
+          reason: act.clarification_question || 'Please add reminder title/time before saving.',
+          needsClarification: true,
+          missingFields: [!e.title ? 'title' : '', !e.due_at_local ? 'due_at' : ''].filter(Boolean),
+        });
+      } else if (e.person && /\b(?:lent|udhaar|udhar|diye|diya)\b/i.test(act.source_span || '')) {
+        drafts.push({
+          id: `${params.prefixId}-c-${i}`,
+          actionType: 'money_lent_add',
+          targetSection: 'money_lent',
+          label: e.person,
+          person: e.person,
+          amount: amt,
+          currency: (e.currency || defaultCur).toUpperCase(),
+          date: params.todayYmd,
+          confidence: act.confidence ?? 0.65,
+          reason: act.clarification_question || 'Please enter the amount lent before saving.',
+          needsClarification: true,
+          missingFields: amt && amt > 0 ? [] : ['amount'],
+        });
+      } else if (e.item_name || (amt && amt > 0) || e.price_mode === 'missing' || e.price_mode === 'ambiguous') {
+        const mode: PriceMode = e.price_mode ?? (amt ? 'total' : 'missing');
+        const unitPriceVal =
+          mode === 'unit' && typeof e.unit_price_paise === 'number' && e.unit_price_paise > 0
+            ? Number((e.unit_price_paise / 100).toFixed(2))
+            : null;
+        const candidateAmtVal =
+          mode === 'ambiguous' && typeof e.unit_price_paise === 'number' && e.unit_price_paise > 0
+            ? Number((e.unit_price_paise / 100).toFixed(2))
+            : null;
+        drafts.push({
+          id: `${params.prefixId}-c-${i}`,
+          actionType: 'expense_add',
+          targetSection: 'expenses',
+          label: e.item_name || '',
+          amount: amt,
+          unitQuantity: typeof e.quantity === 'number' ? e.quantity : null,
+          unit: e.unit ?? null,
+          unitPrice: unitPriceVal,
+          priceMode: mode,
+          candidateAmount: candidateAmtVal,
+          currency: (e.currency || defaultCur).toUpperCase(),
+          category: e.category || 'Other',
+          date: params.todayYmd,
+          confidence: act.confidence ?? 0.65,
+          reason: act.clarification_question || 'Please complete missing details before saving.',
+          needsClarification: true,
+          missingFields: [
+            !e.item_name ? 'item_name' : '',
+            mode === 'ambiguous' ? 'price_mode' : !amt || amt <= 0 ? 'amount' : '',
+          ].filter(Boolean),
+        });
+      }
+    }
+  }
+
+  return drafts;
+}
+
+function buildPendingPreviewReplyText(
+  drafts: ReviewActionDraft[],
+  opts?: {
+    clarificationQuestion?: string | null;
+    defaultCurrency?: string;
+    timezoneOffsetMinutes?: number;
+  }
+): string {
+  const flaggedCount = drafts.filter((d) => d.needsClarification).length;
+  const readyCount = drafts.length - flaggedCount;
+  const baseLine =
+    readyCount > 0 && flaggedCount > 0
+      ? `I understood ${readyCount} ${readyCount === 1 ? 'item' : 'items'} and flagged ${flaggedCount} needing details. Review, edit, or confirm below before saving.`
+      : flaggedCount > 0
+      ? 'I found items that need missing details. Edit and complete them below before saving.'
+      : `I understood ${drafts.length} ${drafts.length === 1 ? 'action' : 'actions'}. Review and tap Confirm when ready.`;
+
+  if (opts?.clarificationQuestion && flaggedCount > 0) {
+    return `${baseLine} ${opts.clarificationQuestion}`;
+  }
+  return baseLine;
+}
+
+function formatDueAtForSpeech(dueIso?: string | null, offsetMinutes = 0): string {
+  if (!dueIso) return '';
+  const ms = Date.parse(dueIso);
+  if (Number.isNaN(ms)) return dueIso;
+  const local = new Date(ms - offsetMinutes * 60 * 1000);
+  return local.toISOString().slice(0, 16).replace('T', ' ');
+}
+
+function buildPendingSpeechPrompt(
+  drafts: ReviewActionDraft[],
+  offsetMinutes = 0,
+  clarificationQuestion?: string | null
+): string {
+  if (drafts.length === 0) {
+    return clarificationQuestion || 'Could you please clarify what you want me to track?';
+  }
+  const parts = drafts.slice(0, 5).map((d) => {
+    const sym = formatCurrencySymbolForPreview(d.currency);
+    if (d.targetSection === 'expenses') {
+      const unitInfo =
+        d.priceMode === 'unit' && d.unitQuantity && d.unitPrice
+          ? ` (${d.unitQuantity} × ${sym}${d.unitPrice} = ${sym}${d.amount})`
+          : d.unitQuantity && d.unit
+          ? ` (${d.unitQuantity} ${d.unit})`
+          : '';
+      const amtStr =
+        d.priceMode === 'unit' && d.unitQuantity && d.unitPrice
+          ? unitInfo
+          : typeof d.amount === 'number' && d.amount > 0
+          ? `${unitInfo} ${sym}${d.amount}`
+          : d.priceMode === 'ambiguous'
+          ? ' (total or each needed)'
+          : ' (amount needed)';
+      return `Expense: ${d.label || 'item'}${amtStr}`;
+    }
+    if (d.targetSection === 'money_lent') {
+      const amtStr = typeof d.amount === 'number' && d.amount > 0 ? ` ${sym}${d.amount}` : ' (amount needed)';
+      return `Money lent: ${d.label || d.person || 'person'}${amtStr}`;
+    }
+    if (d.targetSection === 'grocery') {
+      return `Grocery: ${d.label}${d.quantity ? ` (${d.quantity})` : ''}`;
+    }
+    if (d.targetSection === 'reminders') {
+      const when = d.dueAt ? ` at ${formatDueAtForSpeech(d.dueAt, offsetMinutes)}` : '';
+      return `Reminder: ${d.label || 'untitled'}${when}`;
+    }
+    return `Thought: ${d.label}`;
+  });
+  const suffix =
+    drafts.some((d) => d.needsClarification) && clarificationQuestion
+      ? ` ${clarificationQuestion}`
+      : '';
+  return `I understood: ${parts.join(', ')}. Nothing is saved yet — please tap Confirm, Edit, or Discard in the app.${suffix}`;
+}
+
+function validateAndSanitizePendingDraft(
+  draft: ReviewActionDraft,
+  defaultCurrency: string,
+  todayYmd: string,
+  timezoneOffsetMinutes: number
+): { sanitized: ReviewActionDraft; op?: ParsedOperation; error?: string } {
+  const cleanLabel = (draft.label || draft.person || draft.content || '').trim();
+  const missing: string[] = [];
+
+  if (draft.actionType === 'expense_add') {
+    const unitQty =
+      typeof draft.unitQuantity === 'number' && Number.isFinite(draft.unitQuantity) && draft.unitQuantity > 0
+        ? draft.unitQuantity
+        : null;
+    const unitStr = draft.unit?.trim() || null;
+    const rawUnitPrice =
+      typeof draft.unitPrice === 'number' && Number.isFinite(draft.unitPrice) && draft.unitPrice > 0
+        ? Number(draft.unitPrice.toFixed(2))
+        : null;
+    const priceMode: PriceMode = draft.priceMode ?? (rawUnitPrice ? 'unit' : 'total');
+
+    let computedAmount =
+      typeof draft.amount === 'number' && Number.isFinite(draft.amount) && draft.amount > 0
+        ? Number(draft.amount.toFixed(2))
+        : NaN;
+    let effectiveUnitPrice: number | null = rawUnitPrice;
+
+    if (priceMode === 'unit' && unitQty && rawUnitPrice) {
+      const unitPaise = Math.round(rawUnitPrice * 100);
+      computedAmount = Number((Math.round(unitQty * unitPaise) / 100).toFixed(2));
+    } else if (priceMode === 'total') {
+      effectiveUnitPrice = null;
+    }
+
+    if (!cleanLabel) missing.push('item_name');
+    if (priceMode === 'ambiguous') {
+      missing.push('price_mode');
+    } else if (!Number.isFinite(computedAmount) || computedAmount <= 0) {
+      missing.push('amount');
+    }
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      amount:
+        priceMode === 'ambiguous' || !Number.isFinite(computedAmount) || computedAmount <= 0
+          ? null
+          : Number(computedAmount.toFixed(2)),
+      unitQuantity: unitQty,
+      unit: unitStr,
+      unitPrice: priceMode === 'ambiguous' ? null : effectiveUnitPrice,
+      priceMode,
+      currency: (draft.currency || defaultCurrency).toUpperCase(),
+      category: draft.category?.trim() || 'Other',
+      date: validateAndNormalizeDate(draft.date ?? undefined, todayYmd),
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason:
+        missing.length > 0
+          ? missing.includes('price_mode')
+            ? draft.reason || 'Choose whether this price is the total or per item.'
+            : missing.includes('item_name') && missing.includes('amount')
+            ? 'Please enter an item name and positive amount.'
+            : missing.includes('item_name')
+            ? 'Please enter an item name.'
+            : `Please enter a valid positive amount for "${cleanLabel}".`
+          : undefined,
+    };
+    if (missing.length > 0) {
+      return { sanitized, error: sanitized.reason || 'Missing expense details.' };
+    }
+    const unitPricePaise =
+      priceMode === 'unit' && effectiveUnitPrice ? Math.round(effectiveUnitPrice * 100) : undefined;
+    const amountPaise =
+      priceMode === 'unit' && unitPricePaise && unitQty
+        ? Math.round(unitQty * unitPricePaise)
+        : Math.round(sanitized.amount! * 100);
+    return {
+      sanitized,
+      op: {
+        type: 'expense_add',
+        item: cleanLabel,
+        amount: Number((amountPaise / 100).toFixed(2)),
+        amountPaise,
+        unitPrice: effectiveUnitPrice ?? undefined,
+        unitPricePaise,
+        priceMode,
+        unitQuantity: unitQty ?? undefined,
+        unit: unitStr ?? undefined,
+        currency: sanitized.currency!,
+        category: sanitized.category!,
+        date: sanitized.date!,
+        notes: draft.content?.trim() || undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'expense_update') {
+    const unitQty =
+      typeof draft.unitQuantity === 'number' && Number.isFinite(draft.unitQuantity) && draft.unitQuantity > 0
+        ? draft.unitQuantity
+        : null;
+    const unitStr = draft.unit?.trim() || null;
+    const rawUnitPrice =
+      typeof draft.unitPrice === 'number' && Number.isFinite(draft.unitPrice) && draft.unitPrice > 0
+        ? Number(draft.unitPrice.toFixed(2))
+        : null;
+    const priceMode: PriceMode | undefined = draft.priceMode ?? undefined;
+    let amount = draft.amount !== null && draft.amount !== undefined ? Number(draft.amount) : undefined;
+    if (priceMode === 'unit' && unitQty && rawUnitPrice) {
+      amount = Number((Math.round(unitQty * Math.round(rawUnitPrice * 100)) / 100).toFixed(2));
+    }
+    if (!cleanLabel && !draft.targetId && !draft.matchQuery) missing.push('item_name');
+    if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0)) missing.push('amount');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      amount: amount ?? null,
+      unitQuantity: unitQty,
+      unit: unitStr,
+      unitPrice: priceMode === 'total' ? null : rawUnitPrice,
+      priceMode,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason: missing.length > 0 ? 'Provide a valid item and positive amount.' : undefined,
+    };
+    if (missing.length > 0) return { sanitized, error: sanitized.reason || 'Invalid expense update.' };
+    const unitPricePaise =
+      priceMode !== 'total' && rawUnitPrice ? Math.round(rawUnitPrice * 100) : undefined;
+    return {
+      sanitized,
+      op: {
+        type: 'expense_update',
+        targetId: draft.targetId ?? undefined,
+        matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+        item: cleanLabel || undefined,
+        amount,
+        amountPaise: amount ? Math.round(amount * 100) : undefined,
+        unitPrice: priceMode === 'total' ? undefined : rawUnitPrice ?? undefined,
+        unitPricePaise,
+        priceMode,
+        unitQuantity: unitQty ?? undefined,
+        unit: unitStr ?? undefined,
+        currency: (draft.currency || defaultCurrency).toUpperCase(),
+        category: draft.category?.trim() || undefined,
+        date: draft.date ? validateAndNormalizeDate(draft.date, todayYmd) : undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'expense_delete') {
+    const sanitized: ReviewActionDraft = { ...draft, label: cleanLabel, needsClarification: false, missingFields: [] };
+    if (!cleanLabel && !draft.targetId && !draft.matchQuery) {
+      return { sanitized: { ...sanitized, needsClarification: true }, error: 'Specify which expense to delete.' };
+    }
+    return {
+      sanitized,
+      op: {
+        type: 'expense_delete',
+        targetId: draft.targetId ?? undefined,
+        matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+        item: cleanLabel || undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'grocery_add') {
+    if (!cleanLabel) missing.push('item_name');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      quantity: draft.quantity?.trim() || '',
+      category: draft.category?.trim() || 'Groceries',
+      date: draft.date ? validateAndNormalizeDate(draft.date, todayYmd) : null,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason: missing.length > 0 ? 'Please enter the grocery item name.' : undefined,
+    };
+    if (missing.length > 0) return { sanitized, error: sanitized.reason || 'Missing grocery item.' };
+    return {
+      sanitized,
+      op: {
+        type: 'grocery_add',
+        item: cleanLabel,
+        quantity: sanitized.quantity || '',
+        needed_date: sanitized.date || undefined,
+        category: sanitized.category || 'Groceries',
+      },
+    };
+  }
+
+  if (draft.actionType === 'grocery_update' || draft.actionType === 'grocery_remove' || draft.actionType === 'grocery_complete') {
+    if (!cleanLabel && !draft.targetId && !draft.matchQuery) missing.push('item_name');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason: missing.length > 0 ? 'Please specify the grocery item.' : undefined,
+    };
+    if (missing.length > 0) return { sanitized, error: sanitized.reason || 'Missing grocery item.' };
+    return {
+      sanitized,
+      op:
+        draft.actionType === 'grocery_update'
+          ? {
+              type: 'grocery_update',
+              targetId: draft.targetId ?? undefined,
+              matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+              item: cleanLabel || undefined,
+              quantity: draft.quantity?.trim(),
+              needed_date: draft.date || undefined,
+            }
+          : {
+              type: draft.actionType,
+              targetId: draft.targetId ?? undefined,
+              matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+              item: cleanLabel || undefined,
+            },
+    };
+  }
+
+  if (draft.actionType === 'reminder_add' || draft.actionType === 'reminder_update') {
+    if (!cleanLabel) missing.push('title');
+    let dueIso = '';
+    let isAllDay = Boolean(draft.isAllDay);
+    const rawDate = (draft.dueAt || draft.date || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      isAllDay = true;
+      const utcMs = Date.parse(`${rawDate}T09:00:00.000Z`);
+      dueIso = new Date(utcMs + timezoneOffsetMinutes * 60 * 1000).toISOString();
+    } else if (rawDate && !Number.isNaN(Date.parse(rawDate))) {
+      dueIso = new Date(rawDate).toISOString();
+    } else if (cleanLabel) {
+      const smart = parseSmartReminderTime(rawDate || cleanLabel, timezoneOffsetMinutes);
+      dueIso = smart || new Date(Date.now() + 3600000).toISOString();
+    }
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      dueAt: dueIso || draft.dueAt || null,
+      isAllDay,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason: missing.length > 0 ? 'Please enter what to remind you about.' : undefined,
+    };
+    if (missing.length > 0) return { sanitized, error: sanitized.reason || 'Missing reminder title.' };
+    return {
+      sanitized,
+      op:
+        draft.actionType === 'reminder_update'
+          ? {
+              type: 'reminder_update',
+              targetId: draft.targetId ?? undefined,
+              matchQuery: draft.matchQuery ?? cleanLabel,
+              title: cleanLabel,
+              due_at: dueIso || undefined,
+              isAllDay,
+            }
+          : {
+              type: 'reminder_add',
+              title: cleanLabel,
+              due_at: dueIso,
+              isAllDay,
+            },
+    };
+  }
+
+  if (draft.actionType === 'reminder_complete' || draft.actionType === 'reminder_delete') {
+    if (!cleanLabel && !draft.targetId && !draft.matchQuery) missing.push('title');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+    };
+    if (missing.length > 0) return { sanitized, error: 'Please specify the reminder.' };
+    return {
+      sanitized,
+      op: {
+        type: draft.actionType,
+        targetId: draft.targetId ?? undefined,
+        matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+        title: cleanLabel || undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'money_lent_add') {
+    const amount = Number(draft.amount);
+    if (!cleanLabel) missing.push('person_name');
+    if (!Number.isFinite(amount) || amount <= 0) missing.push('amount');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      person: cleanLabel,
+      amount: Number.isFinite(amount) && amount > 0 ? Number(amount.toFixed(2)) : null,
+      currency: (draft.currency || defaultCurrency).toUpperCase(),
+      date: validateAndNormalizeDate(draft.date ?? undefined, todayYmd),
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason:
+        missing.length > 0
+          ? missing.includes('person_name')
+            ? 'Please enter the person name.'
+            : `Please enter a valid positive amount for "${cleanLabel}".`
+          : undefined,
+    };
+    if (missing.length > 0) return { sanitized, error: sanitized.reason || 'Missing lending details.' };
+    return {
+      sanitized,
+      op: {
+        type: 'money_lent_add',
+        person: cleanLabel,
+        amount: sanitized.amount!,
+        amountPaise: Math.round(sanitized.amount! * 100),
+        currency: sanitized.currency!,
+        date: sanitized.date!,
+        notes: draft.content?.trim() || undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'money_lent_update') {
+    const amount = draft.amount !== null && draft.amount !== undefined ? Number(draft.amount) : undefined;
+    if (!cleanLabel && !draft.targetId && !draft.matchQuery) missing.push('person_name');
+    if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0)) missing.push('amount');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      person: cleanLabel,
+      amount: amount ?? null,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+    };
+    if (missing.length > 0) return { sanitized, error: 'Provide a valid person and positive amount.' };
+    return {
+      sanitized,
+      op: {
+        type: 'money_lent_update',
+        targetId: draft.targetId ?? undefined,
+        matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+        person: cleanLabel || undefined,
+        amount,
+        amountPaise: amount ? Math.round(amount * 100) : undefined,
+        currency: (draft.currency || defaultCurrency).toUpperCase(),
+        date: draft.date ? validateAndNormalizeDate(draft.date, todayYmd) : undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'money_lent_repaid' || draft.actionType === 'money_lent_delete') {
+    if (!cleanLabel && !draft.targetId && !draft.matchQuery) missing.push('person_name');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: cleanLabel,
+      person: cleanLabel,
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+    };
+    if (missing.length > 0) return { sanitized, error: 'Please specify the person.' };
+    return {
+      sanitized,
+      op: {
+        type: draft.actionType,
+        targetId: draft.targetId ?? undefined,
+        matchQuery: draft.matchQuery ?? (cleanLabel || undefined),
+        person: cleanLabel || undefined,
+      },
+    };
+  }
+
+  if (draft.actionType === 'thought_add' || draft.actionType === 'thought_update' || draft.actionType === 'thought_delete') {
+    const textVal = (draft.content || cleanLabel).trim();
+    if (draft.actionType === 'thought_add' && !textVal) missing.push('content');
+    const sanitized: ReviewActionDraft = {
+      ...draft,
+      label: textVal,
+      content: textVal,
+      topic: draft.topic?.trim() || 'General',
+      needsClarification: missing.length > 0,
+      missingFields: missing,
+      reason: missing.length > 0 ? 'Please enter the thought content.' : undefined,
+    };
+    if (missing.length > 0) return { sanitized, error: 'Please enter the thought content.' };
+    return {
+      sanitized,
+      op:
+        draft.actionType === 'thought_add'
+          ? { type: 'thought_add', content: textVal, topic: sanitized.topic || 'General' }
+          : {
+              type: draft.actionType,
+              targetId: draft.targetId ?? undefined,
+              matchQuery: draft.matchQuery ?? (textVal || undefined),
+              content: textVal || undefined,
+              topic: sanitized.topic || undefined,
+            },
+    };
+  }
+
+  return {
+    sanitized: draft,
+    error: `Unsupported pending action type: ${String(draft.actionType)}`,
+  };
+}
+
+export function updatePendingDraftActions(params: {
   messageId: number;
-  approvedItems: ReviewActionDraft[];
-  language?: AppLanguage;
+  items: ReviewActionDraft[];
   timezone?: string;
   timezoneOffsetMinutes?: number;
 }): {
   ok: boolean;
   conversationId: number;
   assistantMessageId: number;
-  actions: ExecutedActionRecord[];
+  reviewItems: ReviewActionDraft[];
   replyText: string;
-  documentStatus: DocumentProcessingStatus;
+  needsClarification: boolean;
 } {
   const msg = db
     .prepare(
-      `SELECT id, conversation_id, source, raw_text, actions_json, transcript_language
+      `SELECT id, conversation_id, review_status FROM messages WHERE id = ? AND role = 'assistant'`
+    )
+    .get(params.messageId) as
+    | { id: number; conversation_id: number; review_status: PendingReviewStatus | null }
+    | undefined;
+
+  if (!msg) {
+    throw new Error('Pending action message was not found.');
+  }
+  if (msg.review_status === 'confirmed') {
+    throw new Error('This action has already been confirmed and saved.');
+  }
+  if (msg.review_status === 'discarded') {
+    throw new Error('This pending action was discarded and cannot be edited.');
+  }
+
+  const profile = getProfile();
+  const defaultCurrency = profile.currency || 'INR';
+  const tzCtx = resolveTimezoneContext({
+    requestedTimezone: params.timezone,
+    requestedOffsetMinutes: params.timezoneOffsetMinutes,
+    profileTimezone: profile.timezone,
+  });
+
+  const sanitizedItems = params.items.map(
+    (item) =>
+      validateAndSanitizePendingDraft(
+        item,
+        defaultCurrency,
+        tzCtx.todayYmd,
+        tzCtx.timezoneOffsetMinutes
+      ).sanitized
+  );
+
+  const hasClarification = sanitizedItems.some((it) => it.needsClarification);
+  const firstClarifyReason = sanitizedItems.find((it) => it.needsClarification)?.reason || null;
+  const replyText =
+    sanitizedItems.length > 0
+      ? buildPendingPreviewReplyText(sanitizedItems, {
+          clarificationQuestion: firstClarifyReason,
+          defaultCurrency,
+          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+        })
+      : 'All pending items were removed. Tap Discard or send a new message.';
+
+  db.prepare(
+    `UPDATE messages
+     SET review_items_json = ?, raw_text = ?, needs_clarification = ?, clarification_question = ?
+     WHERE id = ?`
+  ).run(
+    JSON.stringify(sanitizedItems),
+    replyText,
+    hasClarification ? 1 : 0,
+    firstClarifyReason,
+    msg.id
+  );
+
+  invalidateConversationContextCache(msg.conversation_id);
+
+  return {
+    ok: true,
+    conversationId: msg.conversation_id,
+    assistantMessageId: msg.id,
+    reviewItems: sanitizedItems,
+    replyText,
+    needsClarification: hasClarification,
+  };
+}
+
+export function discardPendingDraftActions(params: {
+  messageId: number;
+}): {
+  ok: boolean;
+  conversationId: number;
+  assistantMessageId: number;
+  reviewStatus: PendingReviewStatus;
+  replyText: string;
+} {
+  const msg = db
+    .prepare(
+      `SELECT id, conversation_id, review_status FROM messages WHERE id = ? AND role = 'assistant'`
+    )
+    .get(params.messageId) as
+    | { id: number; conversation_id: number; review_status: PendingReviewStatus | null }
+    | undefined;
+
+  if (!msg) {
+    throw new Error('Pending action message was not found.');
+  }
+  if (msg.review_status === 'confirmed') {
+    throw new Error('Already confirmed items cannot be discarded.');
+  }
+
+  const replyText = 'Discarded pending changes — nothing was saved.';
+  db.prepare(
+    `UPDATE messages
+     SET raw_text = ?, review_items_json = '[]', review_status = 'discarded', actions_json = '[]', confirm_results_json = '[]', document_status = 'discarded', needs_clarification = 0, clarification_question = NULL
+     WHERE id = ?`
+  ).run(replyText, msg.id);
+
+  db.prepare(
+    `UPDATE processed_documents SET status = 'discarded', actions_json = '[]' WHERE message_id = ?`
+  ).run(msg.id);
+
+  invalidateConversationContextCache(msg.conversation_id);
+
+  return {
+    ok: true,
+    conversationId: msg.conversation_id,
+    assistantMessageId: msg.id,
+    reviewStatus: 'discarded',
+    replyText,
+  };
+}
+
+export function confirmReviewedDocumentActions(params: {
+  messageId: number;
+  approvedItems: ReviewActionDraft[];
+  language?: AppLanguage;
+  timezone?: string;
+  timezoneOffsetMinutes?: number;
+  idempotencyKey?: string;
+}): {
+  ok: boolean;
+  alreadyConfirmed?: boolean;
+  conversationId: number;
+  assistantMessageId: number;
+  actions: ExecutedActionRecord[];
+  results: PendingConfirmResultItem[];
+  savedCount: number;
+  failedCount: number;
+  replyText: string;
+  documentStatus: DocumentProcessingStatus;
+  reviewStatus: PendingReviewStatus;
+} {
+  const cleanIdempotencyKey = params.idempotencyKey?.trim();
+  if (cleanIdempotencyKey) {
+    const existingIdem = db
+      .prepare(`SELECT response_json FROM idempotency_keys WHERE key = ?`)
+      .get(`confirm:${cleanIdempotencyKey}`) as { response_json: string } | undefined;
+    if (existingIdem) {
+      try {
+        return JSON.parse(existingIdem.response_json) as ReturnType<
+          typeof confirmReviewedDocumentActions
+        >;
+      } catch {
+        // Ignore malformed cache entry
+      }
+    }
+  }
+
+  const msg = db
+    .prepare(
+      `SELECT id, conversation_id, source, raw_text, actions_json, review_status, confirm_results_json, transcript_language
        FROM messages
        WHERE id = ? AND role = 'assistant'`
     )
@@ -3541,12 +4521,52 @@ export function confirmReviewedDocumentActions(params: {
         source: ActionSource;
         raw_text: string;
         actions_json: string;
+        review_status: PendingReviewStatus | null;
+        confirm_results_json: string;
         transcript_language: AppLanguage;
       }
     | undefined;
 
   if (!msg) {
     throw new Error('Assistant message for review was not found.');
+  }
+
+  if (msg.review_status === 'discarded') {
+    throw new Error('This pending action was discarded and cannot be saved.');
+  }
+
+  let existingActions: ExecutedActionRecord[] = [];
+  try {
+    existingActions = JSON.parse(msg.actions_json || '[]') as ExecutedActionRecord[];
+  } catch {
+    existingActions = [];
+  }
+
+  let existingResults: PendingConfirmResultItem[] = [];
+  try {
+    existingResults = JSON.parse(msg.confirm_results_json || '[]') as PendingConfirmResultItem[];
+  } catch {
+    existingResults = [];
+  }
+
+  if (msg.review_status === 'confirmed') {
+    return {
+      ok: true,
+      alreadyConfirmed: true,
+      conversationId: msg.conversation_id,
+      assistantMessageId: msg.id,
+      actions: existingActions,
+      results: existingResults,
+      savedCount: existingActions.length,
+      failedCount: existingResults.filter((r) => r.status === 'failed').length,
+      replyText: msg.raw_text,
+      documentStatus: 'completed',
+      reviewStatus: 'confirmed',
+    };
+  }
+
+  if (!Array.isArray(params.approvedItems) || params.approvedItems.length === 0) {
+    throw new Error('Select at least one valid item to confirm and save.');
   }
 
   const profile = getProfile();
@@ -3558,110 +4578,90 @@ export function confirmReviewedDocumentActions(params: {
     profileTimezone: profile.timezone,
   });
 
-  const ops: ParsedOperation[] = [];
-  for (const draft of params.approvedItems) {
-    const cleanLabel = (draft.label || '').trim();
-    if (!cleanLabel) continue;
+  const validOps: Array<{ draft: ReviewActionDraft; op: ParsedOperation }> = [];
+  const results: PendingConfirmResultItem[] = [];
 
-    if (draft.actionType === 'expense_add') {
-      const amount = Number(draft.amount);
-      if (!Number.isFinite(amount) || amount <= 0) {
-        throw new Error(`Please provide a valid positive amount for expense "${cleanLabel}".`);
-      }
-      ops.push({
-        type: 'expense_add',
-        item: cleanLabel,
-        amount,
-        amountPaise: Math.round(amount * 100),
-        currency: (draft.currency || defaultCurrency).toUpperCase(),
-        category: draft.category?.trim() || 'Other',
-        date: validateAndNormalizeDate(draft.date ?? undefined, tzCtx.todayYmd),
-        expense_time: tzCtx.localTimeHm,
-        notes: draft.content?.trim() || undefined,
+  for (const draft of params.approvedItems) {
+    const validated = validateAndSanitizePendingDraft(
+      draft,
+      defaultCurrency,
+      tzCtx.todayYmd,
+      tzCtx.timezoneOffsetMinutes
+    );
+    if (!validated.op || validated.error) {
+      results.push({
+        draftId: draft.id,
+        status: 'failed',
+        targetSection: draft.targetSection,
+        label: validated.sanitized.label || 'Untitled item',
+        summary: validated.sanitized.label || 'Invalid item',
+        error: validated.error || 'Missing required information.',
       });
-    } else if (draft.actionType === 'grocery_add') {
-      ops.push({
-        type: 'grocery_add',
-        item: cleanLabel,
-        quantity: draft.quantity?.trim() || '',
-        needed_date: draft.date
-          ? validateAndNormalizeDate(draft.date, tzCtx.todayYmd)
-          : undefined,
-        category: draft.category?.trim() || 'Groceries',
+    } else {
+      validOps.push({ draft: validated.sanitized, op: validated.op });
+    }
+  }
+
+  const newlyExecuted: ExecutedActionRecord[] = [];
+  for (let i = 0; i < validOps.length; i++) {
+    const { draft, op } = validOps[i];
+    try {
+      const executedSingle = executeOperationsInTx({
+        operations: [op],
+        conversationId: msg.conversation_id,
+        assistantMessageId: msg.id,
+        source: msg.source === 'voice' ? 'voice' : 'text',
+        defaultCurrency,
+        timezone: tzCtx.timezone,
+        timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+        rawInputText: msg.raw_text,
+        idempotencyPrefix: `confirm:${msg.id}:${draft.id}`,
       });
-    } else if (draft.actionType === 'reminder_add') {
-      let dueIso = '';
-      let isAllDay = Boolean(draft.isAllDay);
-      const rawDate = (draft.dueAt || draft.date || '').trim();
-      if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
-        isAllDay = true;
-        const utcMs = Date.parse(`${rawDate}T09:00:00.000Z`);
-        dueIso = new Date(utcMs + tzCtx.timezoneOffsetMinutes * 60 * 1000).toISOString();
-      } else if (rawDate && !Number.isNaN(Date.parse(rawDate))) {
-        dueIso = new Date(rawDate).toISOString();
+      if (executedSingle.length === 0) {
+        results.push({
+          draftId: draft.id,
+          status: 'failed',
+          targetSection: draft.targetSection,
+          label: draft.label || 'Item',
+          summary: draft.label || 'Item',
+          error: 'Target record could not be found or updated in the database.',
+        });
       } else {
-        const smart = parseSmartReminderTime(cleanLabel, tzCtx.timezoneOffsetMinutes);
-        dueIso = smart || new Date(Date.now() + 3600000).toISOString();
+        const act = {
+          ...executedSingle[0],
+          id: `act-${msg.id}-${i}`,
+        };
+        newlyExecuted.push(act);
+        results.push({
+          draftId: draft.id,
+          status: 'saved',
+          targetSection: act.targetSection,
+          label: draft.label || act.summary,
+          summary: act.summary,
+          action: act,
+        });
       }
-      ops.push({
-        type: 'reminder_add',
-        title: cleanLabel,
-        due_at: dueIso,
-        isAllDay,
-      });
-    } else if (draft.actionType === 'money_lent_add') {
-      const amount = Number(draft.amount);
-      if (!Number.isFinite(amount) || amount <= 0) {
-        throw new Error(`Please provide a valid positive amount for "${cleanLabel}".`);
-      }
-      ops.push({
-        type: 'money_lent_add',
-        person: cleanLabel,
-        amount,
-        amountPaise: Math.round(amount * 100),
-        currency: (draft.currency || defaultCurrency).toUpperCase(),
-        date: validateAndNormalizeDate(draft.date ?? undefined, tzCtx.todayYmd),
-        notes: draft.content?.trim() || undefined,
-      });
-    } else if (draft.actionType === 'money_lent_repaid') {
-      ops.push({
-        type: 'money_lent_repaid',
-        person: cleanLabel,
-        matchQuery: cleanLabel,
-      });
-    } else if (draft.actionType === 'thought_add') {
-      ops.push({
-        type: 'thought_add',
-        content: cleanLabel,
-        topic: draft.topic?.trim() || 'General',
+    } catch (err: unknown) {
+      results.push({
+        draftId: draft.id,
+        status: 'failed',
+        targetSection: draft.targetSection,
+        label: draft.label || 'Item',
+        summary: draft.label || 'Item',
+        error: err instanceof Error ? err.message : 'Database save failed.',
       });
     }
   }
 
-  let existingActions: ExecutedActionRecord[] = [];
-  try {
-    existingActions = JSON.parse(msg.actions_json || '[]') as ExecutedActionRecord[];
-  } catch {
-    existingActions = [];
+  const savedCount = newlyExecuted.length;
+  const failedItems = results.filter((r) => r.status === 'failed');
+
+  if (savedCount === 0 && failedItems.length > 0) {
+    throw new Error(failedItems[0].error || 'Could not save any items. Please review and try again.');
   }
 
-  const newlyExecuted =
-    ops.length > 0
-      ? executeOperationsInTx({
-          operations: ops,
-          conversationId: msg.conversation_id,
-          assistantMessageId: msg.id,
-          source: msg.source === 'voice' ? 'voice' : 'text',
-          defaultCurrency,
-          timezone: tzCtx.timezone,
-          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
-          rawInputText: msg.raw_text,
-          idempotencyPrefix: `review:${msg.id}:${Date.now()}`,
-        })
-      : [];
-
   const mergedActions = [...existingActions, ...newlyExecuted];
-  const confirmedText =
+  let confirmedText =
     newlyExecuted.length > 0
       ? buildConfirmedReplyText({
           executedActions: newlyExecuted,
@@ -3670,13 +4670,19 @@ export function confirmReviewedDocumentActions(params: {
           language: activeLanguage,
           rawUserText: msg.raw_text,
         })
-      : 'Review completed with no new items saved.';
+      : 'No items were saved.';
+
+  if (failedItems.length > 0 && newlyExecuted.length > 0) {
+    confirmedText = `${confirmedText} ${failedItems.length} item(s) could not be saved: ${failedItems
+      .map((f) => `${f.label} (${f.error || 'failed'})`)
+      .join('; ')}.`;
+  }
 
   db.prepare(
     `UPDATE messages
-     SET raw_text = ?, actions_json = ?, review_items_json = '[]', document_status = 'completed'
+     SET raw_text = ?, actions_json = ?, review_items_json = '[]', review_status = 'confirmed', confirm_results_json = ?, document_status = 'completed', needs_clarification = 0, clarification_question = NULL
      WHERE id = ?`
-  ).run(confirmedText, JSON.stringify(mergedActions), msg.id);
+  ).run(confirmedText, JSON.stringify(mergedActions), JSON.stringify(results), msg.id);
 
   db.prepare(
     `UPDATE processed_documents SET status = 'completed', actions_json = ? WHERE message_id = ?`
@@ -3707,14 +4713,27 @@ export function confirmReviewedDocumentActions(params: {
 
   invalidateConversationContextCache(msg.conversation_id);
 
-  return {
+  const payload = {
     ok: true,
+    alreadyConfirmed: false,
     conversationId: msg.conversation_id,
     assistantMessageId: msg.id,
     actions: mergedActions,
+    results,
+    savedCount,
+    failedCount: failedItems.length,
     replyText: confirmedText,
-    documentStatus: 'completed',
+    documentStatus: 'completed' as DocumentProcessingStatus,
+    reviewStatus: 'confirmed' as PendingReviewStatus,
   };
+
+  if (cleanIdempotencyKey) {
+    db.prepare(
+      `INSERT OR REPLACE INTO idempotency_keys (key, response_json, created_at) VALUES (?, ?, ?)`
+    ).run(`confirm:${cleanIdempotencyKey}`, JSON.stringify(payload), new Date().toISOString());
+  }
+
+  return payload;
 }
 
 export function updateExistingActionRecord(params: {
@@ -3729,7 +4748,13 @@ export function updateExistingActionRecord(params: {
     date?: string;
     title?: string;
     due_at?: string;
-    quantity?: string;
+    quantity?: string | number;
+    unitQuantity?: number;
+    unit?: string;
+    unitPrice?: number;
+    unit_price?: number;
+    priceMode?: PriceMode;
+    price_mode?: PriceMode;
     needed_date?: string;
     person?: string;
     content?: string;
@@ -3738,33 +4763,89 @@ export function updateExistingActionRecord(params: {
 }): { updatedSummary: string; updatedFields: ExecutedActionRecord['editableFields'] } {
   const now = new Date().toISOString();
   let updatedSummary = '';
-  const updatedFields: ExecutedActionRecord['editableFields'] = { ...params.updates };
+  const updatedFields: ExecutedActionRecord['editableFields'] = {};
 
   const runTx = db.transaction(() => {
     if (params.targetSection === 'expenses') {
       const existing = db.prepare(`SELECT * FROM expenses WHERE id = ?`).get(params.recordId) as
-        | { item: string; amount: number; currency: string; category: string; date: string }
+        | {
+            item: string;
+            amount: number;
+            amount_paise: number | null;
+            quantity: number | null;
+            unit: string | null;
+            unit_price: number | null;
+            unit_price_paise: number | null;
+            price_mode: PriceMode | null;
+            currency: string;
+            category: string;
+            date: string;
+          }
         | undefined;
       if (!existing) throw new Error('Expense record not found.');
       const nextItem = params.updates.item?.trim() || existing.item;
-      const nextAmount =
-        typeof params.updates.amount === 'number' && params.updates.amount > 0
-          ? params.updates.amount
-          : existing.amount;
+      const incomingQty =
+        typeof params.updates.unitQuantity === 'number'
+          ? params.updates.unitQuantity
+          : typeof params.updates.quantity === 'number'
+          ? params.updates.quantity
+          : undefined;
+      const nextQty =
+        incomingQty !== undefined && Number.isFinite(incomingQty) && incomingQty > 0
+          ? incomingQty
+          : existing.quantity;
+      const nextUnit =
+        params.updates.unit !== undefined ? params.updates.unit.trim() : existing.unit || '';
+      const nextPriceMode: PriceMode =
+        params.updates.priceMode || params.updates.price_mode || existing.price_mode || 'total';
+      const incomingUnitPrice = params.updates.unitPrice ?? params.updates.unit_price;
+      const nextUnitPricePaise =
+        nextPriceMode === 'total'
+          ? null
+          : typeof incomingUnitPrice === 'number' && Number.isFinite(incomingUnitPrice) && incomingUnitPrice > 0
+          ? Math.round(incomingUnitPrice * 100)
+          : existing.unit_price_paise;
+      const nextUnitPrice = nextUnitPricePaise ? Number((nextUnitPricePaise / 100).toFixed(2)) : null;
+
+      let nextPaise = existing.amount_paise ?? Math.round(existing.amount * 100);
+      if (nextPriceMode === 'unit' && nextUnitPricePaise && nextQty) {
+        nextPaise = Math.round(nextQty * nextUnitPricePaise);
+      } else if (typeof params.updates.amount === 'number' && params.updates.amount > 0) {
+        nextPaise = Math.round(params.updates.amount * 100);
+      }
+      const nextAmount = Number((nextPaise / 100).toFixed(2));
       const nextCurrency = params.updates.currency?.trim().toUpperCase() || existing.currency;
       const nextCategory = params.updates.category?.trim() || existing.category;
       const nextDate = params.updates.date?.trim() || existing.date;
 
       db.prepare(
-        `UPDATE expenses SET item = ?, amount = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
-      ).run(nextItem, nextAmount, nextCurrency, nextCategory, nextDate, now, params.recordId);
+        `UPDATE expenses SET item = ?, amount = ?, amount_paise = ?, unit_price = ?, unit_price_paise = ?, price_mode = ?, quantity = ?, unit = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
+      ).run(
+        nextItem,
+        nextAmount,
+        nextPaise,
+        nextUnitPrice,
+        nextUnitPricePaise,
+        nextPriceMode,
+        nextQty,
+        nextUnit,
+        nextCurrency,
+        nextCategory,
+        nextDate,
+        now,
+        params.recordId
+      );
 
-      updatedSummary = `${nextItem} (${nextCurrency} ${Number(nextAmount).toFixed(2)})`;
+      updatedSummary = `${nextItem} (${formatCurrencyForSummary(nextCurrency)} ${nextAmount.toFixed(2)})`;
       updatedFields.item = nextItem;
       updatedFields.amount = nextAmount;
       updatedFields.currency = nextCurrency;
       updatedFields.category = nextCategory;
       updatedFields.date = nextDate;
+      updatedFields.unitQuantity = nextQty;
+      updatedFields.unit = nextUnit || undefined;
+      updatedFields.unitPrice = nextUnitPrice;
+      updatedFields.priceMode = nextPriceMode;
     } else if (params.targetSection === 'reminders') {
       const existing = db.prepare(`SELECT * FROM reminders WHERE id = ?`).get(params.recordId) as
         | { title: string; due_at: string }
@@ -3791,7 +4872,7 @@ export function updateExistingActionRecord(params: {
       if (!existing) throw new Error('Grocery record not found.');
       const nextItem = params.updates.item?.trim() || existing.item;
       const nextQty =
-        params.updates.quantity !== undefined ? params.updates.quantity.trim() : existing.quantity;
+        params.updates.quantity !== undefined ? String(params.updates.quantity).trim() : existing.quantity;
       const nextNeededDate =
         params.updates.needed_date !== undefined
           ? params.updates.needed_date.trim() || null
@@ -3823,7 +4904,7 @@ export function updateExistingActionRecord(params: {
         `UPDATE money_lent SET person = ?, amount = ?, currency = ?, date = ?, updated_at = ? WHERE id = ?`
       ).run(nextPerson, nextAmount, nextCurrency, nextDate, now, params.recordId);
 
-      updatedSummary = `${nextPerson} (${nextCurrency} ${Number(nextAmount).toFixed(2)})`;
+      updatedSummary = `${nextPerson} (${formatCurrencyForSummary(nextCurrency)} ${Number(nextAmount).toFixed(2)})`;
       updatedFields.person = nextPerson;
       updatedFields.amount = nextAmount;
       updatedFields.currency = nextCurrency;
@@ -3940,6 +5021,8 @@ export function executeLiveToolOperations(params: {
   conversationId: number;
   assistantMessageId: number;
   executedActions: ExecutedActionRecord[];
+  reviewItems: ReviewActionDraft[];
+  reviewStatus: PendingReviewStatus | null;
   confirmationText: string;
 } {
   initKnowledgeBase();
@@ -3984,50 +5067,45 @@ export function executeLiveToolOperations(params: {
   const assistantMessageId = Number(assistantMsgInfo.lastInsertRowid);
 
   const safeOperations = sanitizeOperations(params.operations || [], tzCtx.todayYmd);
-  const executedActions =
-    safeOperations.length > 0
-      ? executeOperationsInTx({
-          operations: safeOperations,
-          conversationId,
-          assistantMessageId,
-          source: 'voice',
-          defaultCurrency,
-          timezone: tzCtx.timezone,
-          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
-          rawInputText: params.userText,
-        })
-      : [];
+  const reviewItems = operationsToPendingDrafts({
+    operations: safeOperations,
+    defaultCurrency,
+    todayYmd: tzCtx.todayYmd,
+    timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+    prefixId: `live-${conversationId}-${assistantMessageId}`,
+  });
 
-  if (executedActions.length > 0) {
+  if (reviewItems.length > 0) {
     const insertIntent = db.prepare(
       `INSERT INTO recognized_intents (conversation_id, message_id, intent_type, entities_json, confidence, created_at)
-       VALUES (?, ?, ?, ?, 1.0, ?)`
+       VALUES (?, ?, ?, ?, ?, ?)`
     );
-    for (const act of executedActions) {
+    for (const draft of reviewItems) {
       insertIntent.run(
         conversationId,
         assistantMessageId,
-        act.actionType,
-        JSON.stringify(act.editableFields),
+        draft.actionType,
+        JSON.stringify(draft),
+        draft.confidence ?? 1.0,
         now
       );
     }
   }
 
-  const confirmationText = buildConfirmedReplyText({
-    executedActions,
-    defaultCurrency,
-    geminiReply: params.replyText || '',
-    language: activeLanguage,
-    rawUserText: params.userText,
-    allowGreeting: false,
-  });
+  const reviewStatus: PendingReviewStatus | null = reviewItems.length > 0 ? 'pending' : null;
+  const confirmationText =
+    reviewItems.length > 0
+      ? buildPendingPreviewReplyText(reviewItems, {
+          defaultCurrency,
+          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+        })
+      : params.replyText?.trim() || 'Could you please repeat what you want to save?';
 
-  db.prepare(`UPDATE messages SET raw_text = ?, actions_json = ? WHERE id = ?`).run(
-    confirmationText,
-    JSON.stringify(executedActions),
-    assistantMessageId
-  );
+  db.prepare(
+    `UPDATE messages
+     SET raw_text = ?, actions_json = '[]', review_items_json = ?, review_status = ?
+     WHERE id = ?`
+  ).run(confirmationText, JSON.stringify(reviewItems), reviewStatus, assistantMessageId);
 
   appendConversationContextCache(conversationId, [
     ...(params.userText?.trim()
@@ -4036,14 +5114,16 @@ export function executeLiveToolOperations(params: {
     {
       role: 'assistant',
       raw_text: confirmationText,
-      actions_json: JSON.stringify(executedActions),
+      actions_json: '[]',
     },
   ]);
 
   return {
     conversationId,
     assistantMessageId,
-    executedActions,
+    executedActions: [],
+    reviewItems,
+    reviewStatus,
     confirmationText,
   };
 }
@@ -4068,6 +5148,8 @@ export async function executeElevenLabsToolCommand(params: {
   needsClarification: boolean;
   clarificationQuestion: string | null;
   actions: ExecutedActionRecord[];
+  reviewItems?: ReviewActionDraft[];
+  reviewStatus?: PendingReviewStatus | null;
   v2Actions?: ProcessCommandResponse['v2Actions'];
   data?: Record<string, unknown>;
   timings?: ProcessCommandResponse['timings'];
@@ -4110,6 +5192,14 @@ export async function executeElevenLabsToolCommand(params: {
         timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
         idempotencyKey: params.idempotencyKey,
       });
+      const speechResponse =
+        processed.reviewItems && processed.reviewItems.length > 0
+          ? buildPendingSpeechPrompt(
+              processed.reviewItems,
+              tzCtx.timezoneOffsetMinutes,
+              processed.clarificationQuestion
+            )
+          : processed.replyText;
       return {
         ok: true,
         conversationId: processed.conversationId,
@@ -4117,17 +5207,20 @@ export async function executeElevenLabsToolCommand(params: {
         assistantMessageId: processed.assistantMessageId,
         transcript: processed.transcript,
         replyText: processed.replyText,
-        speechResponse: processed.replyText,
+        speechResponse,
         needsClarification: processed.needsClarification,
         clarificationQuestion: processed.clarificationQuestion,
         actions: processed.actions,
+        reviewItems: processed.reviewItems,
+        reviewStatus: processed.reviewStatus,
         v2Actions: processed.v2Actions,
         data: context,
         timings: processed.timings,
       };
     }
 
-    const summaryReply = `Expense total: ${String(context.expenseTotal || `${defaultCurrency} 0`)}. Pending lent: ${String(context.pendingLentTotal || `${defaultCurrency} 0`)}.`;
+    const curLabel = formatCurrencyForSummary(defaultCurrency);
+    const summaryReply = `Expense total: ${String(context.expenseTotal || `${curLabel} 0`)}. Pending lent: ${String(context.pendingLentTotal || `${curLabel} 0`)}.`;
     return {
       ok: true,
       conversationId: params.conversationId || 0,
@@ -4142,7 +5235,7 @@ export async function executeElevenLabsToolCommand(params: {
     };
   }
 
-  // 2) Structured direct tool invocation when ElevenLabs calls entity-level SuniO tools
+  // 2) Structured direct tool invocation when ElevenLabs calls entity-level SuniO tools -> stage as pending preview (never auto-save)
   if (
     tool === 'create_expense' ||
     tool === 'create_reminder' ||
@@ -4154,14 +5247,85 @@ export async function executeElevenLabsToolCommand(params: {
   ) {
     const ops: ParsedOperation[] = [];
     if (tool === 'create_expense') {
-      const item = typeof args.item_name === 'string' ? args.item_name.trim() : typeof args.item === 'string' ? args.item.trim() : '';
-      const amount = Number(args.amount);
+      const qpr = rawTranscript
+        ? resolveExpenseQuantityAndPrice(
+            rawTranscript,
+            typeof args.currency === 'string' ? args.currency : defaultCurrency,
+            true
+          )
+        : null;
+      if (qpr && (qpr.status === 'missing_price' || qpr.status === 'ambiguous_total_vs_each')) {
+        const question =
+          qpr.clarificationQuestion ||
+          (qpr.status === 'ambiguous_total_vs_each'
+            ? 'Was that price in total or per item?'
+            : 'How much did you pay for that item?');
+        return {
+          ok: false,
+          conversationId: params.conversationId || 0,
+          assistantMessageId: 0,
+          transcript: rawTranscript,
+          replyText: question,
+          speechResponse: question,
+          needsClarification: true,
+          clarificationQuestion: question,
+          actions: [],
+        };
+      }
+      const item =
+        qpr?.itemName ||
+        (typeof args.item_name === 'string'
+          ? args.item_name.trim()
+          : typeof args.item === 'string'
+          ? args.item.trim()
+          : '');
+      let qtyVal =
+        qpr?.quantity ??
+        (typeof args.quantity === 'number' && Number.isFinite(args.quantity) && args.quantity > 0
+          ? args.quantity
+          : undefined);
+      const unitStr =
+        qpr?.unit ??
+        (typeof args.unit === 'string' && args.unit.trim() ? args.unit.trim() : undefined);
+      let unitPriceVal =
+        qpr?.priceMode === 'unit' && qpr.unitPrice
+          ? qpr.unitPrice
+          : typeof args.unit_price === 'number' && Number.isFinite(args.unit_price) && args.unit_price > 0
+          ? Number(args.unit_price.toFixed(2))
+          : undefined;
+      const priceMode: PriceMode =
+        qpr?.status === 'resolved'
+          ? qpr.priceMode
+          : args.price_mode === 'unit' ||
+            args.price_mode === 'total' ||
+            args.price_mode === 'ambiguous' ||
+            args.price_mode === 'missing'
+          ? args.price_mode
+          : unitPriceVal
+          ? 'unit'
+          : 'total';
+      let amount =
+        qpr?.status === 'resolved' && qpr.totalAmount
+          ? qpr.totalAmount
+          : Number(args.amount);
+      if (priceMode === 'unit' && unitPriceVal && qtyVal) {
+        amount = Number((Math.round(qtyVal * Math.round(unitPriceVal * 100)) / 100).toFixed(2));
+      } else if (priceMode === 'total') {
+        unitPriceVal = undefined;
+      }
+      const unitPricePaise = unitPriceVal ? Math.round(unitPriceVal * 100) : undefined;
       if (item && Number.isFinite(amount) && amount > 0) {
         ops.push({
           type: 'expense_add',
           item,
+          canonicalItem: qpr?.canonicalItem || undefined,
           amount,
           amountPaise: Math.round(amount * 100),
+          unitPrice: unitPriceVal,
+          unitPricePaise,
+          priceMode,
+          unitQuantity: qtyVal,
+          unit: unitStr,
           currency: typeof args.currency === 'string' ? args.currency.toUpperCase() : defaultCurrency,
           category: typeof args.category === 'string' ? args.category : 'Other',
           date: tzCtx.todayYmd,
@@ -4237,7 +5401,7 @@ export async function executeElevenLabsToolCommand(params: {
 
     if (ops.length > 0) {
       const started = Date.now();
-      const liveRes = executeLiveToolOperations({
+      const staged = executeLiveToolOperations({
         operations: ops,
         conversationId: params.conversationId ?? null,
         userText: rawTranscript || undefined,
@@ -4246,16 +5410,22 @@ export async function executeElevenLabsToolCommand(params: {
         timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
       });
       const totalMs = Math.max(1, Date.now() - started);
+      const speechResponse = buildPendingSpeechPrompt(
+        staged.reviewItems,
+        tzCtx.timezoneOffsetMinutes
+      );
       return {
         ok: true,
-        conversationId: liveRes.conversationId,
-        assistantMessageId: liveRes.assistantMessageId,
-        transcript: rawTranscript || liveRes.confirmationText,
-        replyText: liveRes.confirmationText,
-        speechResponse: liveRes.confirmationText,
+        conversationId: staged.conversationId,
+        assistantMessageId: staged.assistantMessageId,
+        transcript: rawTranscript || staged.confirmationText,
+        replyText: staged.confirmationText,
+        speechResponse,
         needsClarification: false,
         clarificationQuestion: null,
-        actions: liveRes.executedActions,
+        actions: [],
+        reviewItems: staged.reviewItems,
+        reviewStatus: staged.reviewStatus,
         timings: {
           transcriptionMs: 0,
           intentParsingMs: 0,
@@ -4291,6 +5461,15 @@ export async function executeElevenLabsToolCommand(params: {
     idempotencyKey: params.idempotencyKey,
   });
 
+  const speechResponse =
+    processed.reviewItems && processed.reviewItems.length > 0
+      ? buildPendingSpeechPrompt(
+          processed.reviewItems,
+          tzCtx.timezoneOffsetMinutes,
+          processed.clarificationQuestion
+        )
+      : processed.replyText;
+
   return {
     ok: true,
     conversationId: processed.conversationId,
@@ -4298,10 +5477,12 @@ export async function executeElevenLabsToolCommand(params: {
     assistantMessageId: processed.assistantMessageId,
     transcript: processed.transcript,
     replyText: processed.replyText,
-    speechResponse: processed.replyText,
+    speechResponse,
     needsClarification: processed.needsClarification,
     clarificationQuestion: processed.clarificationQuestion,
     actions: processed.actions,
+    reviewItems: processed.reviewItems,
+    reviewStatus: processed.reviewStatus,
     v2Actions: processed.v2Actions,
     timings: processed.timings,
   };

@@ -58,6 +58,9 @@ export interface LiveTalkMessage {
   role: 'user' | 'assistant';
   text: string;
   actions?: ExecutedActionRecord[];
+  reviewItems?: ReviewActionDraft[];
+  reviewStatus?: PendingReviewStatus | null;
+  assistantMessageId?: number;
   createdAt: string;
 }
 
@@ -100,6 +103,10 @@ export interface ExecutedActionRecord {
     currency?: string;
     category?: string;
     date?: string;
+    unitQuantity?: number | null;
+    unit?: string | null;
+    unitPrice?: number | null;
+    priceMode?: 'unit' | 'total' | 'ambiguous' | 'missing' | null;
     title?: string;
     due_at?: string;
     quantity?: string;
@@ -118,22 +125,25 @@ export interface ProcessTraceStep {
 
 export type MessageFeedback = 'like' | 'dislike' | null;
 
-export type DocumentProcessingStatus = 'completed' | 'needs_review' | 'failed';
+export type DocumentProcessingStatus = 'completed' | 'needs_review' | 'failed' | 'discarded';
+
+export type PendingReviewStatus = 'pending' | 'confirmed' | 'discarded';
 
 export interface ReviewActionDraft {
   id: string;
-  actionType:
-    | 'expense_add'
-    | 'reminder_add'
-    | 'grocery_add'
-    | 'money_lent_add'
-    | 'money_lent_repaid'
-    | 'thought_add';
+  actionType: ExecutedActionRecord['actionType'];
   targetSection: ActionTargetSection;
   label: string;
+  targetId?: number | null;
+  matchQuery?: string | null;
   amount?: number | null;
   currency?: string | null;
   quantity?: string | null;
+  unitQuantity?: number | null;
+  unit?: string | null;
+  unitPrice?: number | null;
+  priceMode?: 'unit' | 'total' | 'ambiguous' | 'missing' | null;
+  candidateAmount?: number | null;
   category?: string | null;
   date?: string | null;
   dueAt?: string | null;
@@ -143,6 +153,18 @@ export interface ReviewActionDraft {
   topic?: string | null;
   confidence: number;
   reason?: string | null;
+  needsClarification?: boolean;
+  missingFields?: string[];
+}
+
+export interface PendingConfirmResultItem {
+  draftId: string;
+  status: 'saved' | 'failed';
+  targetSection: ActionTargetSection;
+  label: string;
+  summary: string;
+  error?: string;
+  action?: ExecutedActionRecord;
 }
 
 export interface ConversationMessage {
@@ -156,6 +178,8 @@ export interface ConversationMessage {
   clarification_question: string | null;
   actions: ExecutedActionRecord[];
   review_items?: ReviewActionDraft[];
+  review_status?: PendingReviewStatus | null;
+  confirm_results?: PendingConfirmResultItem[];
   document_status?: DocumentProcessingStatus | null;
   trace_steps?: ProcessTraceStep[];
   reasoning?: string | null;
@@ -170,6 +194,12 @@ export interface ExpenseRecord {
   message_id: number | null;
   item: string;
   amount: number;
+  amount_paise?: number | null;
+  quantity?: number | null;
+  unit?: string;
+  unit_price?: number | null;
+  unit_price_paise?: number | null;
+  price_mode?: 'unit' | 'total' | string;
   currency: string;
   category: string;
   date: string;
@@ -332,6 +362,8 @@ export interface ElevenLabsToolResponse {
   needsClarification: boolean;
   clarificationQuestion: string | null;
   actions: ExecutedActionRecord[];
+  reviewItems?: ReviewActionDraft[];
+  reviewStatus?: PendingReviewStatus | null;
   v2Actions?: ProcessCommandResponse['v2Actions'];
   data?: Record<string, unknown>;
   timings?: ProcessCommandResponse['timings'];
@@ -343,10 +375,14 @@ export interface ElevenLabsMessageItem {
   text: string;
   createdAt: string;
   actions?: ExecutedActionRecord[];
+  reviewItems?: ReviewActionDraft[];
+  reviewStatus?: PendingReviewStatus | null;
+  confirmResults?: PendingConfirmResultItem[];
   needsClarification?: boolean;
   clarificationQuestion?: string | null;
   processing?: boolean;
   assistantMessageId?: number;
+  conversationId?: number;
 }
 
 export interface ProcessCommandResponse {
@@ -358,12 +394,15 @@ export interface ProcessCommandResponse {
   needsClarification: boolean;
   clarificationQuestion: string | null;
   actions: ExecutedActionRecord[];
+  reviewStatus?: PendingReviewStatus | null;
   v2Actions?: Array<{
     intent: string;
     entities: {
       item_name?: string | null;
       canonical_item?: string | null;
       amount_paise?: number | null;
+      unit_price_paise?: number | null;
+      price_mode?: 'unit' | 'total' | 'ambiguous' | 'missing' | null;
       currency?: string | null;
       category?: string | null;
       quantity?: number | null;
@@ -408,6 +447,8 @@ export interface ProcessCommandResponse {
     item_name: string | null;
     title: string | null;
     amount: number | null;
+    unit_price?: number | null;
+    price_mode?: 'unit' | 'total' | 'ambiguous' | 'missing' | null;
     currency: string | null;
     quantity: number | null;
     unit: string | null;

@@ -10,8 +10,16 @@ import {
   invalidateWorkspaceContextCache,
   transcribeAudioWithGemini,
   understandConversationWithGemini,
+  type DocumentQualityAssessment,
   type StructuredConversationAction,
 } from './conversationIntelligence.ts';
+import {
+  findActiveDuplicateDocument,
+  sanitizeUserFacingText,
+  saveProcessedDocumentMetadata,
+  validateAndInspectAttachments,
+  type ValidatedAttachment,
+} from './documentSecurity.ts';
 import { scheduleReminderNotification } from './notifications.ts';
 import {
   evaluateCalcSteps,
@@ -41,9 +49,12 @@ import type {
   ActionSource,
   ActionTargetSection,
   AppLanguage,
+  AssistantAttachmentInput,
+  DocumentProcessingStatus,
   ExecutedActionRecord,
   ProcessCommandResponse,
   ProcessTraceStep,
+  ReviewActionDraft,
 } from '../src/types.ts';
 
 interface CachedContextTurn {
@@ -212,6 +223,10 @@ interface GeminiParsedPayload {
   structuredActions?: StructuredConversationAction[];
   modelUsed?: string;
   intentParsingMs?: number;
+  documentQuality?: DocumentQualityAssessment | null;
+  documentSummary?: string | null;
+  documentStatus?: DocumentProcessingStatus;
+  reviewItems?: ReviewActionDraft[];
 }
 
 const WORKSPACE_SNAPSHOT_CACHE_TTL_MS = 30_000;
@@ -685,17 +700,20 @@ function executeOperationsInTx(params: {
       } else if (op.type === 'reminder_add' && op.title && op.due_at) {
         const cleanTitle = op.title.trim();
         const dueIso = new Date(op.due_at).toISOString();
+        const isAllDayInt = op.isAllDay ? 1 : 0;
 
         // Duplicate prevention: match upcoming reminder with same title within ±90 seconds
         const duplicate = db
           .prepare(
-            `SELECT id, title, due_at FROM reminders
+            `SELECT id, title, due_at, is_all_day FROM reminders
              WHERE status = 'upcoming'
                AND LOWER(TRIM(title)) = LOWER(TRIM(?))
                AND ABS((julianday(due_at) - julianday(?)) * 86400.0) <= 90.0
              ORDER BY id DESC LIMIT 1`
           )
-          .get(cleanTitle, dueIso) as { id: number; title: string; due_at: string } | undefined;
+          .get(cleanTitle, dueIso) as
+          | { id: number; title: string; due_at: string; is_all_day?: number }
+          | undefined;
 
         if (duplicate) {
           checkAndRecordIdempotency(idx, 'reminders', duplicate.id);
@@ -708,19 +726,21 @@ function executeOperationsInTx(params: {
             editableFields: {
               title: duplicate.title,
               due_at: duplicate.due_at,
+              is_all_day: Boolean(duplicate.is_all_day),
             },
           });
         } else {
           const info = db
             .prepare(
-              `INSERT INTO reminders (conversation_id, message_id, title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'upcoming', ?, ?, ?)`
+              `INSERT INTO reminders (conversation_id, message_id, title, due_at, is_all_day, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'upcoming', ?, ?, ?)`
             )
             .run(
               params.conversationId,
               params.assistantMessageId,
               cleanTitle,
               dueIso,
+              isAllDayInt,
               params.timezone,
               params.timezoneOffsetMinutes,
               params.source,
@@ -745,21 +765,27 @@ function executeOperationsInTx(params: {
             editableFields: {
               title: cleanTitle,
               due_at: dueIso,
+              is_all_day: Boolean(op.isAllDay),
             },
           });
         }
       } else if (op.type === 'reminder_update') {
         const id = findRecordId('reminders', op.targetId, op.matchQuery || op.title);
         if (id) {
-          const existing = db.prepare(`SELECT title, due_at FROM reminders WHERE id = ?`).get(id) as {
+          const existing = db
+            .prepare(`SELECT title, due_at, is_all_day FROM reminders WHERE id = ?`)
+            .get(id) as {
             title: string;
             due_at: string;
+            is_all_day?: number;
           };
           const nextTitle = op.title?.trim() || existing.title;
           const nextDue = validateAndNormalizeDueAt(op.due_at, existing.due_at);
+          const nextAllDay =
+            op.isAllDay !== undefined ? (op.isAllDay ? 1 : 0) : (existing.is_all_day ?? 0);
           db.prepare(
-            `UPDATE reminders SET title = ?, due_at = ?, notified_at = NULL, updated_at = ? WHERE id = ?`
-          ).run(nextTitle, nextDue, now, id);
+            `UPDATE reminders SET title = ?, due_at = ?, is_all_day = ?, notified_at = NULL, updated_at = ? WHERE id = ?`
+          ).run(nextTitle, nextDue, nextAllDay, now, id);
           scheduledReminders.push({ id, dueAt: nextDue });
           const summary = `Updated: ${nextTitle}`;
           db.prepare(
@@ -779,7 +805,7 @@ function executeOperationsInTx(params: {
             targetSection: 'reminders',
             recordId: id,
             summary,
-            editableFields: { title: nextTitle, due_at: nextDue },
+            editableFields: { title: nextTitle, due_at: nextDue, is_all_day: Boolean(nextAllDay) },
           });
         }
       } else if (op.type === 'reminder_delete') {
@@ -1298,7 +1324,43 @@ function executeOperationsInTx(params: {
     scheduleReminderNotification(r.id, r.dueAt);
   }
 
+  verifyExecutedRecordsInDb(executed);
+
   return executed;
+}
+
+function verifyExecutedRecordsInDb(executed: ExecutedActionRecord[]): void {
+  const tableMap: Record<ActionTargetSection, string> = {
+    expenses: 'expenses',
+    reminders: 'reminders',
+    grocery: 'groceries',
+    money_lent: 'money_lent',
+    thoughts: 'thoughts',
+  };
+
+  for (const act of executed) {
+    if (act.actionType.endsWith('_delete') || act.actionType === 'grocery_remove') {
+      continue;
+    }
+    const table = tableMap[act.targetSection];
+    if (!table || !Number.isFinite(act.recordId) || act.recordId <= 0) {
+      throw new Error('Could not verify saved record after processing.');
+    }
+    const row = db.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(act.recordId) as
+      | { id: number }
+      | undefined;
+    if (!row) {
+      throw new Error(`Verification failed for saved ${act.targetSection.replace('_', ' ')} item.`);
+    }
+    if (act.actionType === 'reminder_add' || act.actionType === 'reminder_update') {
+      const sched = db
+        .prepare(`SELECT id FROM notification_schedules WHERE reminder_id = ? LIMIT 1`)
+        .get(act.recordId) as { id: number } | undefined;
+      if (!sched) {
+        throw new Error('Verification failed while scheduling reminder notification.');
+      }
+    }
+  }
 }
 
 const GENERIC_GREETING_REPLY_RE =
@@ -1752,7 +1814,7 @@ function tryDeterministicWorkspaceQuery(
       ruleLabel: 'query_money_lent',
       parsed: {
         transcript: rawText,
-        reasoning: 'Queried pending money lent balance directly from SQLite.',
+        reasoning: 'Queried pending money lent balance from saved records.',
         needsClarification: false,
         clarificationQuestion: '',
         replyText,
@@ -1790,7 +1852,7 @@ function tryDeterministicWorkspaceQuery(
       ruleLabel: 'query_grocery',
       parsed: {
         transcript: rawText,
-        reasoning: 'Queried active grocery items directly from SQLite.',
+        reasoning: 'Queried active grocery items from saved records.',
         needsClarification: false,
         clarificationQuestion: '',
         replyText,
@@ -1826,7 +1888,7 @@ function tryDeterministicWorkspaceQuery(
       ruleLabel: 'query_reminders',
       parsed: {
         transcript: rawText,
-        reasoning: 'Queried upcoming reminders directly from SQLite.',
+        reasoning: 'Queried upcoming reminders from saved records.',
         needsClarification: false,
         clarificationQuestion: '',
         replyText,
@@ -1862,7 +1924,7 @@ function tryDeterministicWorkspaceQuery(
       ruleLabel: 'query_expenses',
       parsed: {
         transcript: rawText,
-        reasoning: 'Computed expense total directly from SQLite.',
+        reasoning: 'Computed expense total from saved records.',
         needsClarification: false,
         clarificationQuestion: '',
         replyText,
@@ -2202,6 +2264,7 @@ export async function processAssistantCommand(params: {
   text?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  attachments?: AssistantAttachmentInput[];
   source: ActionSource;
   conversationId?: number | null;
   language?: AppLanguage;
@@ -2244,11 +2307,18 @@ export async function processAssistantCommand(params: {
   const processSteps: ProcessTraceStep[] = [];
 
   let effectiveText = params.text?.trim() || '';
+  const rawAttachments = Array.isArray(params.attachments) ? params.attachments : [];
+  let validatedAttachments: ValidatedAttachment[] = [];
+  if (rawAttachments.length > 0) {
+    validatedAttachments = validateAndInspectAttachments(rawAttachments);
+  }
+  const hasAttachments = validatedAttachments.length > 0;
   let passAudioToParser = false;
   let transcriptionMs = 0;
   let intentParsingMs = 0;
   let modelUsed = 'deterministic';
   const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const activeUserKey = resolveActiveUserKey();
 
   if (effectiveText) {
     processSteps.push({
@@ -2258,7 +2328,7 @@ export async function processAssistantCommand(params: {
   } else if (params.audioBase64 && params.audioMimeType) {
     if (!hasGeminiKey) {
       throw new Error(
-        'Voice transcription service is unavailable: GEMINI_API_KEY is not configured in Settings > Secrets.'
+        'Voice transcription service is temporarily unavailable because the workspace AI key is not configured.'
       );
     }
     const txResult = await transcribeAudioWithGemini({
@@ -2278,7 +2348,122 @@ export async function processAssistantCommand(params: {
   }
 
   let conversationId = params.conversationId || null;
-  const activeUserKey = resolveActiveUserKey();
+
+  let attachmentsToAnalyze: ValidatedAttachment[] = validatedAttachments;
+  const duplicateHits: Array<{
+    attachment: ValidatedAttachment;
+    record: NonNullable<ReturnType<typeof findActiveDuplicateDocument>>;
+  }> = [];
+
+  if (hasAttachments) {
+    processSteps.push({
+      content: `Validated ${validatedAttachments.length} file(s): ${validatedAttachments.map((a) => a.name).join(', ')}`,
+      status: 'completed',
+    });
+
+    const forceReprocess = /\b(?:reprocess|re-run|rerun|again|force|dobara|phir se)\b/i.test(
+      effectiveText
+    );
+    if (!forceReprocess) {
+      const freshFiles: ValidatedAttachment[] = [];
+      for (const att of validatedAttachments) {
+        const existingDoc = findActiveDuplicateDocument(activeUserKey, att.sha256);
+        if (existingDoc) {
+          duplicateHits.push({ attachment: att, record: existingDoc });
+        } else {
+          freshFiles.push(att);
+        }
+      }
+      attachmentsToAnalyze = freshFiles;
+    }
+
+    if (attachmentsToAnalyze.length === 0 && duplicateHits.length > 0 && !effectiveText) {
+      if (!conversationId) {
+        const convTitle = duplicateHits[0].attachment.name.slice(0, 40) || 'Document';
+        const info = db
+          .prepare(
+            `INSERT INTO conversations (title, language, created_at, updated_at) VALUES (?, ?, ?, ?)`
+          )
+          .run(convTitle, activeLanguage, now, now);
+        conversationId = Number(info.lastInsertRowid);
+      } else {
+        db.prepare(`UPDATE conversations SET updated_at = ? WHERE id = ?`).run(now, conversationId);
+      }
+
+      const attachmentTag = `[Attached: ${validatedAttachments.map((a) => a.name).join(', ')}]`;
+      const dupMsg = db
+        .prepare(
+          `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, document_status, created_at)
+           VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', 'completed', ?)`
+        )
+        .run(conversationId, params.source, attachmentTag, activeLanguage, now);
+      const userMessageId = Number(dupMsg.lastInsertRowid);
+
+      const summaryParts = duplicateHits.map((d) =>
+        d.record.actions.length > 0
+          ? `${d.attachment.name}: ${d.record.actions.map((a) => a.summary).join('; ')}`
+          : `${d.attachment.name} (already analyzed)`
+      );
+      const dupReply = `Already processed this document earlier — no duplicate entries were created. ${summaryParts.join(' ')}`;
+      const dupSteps: ProcessTraceStep[] = [
+        { content: 'Verified file integrity and checked existing documents', status: 'completed' },
+        { content: 'Matched previously processed file; skipped duplicate saves', status: 'completed' },
+      ];
+      const thinkingMs = Math.max(12, Date.now() - startedAt);
+      const asstInfo = db
+        .prepare(
+          `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, reasoning, thinking_ms, review_items_json, document_status, created_at)
+           VALUES (?, 'assistant', ?, ?, ?, 0, NULL, '[]', ?, ?, ?, '[]', 'completed', ?)`
+        )
+        .run(
+          conversationId,
+          params.source,
+          dupReply,
+          activeLanguage,
+          JSON.stringify(dupSteps),
+          'Detected identical file hash with active saved records; prevented duplicate entries.',
+          thinkingMs,
+          now
+        );
+      const assistantMessageId = Number(asstInfo.lastInsertRowid);
+      const dupResponse: ProcessCommandResponse = {
+        conversationId,
+        userMessageId,
+        assistantMessageId,
+        transcript: attachmentTag,
+        replyText: dupReply,
+        needsClarification: false,
+        clarificationQuestion: null,
+        actions: [],
+        processSteps: dupSteps,
+        reasoning: 'Detected identical file hash with active saved records; prevented duplicate entries.',
+        thinkingMs,
+        documentStatus: 'completed',
+        reviewItems: [],
+        duplicateDocument: true,
+      };
+      if (cleanIdempotencyKey) {
+        db.prepare(
+          `INSERT OR REPLACE INTO idempotency_keys (key, response_json, created_at) VALUES (?, ?, ?)`
+        ).run(cleanIdempotencyKey, JSON.stringify(dupResponse), now);
+        pruneOldIdempotencyKeys();
+      }
+      return dupResponse;
+    }
+
+    if (attachmentsToAnalyze.length > 0 && !hasGeminiKey) {
+      throw new Error(
+        'Document understanding is unavailable right now because the workspace AI key is missing in Settings > Secrets.'
+      );
+    }
+
+    if (duplicateHits.length > 0 && attachmentsToAnalyze.length > 0) {
+      processSteps.push({
+        content: `Skipped ${duplicateHits.length} duplicate file(s); analyzing ${attachmentsToAnalyze.length} new file(s)`,
+        status: 'completed',
+      });
+    }
+  }
   const recentActionHints = getRecentActionHintsForConversation(conversationId);
   const pendingClarification = getPendingClarificationForConversation(conversationId);
   const knowledgeContext = retrieveKnowledgeContext(effectiveText, activeLanguage);
@@ -2310,16 +2495,17 @@ export async function processAssistantCommand(params: {
   const validationWarnings: string[] = [];
 
   const preCalc =
-    !passAudioToParser && effectiveText
+    !passAudioToParser && !hasAttachments && effectiveText
       ? parseLiveUtteranceDeterministically(effectiveText)
       : null;
 
   const currencyOnlyMatch =
-    !passAudioToParser && effectiveText
+    !passAudioToParser && !hasAttachments && effectiveText
       ? tryDeterministicCurrencyQuery(knowledgeContext.numberNormalizedText, defaultCurrency)
       : null;
 
   const isPureOpeningGreeting =
+    !hasAttachments &&
     Boolean(effectiveText) &&
     !conversationId &&
     !pendingClarification &&
@@ -2329,6 +2515,7 @@ export async function processAssistantCommand(params: {
     );
 
   const isFollowUpGreeting =
+    !hasAttachments &&
     Boolean(effectiveText) &&
     Boolean(conversationId || recentContext) &&
     !pendingClarification &&
@@ -2337,6 +2524,7 @@ export async function processAssistantCommand(params: {
     );
 
   const isSmallTalkQuestion =
+    !hasAttachments &&
     Boolean(effectiveText) &&
     !pendingClarification &&
     /^(?:how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|kaise\s+ho|kya\s+haal\s+hai|kya\s+kar\s+sakte\s+ho|help)[?!. ]*$/i.test(
@@ -2344,6 +2532,7 @@ export async function processAssistantCommand(params: {
     );
 
   const isPendingClarificationAck =
+    !hasAttachments &&
     Boolean(effectiveText) &&
     Boolean(pendingClarification) &&
     /^(?:ok|okay|theek\s+hai|thik\s+hai|achha|accha|haan|yes|sure|alright)[!. ]*$/i.test(
@@ -2351,6 +2540,7 @@ export async function processAssistantCommand(params: {
     );
 
   const isStandaloneAckOrThanks =
+    !hasAttachments &&
     Boolean(effectiveText) &&
     !pendingClarification &&
     /^(?:thanks?|thank\s+you|shukriya|dhanyawad|ok|okay|theek\s+hai|thik\s+hai|achha|accha|cool|got\s+it|bye|good\s+night)[!. ]*$/i.test(
@@ -2367,7 +2557,8 @@ export async function processAssistantCommand(params: {
     );
 
   const useFastMathPath = Boolean(
-    !currencyOnlyMatch &&
+    !hasAttachments &&
+      !currencyOnlyMatch &&
       !looksLikePhoneOrDateInput &&
       preCalc &&
       preCalc.mathSteps.length >= 1 &&
@@ -2379,7 +2570,7 @@ export async function processAssistantCommand(params: {
 
   // Fast deterministic parser for crystal-clear unambiguous commands, inline corrections, and contextual follow-ups
   const runDeterministicUtteranceMatch = (minConfidence = 0.85) => {
-    if (passAudioToParser || currencyOnlyMatch || useFastMathPath || !effectiveText) {
+    if (passAudioToParser || hasAttachments || currencyOnlyMatch || useFastMathPath || !effectiveText) {
       return null;
     }
     const candidate = parseUtteranceV2Deterministically({
@@ -2405,6 +2596,7 @@ export async function processAssistantCommand(params: {
   };
 
   const deterministicPrecheck =
+    !hasAttachments &&
     !isPureOpeningGreeting &&
     !isFollowUpGreeting &&
     !isSmallTalkQuestion &&
@@ -2756,6 +2948,7 @@ export async function processAssistantCommand(params: {
         text: effectiveText,
         audioBase64: passAudioToParser ? params.audioBase64 : undefined,
         audioMimeType: passAudioToParser ? params.audioMimeType : undefined,
+        attachments: attachmentsToAnalyze.length > 0 ? attachmentsToAnalyze : undefined,
         source: params.source,
         conversationId,
         language: activeLanguage,
@@ -2772,20 +2965,29 @@ export async function processAssistantCommand(params: {
       geminiContextCacheHit = Boolean(geminiResult.contextCacheHit);
       parsed = {
         transcript: geminiResult.transcript,
-        reasoning: geminiResult.reasoning,
+        reasoning: sanitizeUserFacingText(geminiResult.reasoning),
         needsClarification: geminiResult.needsClarification,
-        clarificationQuestion: geminiResult.clarificationQuestion,
-        replyText: geminiResult.replyText,
+        clarificationQuestion: sanitizeUserFacingText(geminiResult.clarificationQuestion),
+        replyText: sanitizeUserFacingText(geminiResult.replyText),
         conversationTitle: geminiResult.conversationTitle,
-        operations: geminiResult.operations,
+        operations:
+          geminiResult.documentQuality === 'unreadable' ||
+          geminiResult.documentQuality === 'no_actionable_content'
+            ? []
+            : geminiResult.operations,
         v2Output: geminiResult.v2Output,
         structuredActions: geminiResult.structuredActions,
         modelUsed: geminiResult.modelUsed,
         intentParsingMs: geminiResult.intentParsingMs,
+        documentQuality: geminiResult.documentQuality,
+        documentSummary: geminiResult.documentSummary,
+        documentStatus: geminiResult.documentStatus,
+        reviewItems: geminiResult.reviewItems,
       };
 
-      // Guard against Gemini returning a generic greeting loop or empty fallback instead of intent routing
+      // Guard against model returning a generic greeting loop or empty fallback instead of intent routing
       if (
+        !hasAttachments &&
         parsed.operations.length === 0 &&
         (isDisallowedGenericGreeting(parsed.replyText) ||
           (!parsed.needsClarification &&
@@ -2827,45 +3029,75 @@ export async function processAssistantCommand(params: {
       });
     } catch (geminiErr: unknown) {
       const msg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      const rescuedDeterministic = runDeterministicUtteranceMatch(0.8);
-      const rescuedKbFallback = !rescuedDeterministic ? runOfflineKbFallback() : null;
-      if (rescuedDeterministic) {
-        console.warn('[Gemini Fallback] Using deterministic parser due to:', msg);
+      if (hasAttachments) {
+        console.error('[Document Understanding Error]', msg);
         intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
-        modelUsed = 'deterministic-fallback';
-        processSteps.push({
-          content: `Segmented ${rescuedDeterministic.v2Output.actions.length} action(s) (${rescuedDeterministic.ruleLabel})`,
-          status: 'completed',
-        });
+        modelUsed = 'document-error';
+        const safeErr = sanitizeUserFacingText(msg);
         parsed = {
-          transcript: rescuedDeterministic.transcript,
-          reasoning: rescuedDeterministic.reasoning,
-          needsClarification: rescuedDeterministic.needsClarification,
-          clarificationQuestion: rescuedDeterministic.clarificationQuestion,
-          replyText:
-            accumulatedCalcOverride?.equation || rescuedDeterministic.replyText,
-          conversationTitle: rescuedDeterministic.conversationTitle,
-          operations: rescuedDeterministic.operations,
-          v2Output: rescuedDeterministic.v2Output,
+          transcript: effectiveText || `[Attached: ${validatedAttachments.map((a) => a.name).join(', ')}]`,
+          reasoning: 'Could not read the uploaded file reliably.',
+          needsClarification: false,
+          clarificationQuestion: '',
+          replyText: safeErr || 'Could not read the uploaded file clearly. Please try uploading a clearer image or PDF.',
+          conversationTitle: validatedAttachments[0]?.name?.slice(0, 40) || 'Document',
+          operations: [],
+          v2Output: {
+            actions: [],
+            needs_clarification: false,
+            clarification_question: null,
+          },
+          documentQuality: 'unreadable',
+          documentStatus: 'failed',
+          reviewItems: [],
         };
-      } else if (rescuedKbFallback) {
-        console.warn('[Gemini Fallback] Using offline KB fallback due to:', msg);
-        intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
-        modelUsed = 'offline-kb-fallback';
         processSteps.push({
-          content: `Matched offline rule (${rescuedKbFallback.ruleLabel})`,
+          content: 'Document analysis could not complete cleanly',
           status: 'completed',
         });
-        parsed = rescuedKbFallback.parsed;
       } else {
-        console.error('[Gemini Intent Failure] Preserving transcript & asking clarification:', msg);
-        intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
-        modelUsed = 'clarify-fallback';
-        parsed = buildClarificationFallbackPayload(`Intent parsing fallback after error: ${msg}`);
-        processSteps.push({
-          content: 'Preserved transcript and asked for clarification after parser failure',
-          status: 'completed',
-        });
+        const rescuedDeterministic = runDeterministicUtteranceMatch(0.8);
+        const rescuedKbFallback = !rescuedDeterministic ? runOfflineKbFallback() : null;
+        if (rescuedDeterministic) {
+          console.warn('[Intent Fallback] Using deterministic parser due to:', msg);
+          intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+          modelUsed = 'deterministic-fallback';
+          processSteps.push({
+            content: `Segmented ${rescuedDeterministic.v2Output.actions.length} action(s) (${rescuedDeterministic.ruleLabel})`,
+            status: 'completed',
+          });
+          parsed = {
+            transcript: rescuedDeterministic.transcript,
+            reasoning: rescuedDeterministic.reasoning,
+            needsClarification: rescuedDeterministic.needsClarification,
+            clarificationQuestion: rescuedDeterministic.clarificationQuestion,
+            replyText:
+              accumulatedCalcOverride?.equation || rescuedDeterministic.replyText,
+            conversationTitle: rescuedDeterministic.conversationTitle,
+            operations: rescuedDeterministic.operations,
+            v2Output: rescuedDeterministic.v2Output,
+          };
+        } else if (rescuedKbFallback) {
+          console.warn('[Intent Fallback] Using offline KB fallback due to:', msg);
+          intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+          modelUsed = 'offline-kb-fallback';
+          processSteps.push({
+            content: `Matched offline rule (${rescuedKbFallback.ruleLabel})`,
+            status: 'completed',
+          });
+          parsed = rescuedKbFallback.parsed;
+        } else {
+          console.error('[Intent Failure] Preserving transcript & asking clarification:', msg);
+          intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+          modelUsed = 'clarify-fallback';
+          parsed = buildClarificationFallbackPayload(
+            `Intent parsing fallback after error: ${sanitizeUserFacingText(msg)}`
+          );
+          processSteps.push({
+            content: 'Preserved transcript and asked for clarification after parser failure',
+            status: 'completed',
+          });
+        }
       }
     }
   } else if (offlineFallbackMatch) {
@@ -2880,7 +3112,7 @@ export async function processAssistantCommand(params: {
     intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
     modelUsed = 'clarify-fallback';
     parsed = buildClarificationFallbackPayload(
-      'Utterance did not match a deterministic rule and GEMINI_API_KEY is not configured; preserved transcript for clarification.'
+      'Utterance did not match a deterministic rule and the smart understanding key is unavailable; preserved transcript for clarification.'
     );
     processSteps.push({
       content: 'Preserved transcript and asked for clarification',
@@ -2890,6 +3122,16 @@ export async function processAssistantCommand(params: {
 
   const persistStartedAt = Date.now();
   const safeOperations = sanitizeOperations(parsed.operations, localTodayYmd);
+  const reviewItems = Array.isArray(parsed.reviewItems) ? parsed.reviewItems : [];
+  const computedDocStatus: DocumentProcessingStatus | undefined = hasAttachments
+    ? parsed.documentStatus ||
+      (parsed.documentQuality === 'unreadable'
+        ? 'failed'
+        : reviewItems.length > 0
+        ? 'needs_review'
+        : 'completed')
+    : undefined;
+
   // Rule 17: Clear actions execute even if another action in the same turn requires clarification
   const needsClarification = Boolean(parsed.needsClarification || parsed.v2Output?.needs_clarification);
   const clarificationQuestion = needsClarification
@@ -2902,7 +3144,7 @@ export async function processAssistantCommand(params: {
   if (!conversationId) {
     const convTitle =
       parsed.conversationTitle ||
-      (effectiveText || parsed.transcript).slice(0, 40) ||
+      (effectiveText || parsed.transcript || validatedAttachments[0]?.name || '').slice(0, 40) ||
       'Conversation';
     const info = db
       .prepare(
@@ -2914,7 +3156,13 @@ export async function processAssistantCommand(params: {
     db.prepare(`UPDATE conversations SET updated_at = ? WHERE id = ?`).run(now, conversationId);
   }
 
-  const finalUserTranscript = effectiveText || parsed.transcript || '';
+  const attachmentTag = hasAttachments
+    ? `[Attached: ${validatedAttachments.map((a) => a.name).join(', ')}]`
+    : '';
+  const finalUserTranscript =
+    [effectiveText || (!hasAttachments ? parsed.transcript : ''), attachmentTag]
+      .filter(Boolean)
+      .join('\n') || parsed.transcript || '';
   const deterministicCalc = preCalc || parseLiveUtteranceDeterministically(finalUserTranscript);
 
   const userMsgInfo = db
@@ -3054,19 +3302,31 @@ export async function processAssistantCommand(params: {
   });
   recordIntentAndCalcTx();
 
-  const replyText = buildConfirmedReplyText({
-    executedActions,
-    defaultCurrency,
-    geminiReply: parsed.replyText,
-    language: activeLanguage,
-    mathEquation:
-      fastMathEquationOverride ||
-      (deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null),
-    needsClarification,
-    clarificationQuestion,
-    rawUserText: finalUserTranscript,
-    allowGreeting: isPureOpeningGreeting,
-  });
+  const rawReplyText =
+    hasAttachments &&
+    executedActions.length === 0 &&
+    parsed.replyText &&
+    parsed.replyText.trim()
+      ? parsed.replyText.trim()
+      : buildConfirmedReplyText({
+          executedActions,
+          defaultCurrency,
+          geminiReply: parsed.replyText,
+          language: activeLanguage,
+          mathEquation:
+            fastMathEquationOverride ||
+            (deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null),
+          needsClarification,
+          clarificationQuestion,
+          rawUserText: finalUserTranscript,
+          allowGreeting: isPureOpeningGreeting,
+        });
+  const replyText =
+    reviewItems.length > 0 && executedActions.length === 0 && !rawReplyText.toLowerCase().includes('review')
+      ? sanitizeUserFacingText(
+          `${rawReplyText} Please review and confirm the ${reviewItems.length} flagged item(s) below before saving.`
+        )
+      : sanitizeUserFacingText(rawReplyText);
 
   const thinkingMs = Math.max(15, Date.now() - startedAt);
   const actionPersistenceMs = Math.max(1, Date.now() - persistStartedAt);
@@ -3076,26 +3336,51 @@ export async function processAssistantCommand(params: {
           .map((a) => `${a.targetSection.replace('_', ' ')}: ${a.summary}`)
           .join('; ')
       : '';
-  const finalReasoning =
+  const rawFinalReasoning =
     parsed.reasoning && actionBreakdown
-      ? `${parsed.reasoning}\n\nCommitted to SQLite: ${actionBreakdown}.`
+      ? `${parsed.reasoning}\n\nVerified saved: ${actionBreakdown}.`
       : parsed.reasoning ||
         (actionBreakdown
-          ? `Identified and committed ${executedActions.length} update(s): ${actionBreakdown}.`
+          ? `Identified and verified ${executedActions.length} update(s): ${actionBreakdown}.`
           : `Answered directly using your current ${defaultCurrency} workspace snapshot.`);
+  const finalReasoning = sanitizeUserFacingText(rawFinalReasoning);
+  const sanitizedSteps = processSteps.map((st) => ({
+    ...st,
+    content: sanitizeUserFacingText(st.content),
+  }));
 
   db.prepare(
-    `UPDATE messages SET raw_text = ?, actions_json = ?, trace_steps_json = ?, reasoning = ?, thinking_ms = ?, needs_clarification = ?, clarification_question = ? WHERE id = ?`
+    `UPDATE messages
+     SET raw_text = ?, actions_json = ?, trace_steps_json = ?, reasoning = ?, thinking_ms = ?, needs_clarification = ?, clarification_question = ?, review_items_json = ?, document_status = ?
+     WHERE id = ?`
   ).run(
     replyText,
     JSON.stringify(executedActions),
-    JSON.stringify(processSteps),
+    JSON.stringify(sanitizedSteps),
     finalReasoning,
     thinkingMs,
     needsClarification ? 1 : 0,
     clarificationQuestion,
+    JSON.stringify(reviewItems),
+    computedDocStatus ?? null,
     assistantMessageId
   );
+
+  if (attachmentsToAnalyze.length > 0 && computedDocStatus !== 'failed') {
+    for (const att of attachmentsToAnalyze) {
+      saveProcessedDocumentMetadata({
+        userKey: activeUserKey,
+        fileHash: att.sha256,
+        fileName: att.name,
+        mimeType: att.mimeType,
+        fileSize: att.sizeBytes,
+        conversationId,
+        messageId: assistantMessageId,
+        status: computedDocStatus || 'completed',
+        actions: executedActions,
+      });
+    }
+  }
 
   appendConversationContextCache(conversationId, [
     { role: 'user', raw_text: finalUserTranscript, actions_json: '[]' },
@@ -3211,10 +3496,12 @@ export async function processAssistantCommand(params: {
     actions: executedActions,
     v2Actions: parsed.v2Output?.actions,
     structuredActions: parsed.structuredActions,
-    processSteps,
+    processSteps: sanitizedSteps,
     reasoning: finalReasoning,
     thinkingMs,
     timings,
+    documentStatus: computedDocStatus,
+    reviewItems: reviewItems.length > 0 ? reviewItems : undefined,
   };
 
   if (cleanIdempotencyKey) {
@@ -3225,6 +3512,209 @@ export async function processAssistantCommand(params: {
   }
 
   return responsePayload;
+}
+
+export function confirmReviewedDocumentActions(params: {
+  messageId: number;
+  approvedItems: ReviewActionDraft[];
+  language?: AppLanguage;
+  timezone?: string;
+  timezoneOffsetMinutes?: number;
+}): {
+  ok: boolean;
+  conversationId: number;
+  assistantMessageId: number;
+  actions: ExecutedActionRecord[];
+  replyText: string;
+  documentStatus: DocumentProcessingStatus;
+} {
+  const msg = db
+    .prepare(
+      `SELECT id, conversation_id, source, raw_text, actions_json, transcript_language
+       FROM messages
+       WHERE id = ? AND role = 'assistant'`
+    )
+    .get(params.messageId) as
+    | {
+        id: number;
+        conversation_id: number;
+        source: ActionSource;
+        raw_text: string;
+        actions_json: string;
+        transcript_language: AppLanguage;
+      }
+    | undefined;
+
+  if (!msg) {
+    throw new Error('Assistant message for review was not found.');
+  }
+
+  const profile = getProfile();
+  const defaultCurrency = profile.currency || 'INR';
+  const activeLanguage = params.language || msg.transcript_language || profile.language || 'English';
+  const tzCtx = resolveTimezoneContext({
+    requestedTimezone: params.timezone,
+    requestedOffsetMinutes: params.timezoneOffsetMinutes,
+    profileTimezone: profile.timezone,
+  });
+
+  const ops: ParsedOperation[] = [];
+  for (const draft of params.approvedItems) {
+    const cleanLabel = (draft.label || '').trim();
+    if (!cleanLabel) continue;
+
+    if (draft.actionType === 'expense_add') {
+      const amount = Number(draft.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error(`Please provide a valid positive amount for expense "${cleanLabel}".`);
+      }
+      ops.push({
+        type: 'expense_add',
+        item: cleanLabel,
+        amount,
+        amountPaise: Math.round(amount * 100),
+        currency: (draft.currency || defaultCurrency).toUpperCase(),
+        category: draft.category?.trim() || 'Other',
+        date: validateAndNormalizeDate(draft.date ?? undefined, tzCtx.todayYmd),
+        expense_time: tzCtx.localTimeHm,
+        notes: draft.content?.trim() || undefined,
+      });
+    } else if (draft.actionType === 'grocery_add') {
+      ops.push({
+        type: 'grocery_add',
+        item: cleanLabel,
+        quantity: draft.quantity?.trim() || '',
+        needed_date: draft.date
+          ? validateAndNormalizeDate(draft.date, tzCtx.todayYmd)
+          : undefined,
+        category: draft.category?.trim() || 'Groceries',
+      });
+    } else if (draft.actionType === 'reminder_add') {
+      let dueIso = '';
+      let isAllDay = Boolean(draft.isAllDay);
+      const rawDate = (draft.dueAt || draft.date || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+        isAllDay = true;
+        const utcMs = Date.parse(`${rawDate}T09:00:00.000Z`);
+        dueIso = new Date(utcMs + tzCtx.timezoneOffsetMinutes * 60 * 1000).toISOString();
+      } else if (rawDate && !Number.isNaN(Date.parse(rawDate))) {
+        dueIso = new Date(rawDate).toISOString();
+      } else {
+        const smart = parseSmartReminderTime(cleanLabel, tzCtx.timezoneOffsetMinutes);
+        dueIso = smart || new Date(Date.now() + 3600000).toISOString();
+      }
+      ops.push({
+        type: 'reminder_add',
+        title: cleanLabel,
+        due_at: dueIso,
+        isAllDay,
+      });
+    } else if (draft.actionType === 'money_lent_add') {
+      const amount = Number(draft.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error(`Please provide a valid positive amount for "${cleanLabel}".`);
+      }
+      ops.push({
+        type: 'money_lent_add',
+        person: cleanLabel,
+        amount,
+        amountPaise: Math.round(amount * 100),
+        currency: (draft.currency || defaultCurrency).toUpperCase(),
+        date: validateAndNormalizeDate(draft.date ?? undefined, tzCtx.todayYmd),
+        notes: draft.content?.trim() || undefined,
+      });
+    } else if (draft.actionType === 'money_lent_repaid') {
+      ops.push({
+        type: 'money_lent_repaid',
+        person: cleanLabel,
+        matchQuery: cleanLabel,
+      });
+    } else if (draft.actionType === 'thought_add') {
+      ops.push({
+        type: 'thought_add',
+        content: cleanLabel,
+        topic: draft.topic?.trim() || 'General',
+      });
+    }
+  }
+
+  let existingActions: ExecutedActionRecord[] = [];
+  try {
+    existingActions = JSON.parse(msg.actions_json || '[]') as ExecutedActionRecord[];
+  } catch {
+    existingActions = [];
+  }
+
+  const newlyExecuted =
+    ops.length > 0
+      ? executeOperationsInTx({
+          operations: ops,
+          conversationId: msg.conversation_id,
+          assistantMessageId: msg.id,
+          source: msg.source === 'voice' ? 'voice' : 'text',
+          defaultCurrency,
+          timezone: tzCtx.timezone,
+          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+          rawInputText: msg.raw_text,
+          idempotencyPrefix: `review:${msg.id}:${Date.now()}`,
+        })
+      : [];
+
+  const mergedActions = [...existingActions, ...newlyExecuted];
+  const confirmedText =
+    newlyExecuted.length > 0
+      ? buildConfirmedReplyText({
+          executedActions: newlyExecuted,
+          defaultCurrency,
+          geminiReply: '',
+          language: activeLanguage,
+          rawUserText: msg.raw_text,
+        })
+      : 'Review completed with no new items saved.';
+
+  db.prepare(
+    `UPDATE messages
+     SET raw_text = ?, actions_json = ?, review_items_json = '[]', document_status = 'completed'
+     WHERE id = ?`
+  ).run(confirmedText, JSON.stringify(mergedActions), msg.id);
+
+  db.prepare(
+    `UPDATE processed_documents SET status = 'completed', actions_json = ? WHERE message_id = ?`
+  ).run(JSON.stringify(mergedActions), msg.id);
+
+  const activeUserKey = resolveActiveUserKey();
+  for (const act of newlyExecuted) {
+    const shorthand =
+      (act.editableFields.item || act.editableFields.person || act.editableFields.title || '')
+        .trim()
+        .toLowerCase();
+    recordConfirmedLearningMemory({
+      userKey: activeUserKey,
+      originalPhrase: act.summary,
+      normalizedMeaning: act.summary,
+      detectedIntent: act.actionType,
+      extractedEntities: { ...act.editableFields, actionType: act.actionType },
+      userShorthand: shorthand,
+      languagePreference: activeLanguage,
+      confirmedAction: act.summary,
+      targetSection: act.targetSection,
+      category: act.editableFields.category || '',
+      confidenceScore: 0.95,
+      isUserCorrection: false,
+      isConfirmed: true,
+    });
+  }
+
+  invalidateConversationContextCache(msg.conversation_id);
+
+  return {
+    ok: true,
+    conversationId: msg.conversation_id,
+    assistantMessageId: msg.id,
+    actions: mergedActions,
+    replyText: confirmedText,
+    documentStatus: 'completed',
+  };
 }
 
 export function updateExistingActionRecord(params: {

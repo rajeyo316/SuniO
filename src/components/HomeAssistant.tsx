@@ -12,10 +12,10 @@ import {
   LoaderCircleIcon,
   Mic,
   MicOff,
+  PaperclipIcon,
   Pencil,
   PencilIcon,
   PhoneOff,
-  PlusIcon,
   RefreshCcwIcon,
   ThumbsDownIcon,
   ThumbsUpIcon,
@@ -29,6 +29,7 @@ import {
   AttachmentActions,
   AttachmentContent,
   AttachmentMedia,
+  AttachmentSubtitle,
   AttachmentTitle,
 } from '@/components/ui/attachment';
 import {
@@ -64,17 +65,21 @@ import {
 import type {
   ActionTargetSection,
   AppLanguage,
+  AssistantAttachmentInput,
   ConversationMessage,
+  DocumentProcessingStatus,
   ElevenLabsMessageItem,
   ExecutedActionRecord,
   MessageFeedback,
   ProcessTraceStep,
+  ReviewActionDraft,
   UserProfile,
   WorkspaceSection,
 } from '../types';
 import { GlassIrisOrb, type OrbState } from './GlassIrisOrb';
 import { GreetingText } from './GreetingText';
 import { LiveCalculator } from './LiveCalculator';
+import { PromptPlaceholder } from './PromptPlaceholder';
 import ThoughtLine from './ThoughtLine';
 import VoicePill, { type VoicePillStopReason } from './VoicePill';
 import { MagneticButton, SplitHeading } from './SunioMotion';
@@ -82,7 +87,57 @@ import { MagneticButton, SplitHeading } from './SunioMotion';
 type ComposerAttachmentFile = {
   id: string;
   name: string;
+  mimeType: string;
+  size: number;
+  dataBase64: string;
+  previewUrl?: string;
 };
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const SUPPORTED_UPLOAD_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+
+function inferAttachmentMimeType(file: File): string {
+  const direct = (file.type || '').trim().toLowerCase();
+  if (direct === 'image/jpg') return 'image/jpeg';
+  if (SUPPORTED_UPLOAD_MIME_TYPES.has(direct)) return direct;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  return direct;
+}
+
+function readFileAsBase64DataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      if (!result || commaIdx === -1) {
+        reject(new Error(`Unable to read "${file.name}".`));
+        return;
+      }
+      resolve({
+        dataUrl: result,
+        base64: result.slice(commaIdx + 1),
+      });
+    };
+    reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
+    reader.readAsDataURL(file);
+  });
+}
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -243,6 +298,14 @@ function HomeAssistantStage({
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<ComposerAttachmentFile[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragCounterRef = useRef(0);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [docStageIdx, setDocStageIdx] = useState(0);
+  const [reviewDraftsByMsgId, setReviewDraftsByMsgId] = useState<
+    Record<number, Array<ReviewActionDraft & { selected: boolean }>>
+  >({});
+  const [confirmingReviewMsgId, setConfirmingReviewMsgId] = useState<number | null>(null);
   const composerFormRef = useRef<HTMLFormElement>(null);
   const composerFileInputRef = useRef<HTMLInputElement>(null);
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
@@ -253,6 +316,7 @@ function HomeAssistantStage({
     text: string;
     source: 'voice' | 'text';
     hasAudio?: boolean;
+    attachmentNames?: string[];
   } | null>(null);
 
   const [editingActionId, setEditingActionId] = useState<string | null>(null);
@@ -1036,11 +1100,13 @@ function HomeAssistantStage({
   useEffect(() => {
     if (orbState !== 'understanding') {
       setThinkingStepIdx(0);
+      setDocStageIdx(0);
       return undefined;
     }
     const timer = setInterval(() => {
-      setThinkingStepIdx((prev) => Math.min(prev + 1, 3));
-    }, 240);
+      setThinkingStepIdx((prev) => Math.min(prev + 1, 4));
+      setDocStageIdx((prev) => Math.min(prev + 1, 4));
+    }, 650);
     return () => clearInterval(timer);
   }, [orbState]);
 
@@ -1059,6 +1125,28 @@ function HomeAssistantStage({
     const raw = (pendingUserTurn?.text || '').trim();
     const preview = raw.length > 46 ? `${raw.slice(0, 43)}...` : raw;
     const parsedPreview = parseLiveUtteranceDeterministically(raw);
+
+    if (pendingUserTurn?.attachmentNames && pendingUserTurn.attachmentNames.length > 0) {
+      const stages = [
+        uploadProgress !== null && uploadProgress < 100
+          ? `Uploading (${uploadProgress}%)`
+          : 'Uploading',
+        'Reading document',
+        'Understanding content',
+        'Organizing information',
+        'Saving records',
+      ];
+      const activeIdx =
+        uploadProgress !== null && uploadProgress < 100
+          ? 0
+          : Math.min(4, Math.max(1, docStageIdx));
+      return stages.map((content, idx) => ({
+        content,
+        status:
+          idx < activeIdx ? 'completed' : idx === activeIdx ? 'in_progress' : 'pending',
+      }));
+    }
+
     const steps: string[] = [];
 
     if (pendingUserTurn?.hasAudio && !preview) {
@@ -1115,17 +1203,30 @@ function HomeAssistantStage({
           ? 'in_progress'
           : 'pending',
     }));
-  }, [currency, pendingUserTurn?.hasAudio, pendingUserTurn?.source, pendingUserTurn?.text, thinkingStepIdx]);
+  }, [
+    currency,
+    docStageIdx,
+    pendingUserTurn?.attachmentNames,
+    pendingUserTurn?.hasAudio,
+    pendingUserTurn?.source,
+    pendingUserTurn?.text,
+    thinkingStepIdx,
+    uploadProgress,
+  ]);
 
   const submitToAssistant = useCallback(
     async (opts: {
       text?: string;
       audioBase64?: string;
       audioMimeType?: string;
+      attachments?: AssistantAttachmentInput[];
       source: 'voice' | 'text';
     }) => {
+      const attachmentNames = (opts.attachments || []).map((a) => a.name);
+      const attachmentLabel =
+        attachmentNames.length > 0 ? `[Attached: ${attachmentNames.join(', ')}]` : '';
       const displayText =
-        opts.text?.trim() ||
+        [opts.text?.trim(), attachmentLabel].filter(Boolean).join('\n') ||
         (opts.audioBase64 ? 'Transcribing voice message...' : '');
 
       setTypedInput('');
@@ -1134,28 +1235,44 @@ function HomeAssistantStage({
       setEditingCalcStepId(null);
       setIsEditingTranscript(false);
       setErrorMessage(null);
+      setDocStageIdx(0);
+      setUploadProgress(attachmentNames.length > 0 ? 5 : null);
       setPendingUserTurn({
         text: displayText,
         source: opts.source,
         hasAudio: Boolean(opts.audioBase64),
+        attachmentNames: attachmentNames.length > 0 ? attachmentNames : undefined,
       });
       setOrbState('understanding');
 
       try {
-        const res = await api.processCommand({
-          text: opts.text,
-          audioBase64: opts.audioBase64,
-          audioMimeType: opts.audioMimeType,
-          source: opts.source,
-          conversationId,
-          language,
-          timezone:
-            typeof Intl !== 'undefined'
-              ? Intl.DateTimeFormat().resolvedOptions().timeZone
-              : 'UTC',
-          timezoneOffsetMinutes: new Date().getTimezoneOffset(),
-          idempotencyKey: makeIdempotencyKey(),
-        });
+        const res = await api.processCommand(
+          {
+            text: opts.text,
+            audioBase64: opts.audioBase64,
+            audioMimeType: opts.audioMimeType,
+            attachments: opts.attachments,
+            source: opts.source,
+            conversationId,
+            language,
+            timezone:
+              typeof Intl !== 'undefined'
+                ? Intl.DateTimeFormat().resolvedOptions().timeZone
+                : 'UTC',
+            timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+            idempotencyKey: makeIdempotencyKey(),
+          },
+          {
+            onUploadProgress: (pct) => {
+              setUploadProgress(pct);
+              if (pct >= 100) {
+                setDocStageIdx((curr) => Math.max(curr, 1));
+              }
+            },
+          }
+        );
+
+        setUploadProgress(null);
 
         const nowIso = new Date().toISOString();
         const userMsg: ConversationMessage = {
@@ -1184,6 +1301,8 @@ function HomeAssistantStage({
           reasoning: res.reasoning,
           thinking_ms: res.thinkingMs,
           feedback: null,
+          review_items: res.reviewItems,
+          document_status: res.documentStatus,
           created_at: nowIso,
         };
 
@@ -1213,6 +1332,7 @@ function HomeAssistantStage({
           setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
         }, 900);
       } catch (err: unknown) {
+        setUploadProgress(null);
         const msg = err instanceof Error ? err.message : 'Unable to process request.';
         setPendingUserTurn(null);
         setErrorMessage(msg);
@@ -1825,7 +1945,7 @@ function HomeAssistantStage({
       return;
     }
 
-    // Ensure Gemini Tap to Speak hardware/context is completely torn down first
+    // Ensure Tap to Speak hardware/context is completely torn down first
     if (orbState === 'listening' || isListeningActiveRef.current) {
       await stopListening('cancel');
     } else {
@@ -1962,36 +2082,122 @@ function HomeAssistantStage({
     (typedInput.trim().length > 0 || attachedFiles.length > 0) &&
     orbState !== 'understanding';
 
-  const handleComposerAttach = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = event.target.files;
-    if (!selected) return;
+  const processSelectedFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
 
-    setAttachedFiles((current) => [
-      ...current,
-      ...Array.from(selected, (file) => ({
-        id: makeIdempotencyKey(),
-        name: file.name,
-      })),
-    ]);
+      const remainingSlots = Math.max(0, 5 - attachedFiles.length);
+      if (remainingSlots <= 0) {
+        setErrorMessage('You can attach up to 5 images or PDFs per message.');
+        return;
+      }
+
+      const toProcess = files.slice(0, remainingSlots);
+      const loaded: ComposerAttachmentFile[] = [];
+
+      for (const file of toProcess) {
+        const mimeType = inferAttachmentMimeType(file);
+        const isSupported = SUPPORTED_UPLOAD_MIME_TYPES.has(mimeType);
+        if (!isSupported) {
+          setErrorMessage(
+            `Unsupported file "${file.name}". Please upload JPG, JPEG, PNG, WEBP, or PDF files.`
+          );
+          continue;
+        }
+        if (file.size <= 0) {
+          setErrorMessage(`"${file.name}" is empty.`);
+          continue;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+          setErrorMessage(`"${file.name}" exceeds the 10 MB limit.`);
+          continue;
+        }
+        try {
+          const { dataUrl, base64 } = await readFileAsBase64DataUrl(file);
+          loaded.push({
+            id: makeIdempotencyKey(),
+            name: file.name,
+            mimeType,
+            size: file.size,
+            dataBase64: base64,
+            previewUrl: mimeType.startsWith('image/') ? dataUrl : undefined,
+          });
+        } catch (err: unknown) {
+          setErrorMessage(err instanceof Error ? err.message : `Failed to read "${file.name}".`);
+        }
+      }
+
+      if (loaded.length > 0) {
+        setErrorMessage(null);
+        setAttachedFiles((current) => [...current, ...loaded]);
+      }
+    },
+    [attachedFiles.length]
+  );
+
+  const handleComposerAttach = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = event.target.files;
+    if (!selected || selected.length === 0) return;
+    await processSelectedFiles(selected);
     event.target.value = '';
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setIsDraggingFiles(false);
+    if (orbState === 'understanding') return;
+    void processSelectedFiles(e.dataTransfer.files);
   };
 
   const handleTextSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const cleaned = typedInput.trim();
     if ((!cleaned && attachedFiles.length === 0) || orbState === 'understanding') return;
-    const attachmentSummary =
-      attachedFiles.length > 0
-        ? `[Attached: ${attachedFiles.map((f) => f.name).join(', ')}]`
-        : '';
-    const finalText = [cleaned, attachmentSummary].filter(Boolean).join('\n');
+    const attachmentsPayload: AssistantAttachmentInput[] = attachedFiles.map((f) => ({
+      name: f.name,
+      mimeType: f.mimeType,
+      size: f.size,
+      dataBase64: f.dataBase64,
+    }));
     if (isAgentActive) {
       handleStopAgentSession();
     }
     setAgentPanelOpen(false);
     setAgentError(null);
     setAttachedFiles([]);
-    void submitToAssistant({ text: finalText, source: 'text' });
+    void submitToAssistant({
+      text: cleaned || undefined,
+      attachments: attachmentsPayload.length > 0 ? attachmentsPayload : undefined,
+      source: 'text',
+    });
   };
 
   const handleTranscriptEditSubmit = (e: React.FormEvent) => {
@@ -2005,9 +2211,64 @@ function HomeAssistantStage({
     setEditingActionId(action.id);
     const draft: Record<string, string> = {};
     for (const [k, v] of Object.entries(action.editableFields)) {
+      if (k === 'is_all_day') continue;
       draft[k] = v !== undefined && v !== null ? String(v) : '';
     }
     setEditDraft(draft);
+  };
+
+  const getReviewDrafts = (msg: ConversationMessage) => {
+    if (reviewDraftsByMsgId[msg.id]) {
+      return reviewDraftsByMsgId[msg.id];
+    }
+    return (msg.review_items || []).map((item) => ({
+      ...item,
+      selected: true,
+    }));
+  };
+
+  const updateReviewDraft = (
+    msg: ConversationMessage,
+    draftId: string,
+    patch: Partial<ReviewActionDraft & { selected: boolean }>
+  ) => {
+    setReviewDraftsByMsgId((prev) => {
+      const base = prev[msg.id] ?? (msg.review_items || []).map((it) => ({ ...it, selected: true }));
+      return {
+        ...prev,
+        [msg.id]: base.map((it) => (it.id === draftId ? { ...it, ...patch } : it)),
+      };
+    });
+  };
+
+  const handleConfirmReviewItems = async (msg: ConversationMessage) => {
+    const drafts = getReviewDrafts(msg);
+    const approved = drafts.filter((d) => d.selected).map(({ selected: _sel, ...rest }) => rest);
+    if (approved.length === 0) {
+      setErrorMessage('Select at least one item to confirm and save.');
+      return;
+    }
+    setConfirmingReviewMsgId(msg.id);
+    setErrorMessage(null);
+    try {
+      const res = await api.confirmReviewedActions({
+        messageId: msg.id,
+        conversationId: msg.conversation_id,
+        approvedItems: approved,
+        language,
+      });
+      await onConversationUpdated(res.conversationId);
+      await onDataMutated();
+      setReviewDraftsByMsgId((prev) => {
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to confirm selected items.');
+    } finally {
+      setConfirmingReviewMsgId(null);
+    }
   };
 
   const saveEditedAction = async (
@@ -2129,11 +2390,11 @@ function HomeAssistantStage({
             <span className="text-[11.5px] uppercase tracking-[0.08em] text-[#2F6BFF] shrink-0">
               {SECTION_LABELS[action.targetSection]}
             </span>
-            <span className="text-[#6E6E6E]">·</span>
+            <span className="text-[#4b4e57]">·</span>
             <span className="text-[13.5px] text-white group-hover:text-[#2F6BFF] transition-colors truncate">
               {action.summary}
             </span>
-            <ArrowRight className="w-3.5 h-3.5 text-[#6E6E6E] group-hover:text-[#2F6BFF] group-hover:translate-x-0.5 transition-all shrink-0" />
+            <ArrowRight className="w-3.5 h-3.5 text-[#4b4e57] group-hover:text-[#2F6BFF] group-hover:translate-x-0.5 transition-all shrink-0" />
           </button>
 
           {!isDeleted && Object.keys(action.editableFields).length > 0 && (
@@ -2141,7 +2402,7 @@ function HomeAssistantStage({
               type="button"
               onClick={() => (isEditing ? setEditingActionId(null) : startEditingAction(action))}
               aria-label={`Edit ${action.summary}`}
-              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8C8C8C] hover:text-white hover:bg-white/[0.06] cursor-pointer shrink-0"
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[#52555e] hover:text-white hover:bg-white/[0.06] cursor-pointer shrink-0"
             >
               {isEditing ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
             </button>
@@ -2149,10 +2410,10 @@ function HomeAssistantStage({
         </div>
 
         {isEditing && (
-          <div className="bg-[#050505] border border-[#1f1f1f] rounded-lg p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="bg-[#050505] border border-[#121215] rounded-lg p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {Object.entries(editDraft).map(([fieldKey, fieldVal]) => (
               <label key={fieldKey} className="flex flex-col gap-1">
-                <span className="text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                <span className="text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                   {fieldKey.replace('_', ' ')}
                 </span>
                 <input
@@ -2162,7 +2423,7 @@ function HomeAssistantStage({
                   onChange={(e) =>
                     setEditDraft((prev) => ({ ...prev, [fieldKey]: e.target.value }))
                   }
-                  className="bg-[#0a0a0a] border border-[#1f1f1f] rounded-md px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                  className="bg-[#030304] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
                 />
               </label>
             ))}
@@ -2170,7 +2431,7 @@ function HomeAssistantStage({
               <button
                 type="button"
                 onClick={() => setEditingActionId(null)}
-                className="px-3 py-1.5 text-[12.5px] text-[#8C8C8C] hover:text-white cursor-pointer"
+                className="px-3 py-1.5 text-[12.5px] text-[#52555e] hover:text-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -2205,7 +2466,29 @@ function HomeAssistantStage({
   const effectiveAudioLevel = isAgentConnected ? agentAudioLevel : audioLevel;
 
   return (
-    <div className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-transparent">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDropFiles}
+      className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-transparent"
+    >
+      {isDraggingFiles && (
+        <div
+          aria-live="polite"
+          className="absolute inset-3 z-50 rounded-2xl bg-[#030304]/92 backdrop-blur-md border-2 border-dashed border-[#2F6BFF]/75 flex flex-col items-center justify-center gap-3 pointer-events-none"
+        >
+          <div className="w-12 h-12 rounded-full bg-[#2F6BFF]/15 border border-[#2F6BFF]/40 flex items-center justify-center text-[#87CEFA]">
+            <PaperclipIcon className="w-5 h-5" />
+          </div>
+          <p className="text-[15px] font-medium text-white">
+            Drop images or PDFs to analyze &amp; save
+          </p>
+          <p className="text-[12.5px] text-[#686c76]">
+            Supports JPG, JPEG, PNG, WEBP, and PDF up to 10 MB
+          </p>
+        </div>
+      )}
       {/* Top atmospheric blue-violet subtle light */}
       <div
         aria-hidden="true"
@@ -2214,7 +2497,7 @@ function HomeAssistantStage({
 
       {/* Minimal Conversation Header */}
       <div className="relative z-20 shrink-0 mb-2">
-        <p className="text-[18px] text-[#D4D4D4] leading-snug">
+        <p className="text-[18px] text-[#d6d8df] leading-snug">
           <GreetingText name={profile?.name} language={language} />
         </p>
       </div>
@@ -2247,9 +2530,9 @@ function HomeAssistantStage({
                       revealKey="home-headline"
                       className="text-[32px] sm:text-[48px] lg:text-[54px] leading-[0.95] text-white tracking-[-0.02em]"
                     >
-                      WHAT'S ON YOUR MIND?
+                      I'M ALL EARS.
                     </SplitHeading>
-                    <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#8C8C8C]">
+                    <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#5c606b]">
                       Say it. Sunio Reminds You When It Matters
                     </p>
                   </div>
@@ -2270,11 +2553,11 @@ function HomeAssistantStage({
                     {isEditingTranscript ? (
                       <form
                         onSubmit={handleTranscriptEditSubmit}
-                        className="bg-[#0a0a0a]/95 backdrop-blur-md border border-[#1f1f1f] rounded-2xl p-4 space-y-3"
+                        className="bg-[#030304]/95 backdrop-blur-md border border-[#121215] rounded-2xl p-4 space-y-3"
                       >
                         {isTranscribingEdit ? (
                           <div className="flex justify-center py-4">
-                            <div className="inline-flex items-center gap-2 text-[13px] text-[#b4b4b4]">
+                            <div className="inline-flex items-center gap-2 text-[13px] text-[#686c76]">
                               <LoaderCircleIcon className="w-4 h-4 animate-spin text-[#87CEFA]" />
                               <span className="shimmer">Transcribing audio...</span>
                             </div>
@@ -2289,14 +2572,14 @@ function HomeAssistantStage({
                             rows={3}
                             autoFocus
                             placeholder="Edit recognized text..."
-                            className="w-full bg-[#000000] border border-[#1f1f1f] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
+                            className="w-full bg-[#000000] border border-[#121215] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
                           />
                         )}
                         <div className="flex items-center justify-center gap-3">
                           <button
                             type="button"
                             onClick={() => void stopListening('cancel')}
-                            className="px-4 py-2 text-[13px] text-[#b4b4b4] hover:text-white cursor-pointer"
+                            className="px-4 py-2 text-[13px] text-[#686c76] hover:text-white cursor-pointer"
                           >
                             Discard
                           </button>
@@ -2310,7 +2593,7 @@ function HomeAssistantStage({
                         </div>
                       </form>
                     ) : (
-                      <div className="bg-[#0a0a0a]/90 backdrop-blur-md border border-[#1f1f1f] rounded-2xl px-5 py-4 text-center space-y-3">
+                      <div className="bg-[#030304]/90 backdrop-blur-md border border-[#121215] rounded-2xl px-5 py-4 text-center space-y-3">
                         <div className="text-[19px] sm:text-[23px] leading-[1.45] text-white font-normal">
                           {liveTranscript ? (
                             <TextReveal
@@ -2324,7 +2607,7 @@ function HomeAssistantStage({
                               {liveTranscript}
                             </TextReveal>
                           ) : (
-                            <span className="text-[#b4b4b4]">
+                            <span className="text-[#686c76]">
                               Listening continuously... pause naturally or correct yourself anytime.
                             </span>
                           )}
@@ -2347,7 +2630,7 @@ function HomeAssistantStage({
                                 }
                               }}
                               placeholder={`Type live words or math (e.g. 100 + 50 - 20)...`}
-                              className="w-full rounded-xl bg-[#000000] border border-[#1f1f1f] px-3.5 py-2 text-[14px] text-white placeholder:text-[#8c8c8c] focus:outline-none focus:border-[#2F6BFF]"
+                              className="w-full rounded-xl bg-[#000000] border border-[#121215] px-3.5 py-2 text-[14px] text-white placeholder:text-[#52555e] focus:outline-none focus:border-[#2F6BFF]"
                             />
                           </div>
                         )}
@@ -2384,10 +2667,10 @@ function HomeAssistantStage({
                               ? conversation.isSpeaking
                                 ? 'bg-[#2F6BFF] animate-pulse'
                                 : 'bg-emerald-400 animate-pulse'
-                              : 'bg-[#8c8c8c]'
+                              : 'bg-[#52555e]'
                           }`}
                         />
-                        <span className="text-[12px] uppercase tracking-[0.1em] text-[#d4d4d4] truncate">
+                        <span className="text-[12px] uppercase tracking-[0.1em] text-[#d6d8df] truncate">
                           {isAgentConnecting
                             ? 'Connecting to ElevenLabs Agent…'
                             : isAgentConnected
@@ -2415,7 +2698,7 @@ function HomeAssistantStage({
                     </div>
 
                     {agentMessages.length === 0 && isAgentActive && (
-                      <div className="rounded-2xl bg-[#0a0a0a]/85 backdrop-blur-md border border-[#1f1f1f] px-5 py-4 text-center text-[14px] text-[#b4b4b4]">
+                      <div className="rounded-2xl bg-[#030304]/85 backdrop-blur-md border border-[#121215] px-5 py-4 text-center text-[14px] text-[#686c76]">
                         {isAgentConnecting
                           ? 'Establishing secure real-time voice session…'
                           : 'Connected. Speak naturally — your conversation and saved Sunio actions appear here.'}
@@ -2432,11 +2715,11 @@ function HomeAssistantStage({
                         <div
                           className={`max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md border ${
                             item.role === 'user'
-                              ? 'bg-[#0a0a0a] text-white border-[#1f1f1f]'
-                              : 'bg-[#0a0a0a]/90 text-white border-white/[0.12]'
+                              ? 'bg-[#030304] text-white border-[#121215]'
+                              : 'bg-[#030304]/90 text-white border-white/[0.12]'
                           }`}
                         >
-                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                             <span>{item.role === 'user' ? 'You' : 'SuniO Agent'}</span>
                             <span>·</span>
                             <span>{item.role === 'user' ? 'voice' : 'ElevenLabs'}</span>
@@ -2463,7 +2746,7 @@ function HomeAssistantStage({
                           {item.role === 'user' &&
                             item.actions &&
                             item.actions.length > 0 && (
-                              <div className="mt-2.5 pt-2 border-t border-[#1f1f1f]">
+                              <div className="mt-2.5 pt-2 border-t border-[#121215]">
                                 {item.actions.map((act) =>
                                   renderActionRow(act, item.assistantMessageId)
                                 )}
@@ -2493,8 +2776,8 @@ function HomeAssistantStage({
                       if (msg.role === 'user') {
                         return (
                           <Message key={msg.id} from="user">
-                            <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#0a0a0a] text-white border border-[#1f1f1f]">
-                              <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                            <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#030304] text-white border border-[#121215]">
+                              <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                                 <span>You</span>
                                 <span>·</span>
                                 <span>{msg.source}</span>
@@ -2574,13 +2857,41 @@ function HomeAssistantStage({
                             </div>
                           )}
 
-                          <MessageContent className="w-full rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#0a0a0a]/90 text-white border border-[#1f1f1f]">
-                            {msg.needs_clarification && (
-                              <div className="mb-1.5 inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.08em] text-[#87CEFA]">
-                                <CircleAlertIcon className="w-3.5 h-3.5" />
-                                <span>Needs clarification</span>
-                              </div>
-                            )}
+                          <MessageContent className="w-full rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#030304]/90 text-white border border-[#121215]">
+                            <div className="flex flex-wrap items-center gap-2 mb-1.5 empty:hidden">
+                              {msg.needs_clarification && (
+                                <div className="inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.08em] text-[#87CEFA]">
+                                  <CircleAlertIcon className="w-3.5 h-3.5" />
+                                  <span>Needs clarification</span>
+                                </div>
+                              )}
+                              {msg.document_status && (
+                                <span
+                                  className={`inline-flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.08em] px-2 py-0.5 rounded-md border ${
+                                    msg.document_status === 'completed'
+                                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                                      : msg.document_status === 'needs_review'
+                                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                                      : 'border-red-500/35 bg-red-500/10 text-red-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full ${
+                                      msg.document_status === 'completed'
+                                        ? 'bg-emerald-400'
+                                        : msg.document_status === 'needs_review'
+                                        ? 'bg-amber-400'
+                                        : 'bg-red-400'
+                                    }`}
+                                  />
+                                  {msg.document_status === 'completed'
+                                    ? 'Completed'
+                                    : msg.document_status === 'needs_review'
+                                    ? 'Needs review'
+                                    : 'Failed'}
+                                </span>
+                              )}
+                            </div>
                             <TextReveal
                               as="p"
                               per="word"
@@ -2594,13 +2905,144 @@ function HomeAssistantStage({
                             </TextReveal>
 
                             {msg.actions && msg.actions.length > 0 && (
-                              <div className="mt-3 pt-2 border-t border-[#1f1f1f]">
+                              <div className="mt-3 pt-2 border-t border-[#121215]">
                                 {msg.actions.map((act) => renderActionRow(act, msg.id))}
                               </div>
                             )}
 
+                            {msg.review_items && msg.review_items.length > 0 && (
+                              <div className="mt-3 pt-3 border-t border-[#121215] space-y-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] uppercase tracking-[0.08em] text-amber-300">
+                                    Review &amp; Confirm Before Saving
+                                  </span>
+                                  <span className="text-[11px] text-[#686c76]">
+                                    Edit fields or uncheck anything to skip
+                                  </span>
+                                </div>
+                                <div className="space-y-2">
+                                  {getReviewDrafts(msg).map((draft) => {
+                                    const sectionLabel =
+                                      draft.targetSection === 'expenses'
+                                        ? 'Expense'
+                                        : draft.targetSection === 'grocery'
+                                        ? 'Grocery'
+                                        : draft.targetSection === 'reminders'
+                                        ? 'Reminder'
+                                        : draft.targetSection === 'money_lent'
+                                        ? 'Money Lent'
+                                        : 'Thought';
+                                    const needsAmt =
+                                      draft.actionType === 'expense_add' ||
+                                      draft.actionType === 'money_lent_add';
+                                    const needsDate =
+                                      draft.actionType === 'expense_add' ||
+                                      draft.actionType === 'reminder_add' ||
+                                      draft.actionType === 'money_lent_add';
+                                    return (
+                                      <div
+                                        key={draft.id}
+                                        className="rounded-xl bg-[#050507] border border-[#121215] p-2.5 space-y-2"
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                                            <input
+                                              type="checkbox"
+                                              checked={draft.selected}
+                                              onChange={(e) =>
+                                                updateReviewDraft(msg, draft.id, {
+                                                  selected: e.target.checked,
+                                                })
+                                              }
+                                              className="rounded border-[#252730] bg-[#000000] accent-[#2F6BFF]"
+                                            />
+                                            <span className="text-[11px] uppercase tracking-[0.08em] text-[#2F6BFF]">
+                                              {sectionLabel}
+                                            </span>
+                                          </label>
+                                          {draft.reason && (
+                                            <span className="text-[11px] text-amber-300/90">
+                                              {draft.reason}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                          <input
+                                            type="text"
+                                            value={draft.label}
+                                            onChange={(e) =>
+                                              updateReviewDraft(msg, draft.id, {
+                                                label: e.target.value,
+                                              })
+                                            }
+                                            placeholder="Item / title / note"
+                                            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                                          />
+                                          {needsAmt && (
+                                            <input
+                                              type="number"
+                                              step="0.01"
+                                              value={draft.amount ?? ''}
+                                              onChange={(e) =>
+                                                updateReviewDraft(msg, draft.id, {
+                                                  amount: Number(e.target.value) || undefined,
+                                                })
+                                              }
+                                              placeholder={`Amount (${draft.currency || currency})`}
+                                              className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                                            />
+                                          )}
+                                          {draft.actionType === 'grocery_add' && (
+                                            <input
+                                              type="text"
+                                              value={draft.quantity || ''}
+                                              onChange={(e) =>
+                                                updateReviewDraft(msg, draft.id, {
+                                                  quantity: e.target.value,
+                                                })
+                                              }
+                                              placeholder="Quantity (optional)"
+                                              className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                                            />
+                                          )}
+                                          {needsDate && (
+                                            <input
+                                              type="text"
+                                              value={draft.dueAt || draft.date || ''}
+                                              onChange={(e) =>
+                                                updateReviewDraft(msg, draft.id, {
+                                                  ...(draft.actionType === 'reminder_add'
+                                                    ? { dueAt: e.target.value }
+                                                    : { date: e.target.value }),
+                                                })
+                                              }
+                                              placeholder="YYYY-MM-DD"
+                                              className="bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+                                            />
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    disabled={confirmingReviewMsgId === msg.id}
+                                    onClick={() => void handleConfirmReviewItems(msg)}
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2F6BFF] text-white text-[12.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    {confirmingReviewMsgId === msg.id
+                                      ? 'Saving…'
+                                      : 'Confirm & Save Selected'}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
                             {hasReminderAction && notificationPermission !== 'granted' && (
-                              <div className="mt-2.5 pt-2 border-t border-white/[0.07] flex items-center justify-between gap-3 text-[12px] text-[#8C8C8C]">
+                              <div className="mt-2.5 pt-2 border-t border-white/[0.07] flex items-center justify-between gap-3 text-[12px] text-[#52555e]">
                                 <span className="inline-flex items-center gap-1.5">
                                   <BellOff className="w-3.5 h-3.5 text-[#87CEFA] shrink-0" />
                                   {notificationPermission === 'denied'
@@ -2666,8 +3108,8 @@ function HomeAssistantStage({
                     {/* Immediate Optimistic User Message */}
                     {pendingUserTurn && (
                       <div className="flex flex-col items-end">
-                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#0a0a0a] backdrop-blur-md text-white border border-[#1f1f1f]">
-                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#030304] backdrop-blur-md text-white border border-[#121215]">
+                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                             <span>You</span>
                             <span>·</span>
                             <span>{pendingUserTurn.source}</span>
@@ -2690,13 +3132,35 @@ function HomeAssistantStage({
                       </div>
                     )}
 
-                    {/* Live ThoughtLine While Thinking */}
+                    {/* Live ThoughtLine & Real Upload Progress While Thinking */}
                     {orbState === 'understanding' && (
-                      <div className="w-full px-1">
+                      <div className="w-full px-1 space-y-2">
+                        {uploadProgress !== null && (
+                          <div className="max-w-[320px] space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-[#87CEFA] tabular-nums">
+                              <span>
+                                {uploadProgress < 100
+                                  ? 'Uploading file(s)…'
+                                  : 'Upload complete · analyzing'}
+                              </span>
+                              <span>{uploadProgress}%</span>
+                            </div>
+                            <div className="h-[3px] w-full rounded-full bg-[#121215] overflow-hidden">
+                              <div
+                                className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#87CEFA] transition-[width] duration-150"
+                                style={{ width: `${uploadProgress}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
                         <ThoughtLine
                           working={true}
                           steps={liveProcessSteps.map((s) => s.content)}
-                          label="Thinking…"
+                          label={
+                            pendingUserTurn?.attachmentNames?.length
+                              ? 'Reading document…'
+                              : 'Thinking…'
+                          }
                           doneLabel="Thought for"
                           glyph="sparkle"
                           fontSize={15}
@@ -2735,7 +3199,7 @@ function HomeAssistantStage({
           </div>
 
           {!isOrbDocked && (
-            <p className="pointer-events-none absolute left-1/2 -translate-x-1/2 top-[calc(50%+128px)] sm:top-[calc(50%+148px)] text-[13px] text-[#b4b4b4] tracking-[0.01em] whitespace-nowrap select-none">
+            <p className="pointer-events-none absolute left-1/2 -translate-x-1/2 top-[calc(50%+128px)] sm:top-[calc(50%+148px)] text-[13px] text-[#686c76] tracking-[0.01em] whitespace-nowrap select-none">
               Speak with Agent
             </p>
           )}
@@ -2744,7 +3208,7 @@ function HomeAssistantStage({
 
       {/* Inline Error Message (Command Mode or ElevenLabs Agent) */}
       {(agentError || errorMessage) && (
-        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#0a0a0a] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
+        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#030304] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
           <span>{agentError || errorMessage}</span>
           <button
             type="button"
@@ -2752,7 +3216,7 @@ function HomeAssistantStage({
               setAgentError(null);
               setErrorMessage(null);
             }}
-            className="text-[#b4b4b4] hover:text-white cursor-pointer"
+            className="text-[#686c76] hover:text-white cursor-pointer"
             aria-label="Dismiss error"
           >
             <X className="w-4 h-4" />
@@ -2763,7 +3227,7 @@ function HomeAssistantStage({
       {/* Docked Controls While ElevenLabs Agent Session is Active */}
       {isAgentActive && orbState !== 'listening' && (
         <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
-          <div className="w-44 h-[2px] bg-[#1f1f1f] rounded-full overflow-hidden">
+          <div className="w-44 h-[2px] bg-[#121215] rounded-full overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
               style={{ width: `${Math.max(8, Math.round(agentAudioLevel * 100))}%` }}
@@ -2804,7 +3268,7 @@ function HomeAssistantStage({
       {/* Voice Controls Docked Above Composer While Listening in Voice Command Mode */}
       {orbState === 'listening' && !isEditingTranscript && (
         <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
-          <div className="w-44 h-[2px] bg-[#1f1f1f] rounded-full overflow-hidden">
+          <div className="w-44 h-[2px] bg-[#121215] rounded-full overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
               style={{ width: `${Math.max(6, Math.round(audioLevel * 100))}%` }}
@@ -2814,7 +3278,7 @@ function HomeAssistantStage({
             <button
               type="button"
               onClick={() => void stopListening('edit')}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#1f1f1f] bg-[#0a0a0a] px-4 py-2 text-[13px] text-white hover:bg-[#141414] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#121215] bg-[#030304] px-4 py-2 text-[13px] text-white hover:bg-[#060608] transition-colors cursor-pointer"
             >
               <Pencil className="w-3.5 h-3.5" />
               Stop &amp; Edit
@@ -2845,10 +3309,11 @@ function HomeAssistantStage({
             <input
               ref={composerFileInputRef}
               type="file"
+              accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
               multiple
               className="sr-only"
               tabIndex={-1}
-              onChange={handleComposerAttach}
+              onChange={(e) => void handleComposerAttach(e)}
             />
             <InputGroup>
               {attachedFiles.length > 0 && (
@@ -2856,10 +3321,19 @@ function HomeAssistantStage({
                   {attachedFiles.map((file) => (
                     <Attachment key={file.id} size="sm">
                       <AttachmentMedia>
-                        <FileTextIcon />
+                        {file.previewUrl ? (
+                          <img
+                            src={file.previewUrl}
+                            alt={file.name}
+                            className="w-5 h-5 rounded object-cover"
+                          />
+                        ) : (
+                          <FileTextIcon />
+                        )}
                       </AttachmentMedia>
                       <AttachmentContent>
                         <AttachmentTitle>{file.name}</AttachmentTitle>
+                        <AttachmentSubtitle>{formatFileSize(file.size)}</AttachmentSubtitle>
                       </AttachmentContent>
                       <AttachmentActions>
                         <AttachmentAction
@@ -2877,33 +3351,43 @@ function HomeAssistantStage({
                   ))}
                 </InputGroupAddon>
               )}
-              <InputGroupTextarea
-                value={typedInput}
-                onChange={(e) => setTypedInput(e.target.value)}
-                placeholder={`Ask, calculate, or speak in ${language}...`}
-                disabled={orbState === 'understanding'}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
-                    event.preventDefault();
-                    composerFormRef.current?.requestSubmit();
+              <div className="relative w-full">
+                <InputGroupTextarea
+                  value={typedInput}
+                  onChange={(e) => setTypedInput(e.target.value)}
+                  placeholder=""
+                  aria-label="Ask, calculate or speak in your own language..."
+                  disabled={orbState === 'understanding'}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                      event.preventDefault();
+                      composerFormRef.current?.requestSubmit();
+                    }
+                  }}
+                  className="p-3"
+                />
+                <PromptPlaceholder
+                  visible={typedInput.length === 0}
+                  rotating={
+                    typedInput.length === 0 && orbState === 'idle' && !isAgentActive
                   }
-                }}
-                className="p-3"
-              />
+                />
+              </div>
               <InputGroupAddon align="block-end">
                 <InputGroupButton
                   size="icon-sm"
                   variant="outline"
                   className="rounded-full"
-                  aria-label="Attach files"
+                  aria-label="Attach image or PDF"
+                  disabled={orbState === 'understanding'}
                   onClick={() => composerFileInputRef.current?.click()}
                 >
-                  <PlusIcon />
+                  <PaperclipIcon />
                 </InputGroupButton>
                 <VoicePill
                   accentColor="#f5f5f5"
-                  iconColor="#a1a1aa"
-                  background="#27272a"
+                  iconColor="#686c76"
+                  background="#000000"
                   size={28}
                   shape="pill"
                   reach={8}
@@ -2923,6 +3407,7 @@ function HomeAssistantStage({
                   disabled={orbState === 'understanding'}
                   active={orbState === 'listening'}
                   ariaLabel="Dictate"
+                  idleLabel="Dictate"
                   className="ml-auto"
                   onStart={() => void handleVoicePillStart()}
                   onStop={handleVoicePillStop}
@@ -2962,14 +3447,14 @@ function HomeAssistantStage({
               value={editUserMsgDraft}
               onChange={(e) => setEditUserMsgDraft(e.target.value)}
               rows={4}
-              className="w-full rounded-xl bg-[#000000] border border-[#1f1f1f] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
+              className="w-full rounded-xl bg-[#000000] border border-[#121215] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#686c76]/70 focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
               placeholder="Edit your request..."
             />
             <DialogFooter>
               <DialogClose>
                 <button
                   type="button"
-                  className="px-3.5 py-2 rounded-lg text-[13px] text-[#8C8C8C] hover:text-white cursor-pointer"
+                  className="px-3.5 py-2 rounded-lg text-[13px] text-[#52555e] hover:text-white cursor-pointer"
                 >
                   Cancel
                 </button>

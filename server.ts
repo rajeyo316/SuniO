@@ -23,6 +23,7 @@ import {
   updateProfile,
 } from './server/db.ts';
 import {
+  confirmReviewedDocumentActions,
   executeElevenLabsToolCommand,
   invalidateConversationContextCache,
   invalidateWorkspaceSnapshotCache,
@@ -30,6 +31,10 @@ import {
   transcribeAudioWithGemini35,
   updateExistingActionRecord,
 } from './server/actionEngine.ts';
+import {
+  deleteProcessedDocumentsForConversation,
+  sanitizeUserFacingText,
+} from './server/documentSecurity.ts';
 import { invalidateWorkspaceContextCache } from './server/conversationIntelligence.ts';
 import { getKnowledgeBaseStats, initKnowledgeBase } from './server/knowledgeBase.ts';
 import {
@@ -50,6 +55,7 @@ import {
   removePushSubscription,
   savePushSubscription,
   scheduleReminderNotification,
+  sendTestPushNotification,
   startReminderScheduler,
 } from './server/notifications.ts';
 import {
@@ -64,7 +70,12 @@ import {
   getElevenLabsStatus,
   prewarmElevenLabsSession,
 } from './server/elevenlabs.ts';
-import type { ActionTargetSection, AppLanguage } from './src/types.ts';
+import type {
+  ActionTargetSection,
+  AppLanguage,
+  AssistantAttachmentInput,
+  ReviewActionDraft,
+} from './src/types.ts';
 
 interface RequestWithRawBody extends Request {
   rawBody?: Buffer;
@@ -88,7 +99,7 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(
     express.json({
-      limit: '16mb',
+      limit: '24mb',
       verify: (req, _res, buf) => {
         (req as RequestWithRawBody).rawBody = buf;
       },
@@ -97,6 +108,7 @@ async function startServer(): Promise<void> {
 
   app.use('/api', (_req: Request, res: Response, next) => {
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
   });
 
@@ -139,6 +151,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid conversation ID.' });
       return;
     }
+    deleteProcessedDocumentsForConversation(id);
     db.prepare(`DELETE FROM conversations WHERE id = ?`).run(id);
     invalidateConversationContextCache(id);
     res.json({ ok: true });
@@ -195,6 +208,7 @@ async function startServer(): Promise<void> {
         text,
         audioBase64,
         audioMimeType,
+        attachments,
         source,
         conversationId,
         language,
@@ -205,6 +219,7 @@ async function startServer(): Promise<void> {
         text?: string;
         audioBase64?: string;
         audioMimeType?: string;
+        attachments?: AssistantAttachmentInput[];
         source?: 'voice' | 'text';
         conversationId?: number | null;
         language?: AppLanguage;
@@ -213,8 +228,39 @@ async function startServer(): Promise<void> {
         idempotencyKey?: string;
       };
 
-      if ((!text || !text.trim()) && (!audioBase64 || !audioMimeType)) {
-        res.status(400).json({ error: 'Please speak or enter a message first.' });
+      const sanitizedAttachments: AssistantAttachmentInput[] = [];
+      if (Array.isArray(attachments)) {
+        if (attachments.length > 5) {
+          res.status(400).json({ error: 'Please attach up to 5 images or PDFs at a time.' });
+          return;
+        }
+        for (const att of attachments) {
+          const name = typeof att?.name === 'string' ? att.name.trim() : 'attachment';
+          const mimeType = typeof att?.mimeType === 'string' ? att.mimeType.trim().toLowerCase() : '';
+          const dataBase64 = typeof att?.dataBase64 === 'string' ? att.dataBase64.trim() : '';
+          const size = typeof att?.size === 'number' && Number.isFinite(att.size) ? att.size : undefined;
+          if (!dataBase64) {
+            res.status(400).json({
+              error: `File "${name}" is empty or unreadable.`,
+            });
+            return;
+          }
+          if (dataBase64.length > 16 * 1024 * 1024) {
+            res.status(400).json({
+              error: `File "${name}" is too large. Please upload files under 10 MB.`,
+            });
+            return;
+          }
+          sanitizedAttachments.push({ name, mimeType, dataBase64, size });
+        }
+      }
+
+      if (
+        (!text || !text.trim()) &&
+        (!audioBase64 || !audioMimeType) &&
+        sanitizedAttachments.length === 0
+      ) {
+        res.status(400).json({ error: 'Please speak, attach an image/PDF, or enter a message first.' });
         return;
       }
 
@@ -227,6 +273,7 @@ async function startServer(): Promise<void> {
         text: text?.trim(),
         audioBase64,
         audioMimeType,
+        attachments: sanitizedAttachments.length > 0 ? sanitizedAttachments : undefined,
         source: source === 'voice' ? 'voice' : 'text',
         conversationId: conversationId ? Number(conversationId) : null,
         language,
@@ -237,10 +284,62 @@ async function startServer(): Promise<void> {
 
       res.json(result);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to process request.';
+      const rawMessage = err instanceof Error ? err.message : 'Unable to process request.';
+      const message = sanitizeUserFacingText(rawMessage);
+      const isValidationError =
+        /Unsupported file|exceeds the 10 MB|empty or corrupted|does not match|password-protected|encrypted|corrupted|up to 5/i.test(
+          rawMessage
+        );
       const isUnavailable =
-        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit/i.test(message);
-      res.status(isUnavailable ? 424 : 500).json({ error: message });
+        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit|Settings > Secrets/i.test(
+          rawMessage
+        );
+      res.status(isValidationError ? 400 : isUnavailable ? 424 : 500).json({ error: message });
+    }
+  });
+
+  app.post('/api/assistant/confirm-actions', (req: Request, res: Response) => {
+    try {
+      const { messageId, approvedItems, language, timezone, timezoneOffsetMinutes } = req.body as {
+        messageId?: number;
+        approvedItems?: ReviewActionDraft[];
+        language?: AppLanguage;
+        timezone?: string;
+        timezoneOffsetMinutes?: number;
+      };
+
+      const msgId = Number(messageId);
+      if (!Number.isInteger(msgId) || msgId <= 0) {
+        res.status(400).json({ error: 'Valid assistant message ID is required.' });
+        return;
+      }
+      if (!Array.isArray(approvedItems)) {
+        res.status(400).json({ error: 'Approved items list is required.' });
+        return;
+      }
+      if (language && !VALID_LANGUAGES.includes(language)) {
+        res.status(400).json({ error: 'Unsupported language.' });
+        return;
+      }
+
+      const confirmed = confirmReviewedDocumentActions({
+        messageId: msgId,
+        approvedItems,
+        language,
+        timezone: timezone?.trim() || 'UTC',
+        timezoneOffsetMinutes:
+          typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+      });
+
+      res.json(confirmed);
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : 'Unable to confirm items.';
+      const status = /not found/i.test(rawMessage)
+        ? 404
+        : /valid positive amount|required/i.test(rawMessage)
+        ? 400
+        : 500;
+      res.status(status).json({ error: sanitizeUserFacingText(rawMessage) });
     }
   });
 
@@ -324,9 +423,12 @@ async function startServer(): Promise<void> {
 
       res.json(result);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to update message.';
+      const rawMessage = err instanceof Error ? err.message : 'Unable to update message.';
+      const message = sanitizeUserFacingText(rawMessage);
       const isUnavailable =
-        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit/i.test(message);
+        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit|Settings > Secrets/i.test(
+          rawMessage
+        );
       res.status(isUnavailable ? 424 : 500).json({ error: message });
     }
   });
@@ -372,9 +474,12 @@ async function startServer(): Promise<void> {
 
       res.json({ transcript });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unable to transcribe audio.';
+      const rawMessage = err instanceof Error ? err.message : 'Unable to transcribe audio.';
+      const message = sanitizeUserFacingText(rawMessage);
       const isUnavailable =
-        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|429|rate limit/i.test(message);
+        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|429|rate limit|Settings > Secrets/i.test(
+          rawMessage
+        );
       res.status(isUnavailable ? 424 : 500).json({ error: message });
     }
   });
@@ -873,6 +978,25 @@ async function startServer(): Promise<void> {
     }
     markBrowserNotificationDelivered(Number(reminderId), Boolean(delivered), error);
     res.json({ ok: true });
+  });
+
+  app.post('/api/notifications/test', async (req: Request, res: Response) => {
+    try {
+      const { endpoint } = (req.body || {}) as { endpoint?: string };
+      const result = await sendTestPushNotification(
+        typeof endpoint === 'string' && endpoint.trim() ? endpoint.trim() : undefined
+      );
+      if (!result.ok) {
+        const firstErr = result.results.find((r) => r.error)?.error || 'Push delivery failed.';
+        res.status(502).json({ error: firstErr, ...result });
+        return;
+      }
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to send test notification.';
+      const status = /No active browser push subscription/i.test(message) ? 400 : 500;
+      res.status(status).json({ error: message });
+    }
   });
 
   // --- Official WhatsApp Cloud API ---

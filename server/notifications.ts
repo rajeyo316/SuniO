@@ -1,19 +1,59 @@
 import * as webpush from 'web-push';
 import { createInboxEvent, db } from './db.ts';
-import type { NotificationStatusInfo, ReminderRecord } from '../src/types.ts';
+import type {
+  NotificationStatusInfo,
+  ReminderRecord,
+  TestPushNotificationResult,
+} from '../src/types.ts';
 
 const ENV_VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const ENV_VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
-const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:notifications@sunio.local').trim();
+const RAW_VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:notifications@sunio.local').trim();
+
+function normalizeVapidSubject(raw: string): string {
+  if (!raw) return 'mailto:notifications@sunio.local';
+  if (/^(mailto:|https?:\/\/)/i.test(raw)) return raw;
+  if (raw.includes('@')) return `mailto:${raw}`;
+  return 'mailto:notifications@sunio.local';
+}
+
+const VAPID_SUBJECT = normalizeVapidSubject(RAW_VAPID_SUBJECT);
 
 const MAX_TIMEOUT_MS = 2147483647; // ~24.8 days Node timer limit
 const scheduledTimers = new Map<number, NodeJS.Timeout>();
 
-let activeVapidPublicKey = ENV_VAPID_PUBLIC_KEY;
-let activeVapidPrivateKey = ENV_VAPID_PRIVATE_KEY;
+let activeVapidPublicKey = '';
+let activeVapidPrivateKey = '';
 let vapidInitialized = false;
 let inFlightDueRun: Promise<ReminderRecord[]> | null = null;
 const dueListeners = new Set<(reminders: ReminderRecord[]) => void>();
+
+function decodeBase64UrlLength(value: string): number {
+  try {
+    return Buffer.from(value, 'base64url').length;
+  } catch {
+    return 0;
+  }
+}
+
+function resolveValidVapidPair(
+  rawPublic: string,
+  rawPrivate: string
+): { publicKey: string; privateKey: string } | null {
+  if (!rawPublic || !rawPrivate) return null;
+  const pubLen = decodeBase64UrlLength(rawPublic);
+  const privLen = decodeBase64UrlLength(rawPrivate);
+  if (pubLen === 65 && privLen === 32) {
+    return { publicKey: rawPublic, privateKey: rawPrivate };
+  }
+  if (pubLen === 32 && privLen === 65) {
+    console.warn(
+      '[SuniO Notifications] VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY appear swapped in environment; normalizing internally. Please swap them back in Settings > Secrets.'
+    );
+    return { publicKey: rawPrivate, privateKey: rawPublic };
+  }
+  return null;
+}
 
 export function onDueReminderBroadcast(listener: (reminders: ReminderRecord[]) => void): () => void {
   dueListeners.add(listener);
@@ -39,12 +79,20 @@ export function getPendingBrowserAlerts(): ReminderRecord[] {
 }
 
 function ensureVapidKeys(): boolean {
-  if (vapidInitialized) {
-    return Boolean(activeVapidPublicKey && activeVapidPrivateKey);
+  if (vapidInitialized && activeVapidPublicKey && activeVapidPrivateKey) {
+    return true;
   }
-  vapidInitialized = true;
 
-  if (!activeVapidPublicKey || !activeVapidPrivateKey) {
+  let pair = resolveValidVapidPair(ENV_VAPID_PUBLIC_KEY, ENV_VAPID_PRIVATE_KEY);
+
+  if (!pair) {
+    if (ENV_VAPID_PUBLIC_KEY || ENV_VAPID_PRIVATE_KEY) {
+      console.error(
+        '[SuniO Notifications] Environment VAPID keys are invalid (expected 65-byte public key and 32-byte private key).'
+      );
+      return false;
+    }
+
     try {
       db.exec(`
         CREATE TABLE IF NOT EXISTS push_vapid_keys (
@@ -58,16 +106,18 @@ function ensureVapidKeys(): boolean {
         .prepare(`SELECT public_key, private_key FROM push_vapid_keys WHERE id = 1`)
         .get() as { public_key: string; private_key: string } | undefined;
 
-      if (existing?.public_key && existing?.private_key) {
-        activeVapidPublicKey = existing.public_key;
-        activeVapidPrivateKey = existing.private_key;
-      } else {
+      pair = existing
+        ? resolveValidVapidPair(existing.public_key, existing.private_key)
+        : null;
+
+      if (!pair) {
         const generated = webpush.generateVAPIDKeys();
-        activeVapidPublicKey = generated.publicKey;
-        activeVapidPrivateKey = generated.privateKey;
+        pair = { publicKey: generated.publicKey, privateKey: generated.privateKey };
         db.prepare(
-          `INSERT INTO push_vapid_keys (id, public_key, private_key, created_at) VALUES (1, ?, ?, ?)`
-        ).run(activeVapidPublicKey, activeVapidPrivateKey, new Date().toISOString());
+          `INSERT INTO push_vapid_keys (id, public_key, private_key, created_at)
+           VALUES (1, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET public_key = excluded.public_key, private_key = excluded.private_key`
+        ).run(pair.publicKey, pair.privateKey, new Date().toISOString());
       }
     } catch (err) {
       console.error('[SuniO Notifications] Failed to initialize VAPID keypair:', err);
@@ -75,16 +125,19 @@ function ensureVapidKeys(): boolean {
     }
   }
 
-  if (activeVapidPublicKey && activeVapidPrivateKey) {
-    try {
-      webpush.setVapidDetails(VAPID_SUBJECT, activeVapidPublicKey, activeVapidPrivateKey);
-      return true;
-    } catch (err) {
-      console.error('[SuniO Notifications] Failed to configure VAPID details:', err);
-      return false;
-    }
+  try {
+    webpush.setVapidDetails(VAPID_SUBJECT, pair.publicKey, pair.privateKey);
+    activeVapidPublicKey = pair.publicKey;
+    activeVapidPrivateKey = pair.privateKey;
+    vapidInitialized = true;
+    return true;
+  } catch (err) {
+    console.error('[SuniO Notifications] Failed to configure VAPID details:', err);
+    activeVapidPublicKey = '';
+    activeVapidPrivateKey = '';
+    vapidInitialized = false;
+    return false;
   }
-  return false;
 }
 
 export function clearScheduledReminderTimer(reminderId: number): void {
@@ -155,19 +208,104 @@ export function removePushSubscription(endpoint: string): void {
   db.prepare(`DELETE FROM push_subscriptions WHERE endpoint = ?`).run(endpoint);
 }
 
-function formatReminderDueForInbox(dueAt: string, offsetMin = 0): string {
+export async function sendTestPushNotification(
+  preferredEndpoint?: string
+): Promise<TestPushNotificationResult> {
+  if (!ensureVapidKeys()) {
+    throw new Error('Server VAPID keys are not configured.');
+  }
+
+  const allSubs = db
+    .prepare(`SELECT id, endpoint, keys_json FROM push_subscriptions ORDER BY id DESC`)
+    .all() as Array<{ id: number; endpoint: string; keys_json: string }>;
+
+  const targetSubs =
+    preferredEndpoint && allSubs.some((s) => s.endpoint === preferredEndpoint)
+      ? allSubs.filter((s) => s.endpoint === preferredEndpoint)
+      : allSubs;
+
+  if (targetSubs.length === 0) {
+    throw new Error('No active browser push subscription found. Enable notifications first.');
+  }
+
+  const payload = JSON.stringify({
+    title: 'Sunio Web Push Active',
+    body: 'Scheduled reminders will notify you here when due.',
+    section: 'settings',
+    tag: `sunio-webpush-test-${Date.now()}`,
+  });
+
+  const results: TestPushNotificationResult['results'] = [];
+  let deliveredCount = 0;
+
+  for (const sub of targetSubs) {
+    let endpointHost = 'push-service';
+    try {
+      endpointHost = new URL(sub.endpoint).host;
+    } catch {
+      endpointHost = 'push-service';
+    }
+
+    try {
+      const keys = JSON.parse(sub.keys_json) as { p256dh: string; auth: string };
+      const response = await webpush.sendNotification(
+        {
+          endpoint: sub.endpoint,
+          keys,
+        },
+        payload
+      );
+      deliveredCount += 1;
+      results.push({
+        endpointHost,
+        statusCode: response.statusCode ?? 201,
+        delivered: true,
+        error: null,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Push delivery failed';
+      const statusCode =
+        typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : null;
+      if (statusCode === 404 || statusCode === 410 || /VapidPkHashMismatch/i.test(message)) {
+        db.prepare(`DELETE FROM push_subscriptions WHERE id = ?`).run(sub.id);
+      }
+      results.push({
+        endpointHost,
+        statusCode,
+        delivered: false,
+        error: message,
+      });
+    }
+  }
+
+  return {
+    ok: deliveredCount > 0,
+    deliveredCount,
+    totalSubscriptions: targetSubs.length,
+    results,
+  };
+}
+
+function formatReminderDueForInbox(dueAt: string, offsetMin = 0, isAllDay = false): string {
   const ms = Date.parse(dueAt);
   if (Number.isNaN(ms)) return dueAt;
   const localMs = ms - offsetMin * 60 * 1000;
   const d = new Date(localMs);
+  if (isAllDay) {
+    return `${d.toISOString().slice(0, 10)} (All day)`;
+  }
   return d.toISOString().slice(0, 16).replace('T', ' ');
 }
 
 export function scheduleReminderNotification(reminderId: number, dueAt: string): void {
   const rem = db
-    .prepare(`SELECT title, timezone, timezone_offset_minutes FROM reminders WHERE id = ?`)
+    .prepare(
+      `SELECT title, timezone, timezone_offset_minutes, is_all_day FROM reminders WHERE id = ?`
+    )
     .get(reminderId) as
-    | { title: string; timezone: string; timezone_offset_minutes: number }
+    | { title: string; timezone: string; timezone_offset_minutes: number; is_all_day?: number }
     | undefined;
 
   const replaceTx = db.transaction(() => {
@@ -187,7 +325,8 @@ export function scheduleReminderNotification(reminderId: number, dueAt: string):
         `SELECT id FROM inbox_events WHERE event_type = 'reminder_scheduled' AND related_section = 'reminders' AND related_id = ?`
       )
       .get(reminderId) as { id: number } | undefined;
-    const dueLabel = formatReminderDueForInbox(dueAt, rem.timezone_offset_minutes || 0);
+    const isAllDay = Boolean(rem.is_all_day);
+    const dueLabel = formatReminderDueForInbox(dueAt, rem.timezone_offset_minutes || 0, isAllDay);
     const msgText = `Scheduled for ${dueLabel}${rem.timezone && rem.timezone !== 'UTC' ? ` (${rem.timezone})` : ''}.`;
     if (existingInbox) {
       db.prepare(`UPDATE inbox_events SET title = ?, message = ?, delivery_status = 'scheduled' WHERE id = ?`).run(
@@ -306,7 +445,7 @@ async function runProcessDueReminders(): Promise<ReminderRecord[]> {
           const message = err instanceof Error ? err.message : 'Push delivery failed';
           pushError = message;
           const statusCode = (err as { statusCode?: number }).statusCode;
-          if (statusCode === 404 || statusCode === 410) {
+          if (statusCode === 404 || statusCode === 410 || /VapidPkHashMismatch/i.test(message)) {
             db.prepare(`DELETE FROM push_subscriptions WHERE id = ?`).run(sub.id);
           }
         }

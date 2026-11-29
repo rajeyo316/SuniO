@@ -54,8 +54,8 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
 
   return (
     <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="border-b border-[#383838] pb-6">
-        <p className="text-[12px] uppercase tracking-[0.12em] text-[#b4b4b4] mb-2">
+      <div className="border-b border-[#121215] pb-6">
+        <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
           Notes &amp; Reflections
         </p>
         <SplitHeading revealKey="thoughts" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
@@ -65,7 +65,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
 
       <form
         onSubmit={(e) => void handleAdd(e)}
-        className="flex flex-col sm:flex-row gap-2.5 bg-[#303030] border border-[#383838] rounded-xl p-3"
+        className="flex flex-col sm:flex-row gap-2.5 bg-[#030304] border border-[#121215] rounded-xl p-3"
       >
         <input
           type="text"
@@ -73,14 +73,14 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
           value={content}
           onChange={(e) => setContent(e.target.value)}
           required
-          className="flex-1 bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#b4b4b4] focus:outline-none focus:border-[#2F6BFF]"
+          className="flex-1 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
         />
         <input
           type="text"
           placeholder="Topic (optional)"
           value={topic}
           onChange={(e) => setTopic(e.target.value)}
-          className="sm:w-40 bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#b4b4b4] focus:outline-none focus:border-[#2F6BFF]"
+          className="sm:w-40 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
         />
         <MagneticButton type="submit">
           <Plus className="w-4 h-4" />
@@ -89,14 +89,14 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
       </form>
 
       {items.length === 0 ? (
-        <div className="bg-[#303030] border border-[#383838] rounded-2xl p-10 text-center">
+        <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No thoughts saved yet.</p>
-          <p className="mt-1.5 text-[14px] text-[#b4b4b4]">
+          <p className="mt-1.5 text-[14px] text-[#686c76]">
             Speak anything you want SuniO to remember that isn&apos;t an expense, reminder, or list item.
           </p>
         </div>
       ) : (
-        <div className="bg-[#303030] border border-[#383838] rounded-xl divide-y divide-[#383838]">
+        <div className="bg-[#030304] border border-[#121215] rounded-xl divide-y divide-[#121215]">
           {items.map((row) => {
             const isHighlighted = highlightId === row.id;
             const isEditing = editingId === row.id;
@@ -107,7 +107,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                   rowRefs.current[row.id] = el;
                 }}
                 className={`px-4 py-4 transition-colors ${
-                  isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#262626]'
+                  isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#050506]'
                 }`}
               >
                 {isEditing ? (
@@ -116,7 +116,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                       value={editContent}
                       onChange={(e) => setEditContent(e.target.value)}
                       rows={2}
-                      className="w-full bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white scroll-fade scrollbar-none"
+                      className="w-full bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white scroll-fade scrollbar-none"
                     />
                     <div className="flex items-center justify-between gap-2">
                       <input
@@ -124,13 +124,13 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                         value={editTopic}
                         onChange={(e) => setEditTopic(e.target.value)}
                         placeholder="Topic"
-                        className="w-44 bg-[#212121] border border-[#383838] rounded-lg px-2.5 py-1.5 text-[13px] text-white"
+                        className="w-44 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white"
                       />
                       <div className="flex gap-2">
                         <button
                           type="button"
                           onClick={() => setEditingId(null)}
-                          className="p-1.5 text-[#b4b4b4] hover:text-white cursor-pointer"
+                          className="p-1.5 text-[#686c76] hover:text-white cursor-pointer"
                           aria-label="Cancel edit"
                         >
                           <X className="w-4 h-4" />
@@ -150,7 +150,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                   <div className="flex items-start justify-between gap-4">
                     <div className="min-w-0">
                       <p className="text-[14.5px] text-white leading-relaxed">{row.content}</p>
-                      <div className="mt-1.5 text-[12.5px] text-[#b4b4b4] flex items-center gap-2 tabular-nums">
+                      <div className="mt-1.5 text-[12.5px] text-[#686c76] flex items-center gap-2 tabular-nums">
                         <span>{row.topic}</span>
                         <span>·</span>
                         <span>{new Date(row.created_at).toLocaleDateString()}</span>
@@ -166,7 +166,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                           setEditTopic(row.topic);
                         }}
                         aria-label="Edit thought"
-                        className="p-1.5 rounded-md text-[#b4b4b4] hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                        className="p-1.5 rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.06] cursor-pointer"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
@@ -174,7 +174,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                         type="button"
                         onClick={() => void handleDelete(row.id)}
                         aria-label="Delete thought"
-                        className="p-1.5 rounded-md text-[#b4b4b4] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
+                        className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

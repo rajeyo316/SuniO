@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowLeft01Icon, Mic01Icon } from '@hugeicons/core-free-icons';
 
@@ -66,6 +66,7 @@ export interface VoicePillProps {
   disabled?: boolean;
   active?: boolean;
   ariaLabel?: string;
+  idleLabel?: string;
   onStart?: (payload: { source: VoicePillReactiveMode }) => void;
   onStop?: (payload: { reason: VoicePillStopReason; duration: number }) => void;
   className?: string;
@@ -233,8 +234,8 @@ const closeMic = (s: InternalState): void => {
 
 export default function VoicePill({
   accentColor = '#f5f5f5',
-  iconColor = '#a1a1aa',
-  background = '#27272a',
+  iconColor = '#686c76',
+  background = '#030304',
   size = 28,
   shape = 'pill',
   reach = 8,
@@ -254,6 +255,7 @@ export default function VoicePill({
   disabled = false,
   active,
   ariaLabel = 'Dictate',
+  idleLabel,
   onStart,
   onStop,
   className = '',
@@ -261,9 +263,11 @@ export default function VoicePill({
   const [listening, setListening] = useState(false);
   const [pressed, setPressed] = useState(false);
   const [input, setInput] = useState<'pointer' | 'key'>('pointer');
+  const [idleWidth, setIdleWidth] = useState<number>(size);
   const timeRef = useRef<HTMLSpanElement>(null);
   const rootRef = useRef<HTMLButtonElement>(null);
   const waveRef = useRef<HTMLCanvasElement>(null);
+  const idleRef = useRef<HTMLSpanElement>(null);
 
   const st = useRef<InternalState>({
     listening: false,
@@ -512,6 +516,22 @@ export default function VoicePill({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useLayoutEffect(() => {
+    if (!idleLabel) {
+      setIdleWidth(size);
+      return;
+    }
+    const el = idleRef.current;
+    if (el) {
+      const measured = Math.ceil(el.getBoundingClientRect().width || el.scrollWidth);
+      if (measured > size) {
+        setIdleWidth(measured);
+        return;
+      }
+    }
+    setIdleWidth(Math.max(size, Math.round(size + idleLabel.length * 7.5 + 14)));
+  }, [idleLabel, size]);
+
   const radius = shape === 'rounded' ? Math.round(size * 0.29) : size / 2;
   const hit = Math.max(0, Math.min(10, (44 - size) / 2));
   const timeSize = Math.max(10, Math.round(size * 0.36));
@@ -524,6 +544,7 @@ export default function VoicePill({
     '--vp-icon': iconColor,
     '--vp-bg': background,
     '--vp-size': `${size}px`,
+    '--vp-idle-w': `${idleWidth}px`,
     '--vp-radius': `${radius}px`,
     '--vp-reach': `${reach}px`,
     '--vp-extra': `${extra}px`,
@@ -548,6 +569,7 @@ export default function VoicePill({
       data-pressed={pressed ? '' : undefined}
       data-input={input}
       data-time={showTime ? '' : undefined}
+      data-labeled={idleLabel ? '' : undefined}
       ref={rootRef}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -560,6 +582,12 @@ export default function VoicePill({
       style={pillStyle}
     >
       <span className="voice-pill__capsule" aria-hidden="true" />
+      {idleLabel ? (
+        <span ref={idleRef} className="voice-pill__idle" aria-hidden="true">
+          <HugeiconsIcon icon={Mic01Icon} size={Math.round(size * 0.54)} strokeWidth={2} />
+          <span className="voice-pill__idle-text">{idleLabel}</span>
+        </span>
+      ) : null}
       {waveform ? <canvas ref={waveRef} className="voice-pill__wave" aria-hidden="true" /> : null}
       {slideToCancel ? (
         <span className="voice-pill__cancel" aria-hidden="true">
@@ -573,9 +601,11 @@ export default function VoicePill({
         </span>
       ) : null}
       <span className="voice-pill__glyph">
-        <span className="voice-pill__mic">
-          <HugeiconsIcon icon={Mic01Icon} size={Math.round(size * 0.54)} strokeWidth={2} />
-        </span>
+        {!idleLabel ? (
+          <span className="voice-pill__mic">
+            <HugeiconsIcon icon={Mic01Icon} size={Math.round(size * 0.54)} strokeWidth={2} />
+          </span>
+        ) : null}
         <span className="voice-pill__stop" aria-hidden="true" />
       </span>
     </button>

@@ -10,9 +10,10 @@ import { InboxView } from './components/InboxView';
 import { MoneyLentView } from './components/MoneyLentView';
 import { RemindersView } from './components/RemindersView';
 import { SettingsView } from './components/SettingsView';
-import { Sidebar } from './components/Sidebar';
 import { ThoughtsView } from './components/ThoughtsView';
-import { SunioLogo, MorphSidebarToggle } from './components/SunioMotion';
+import { SunioLogo } from './components/SunioMotion';
+import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
+import { AppSidebar } from '@/components/app-sidebar';
 import type {
   AppLanguage,
   Conversation,
@@ -38,12 +39,22 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+const SECTION_TITLES: Record<WorkspaceSection, string> = {
+  home: 'Home',
+  conversation: 'Sunio Assistant',
+  expenses: 'Expenses',
+  reminders: 'Reminders',
+  grocery: 'Grocery',
+  money_lent: 'Money Lent',
+  thoughts: 'Thoughts',
+  inbox: 'Inbox',
+  settings: 'Settings',
+};
+
 export default function App() {
   const [showHelloLoader, setShowHelloLoader] = useState(true);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('conversation');
   const [highlightId, setHighlightId] = useState<number | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [language, setLanguage] = useState<AppLanguage>('English');
@@ -136,23 +147,52 @@ export default function App() {
     return undefined;
   }, []);
 
-  const enableWebPush = useCallback(async () => {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  const enableWebPush = useCallback(async (): Promise<string | null> => {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      throw new Error('Background Web Push is not supported in this browser.');
+    }
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'granted') {
+      throw new Error('Notification permission must be granted before subscribing.');
+    }
     const status = await api.getNotificationStatus();
-    if (!status.vapidConfigured || !status.vapidPublicKey) return;
+    if (!status.vapidConfigured || !status.vapidPublicKey) {
+      throw new Error('Server push keys are not configured.');
+    }
 
-    const reg = await navigator.serviceWorker.ready;
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    const expectedKey = urlBase64ToUint8Array(status.vapidPublicKey);
+
     let sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options?.applicationServerKey) {
+      const existingKey = new Uint8Array(sub.options.applicationServerKey);
+      const keyMismatch =
+        existingKey.length !== expectedKey.length ||
+        existingKey.some((byte, idx) => byte !== expectedKey[idx]);
+      if (keyMismatch) {
+        const oldEndpoint = sub.endpoint;
+        await sub.unsubscribe().catch(() => {});
+        await api.unsubscribePush(oldEndpoint).catch(() => {});
+        sub = null;
+      }
+    }
+
     if (!sub) {
-      const applicationServerKey = urlBase64ToUint8Array(status.vapidPublicKey);
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: applicationServerKey.buffer as ArrayBuffer,
+        applicationServerKey: expectedKey.buffer as ArrayBuffer,
       });
     }
     await api.subscribePush(sub.toJSON());
     setPushSubscribed(true);
+    return sub.endpoint;
   }, []);
+
+  useEffect(() => {
+    if (notificationPermission === 'granted') {
+      void enableWebPush().catch(() => {});
+    }
+  }, [enableWebPush, notificationPermission]);
 
   const requestNotificationPermission = useCallback(async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -364,71 +404,69 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#000000] text-white">
+    <>
       {showHelloLoader && <HelloLoader onComplete={() => setShowHelloLoader(false)} />}
-      {/* Mobile Top Bar */}
-      <header className="md:hidden h-14 px-4 border-b border-[#1f1f1f] bg-[#000000] flex items-center justify-between sticky top-0 z-30">
-        <button
-          type="button"
-          onClick={() => handleSelectSection('home')}
-          className="cursor-pointer flex items-center"
-          aria-label="Sunio Home"
-        >
-          <SunioLogo compact />
-        </button>
-        <MorphSidebarToggle
-          collapsed={!mobileMenuOpen}
-          onClick={() => setMobileMenuOpen((v) => !v)}
-          label="Open navigation"
+      <SidebarProvider>
+        <AppSidebar
+          activeSection={activeSection}
+          onSelectSection={(sec) => handleSelectSection(sec)}
+          onNewConversation={handleNewConversation}
+          conversations={conversations}
+          activeConversationId={activeConversationId}
+          onSelectConversation={(id) => void handleSelectConversation(id)}
+          onDeleteConversation={(id) => void handleDeleteConversation(id)}
+          profile={profile}
+          inboxUnreadCount={inboxData.unreadCount}
         />
-      </header>
 
-      <Sidebar
-        activeSection={activeSection}
-        onSelectSection={(sec) => handleSelectSection(sec)}
-        onNewConversation={handleNewConversation}
-        conversations={conversations}
-        activeConversationId={activeConversationId}
-        onSelectConversation={(id) => void handleSelectConversation(id)}
-        onDeleteConversation={(id) => void handleDeleteConversation(id)}
-        profile={profile}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-      />
+        <SidebarInset>
+          <header className="shrink-0 h-12 md:h-11 px-3 sm:px-5 border-b border-[#121215]/75 bg-[#000000]/80 backdrop-blur-md flex items-center justify-between gap-4 z-20">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <SidebarTrigger className="-ml-1" />
+              <span
+                className="hidden md:inline-block h-4 w-px bg-[#121215]"
+                aria-hidden="true"
+              />
+              <span className="text-[12.5px] font-medium text-[#686c76] truncate">
+                {SECTION_TITLES[activeSection]}
+              </span>
+            </div>
 
-      {activeSection !== 'settings' && (
-        <div
-          aria-hidden="true"
-          className={`aurora-workspace-layer ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}
-        >
-          <Aurora
-            colorStops={['#1e40af', '#296cff', '#5A4CF5', '#38bdf8']}
-            amplitude={0.85}
-            blend={0.55}
-            height={0.48}
-            speed={0.7}
-            glow={0.55}
-            scale={1.05}
-            brightness={0.9}
-            layers={2}
-            direction="top"
-            opacity={0.45}
-            mouseInteraction
-            intro
-            lightMode={false}
-            dpr={1.25}
-          />
-        </div>
-      )}
+            <button
+              type="button"
+              onClick={handleNewConversation}
+              className="md:hidden cursor-pointer flex items-center"
+              aria-label="Sunio New Conversation"
+            >
+              <SunioLogo compact />
+            </button>
+          </header>
 
-      <main
-        className={`main-workspace scroll-fade scrollbar-none min-w-0 bg-transparent ${
-          sidebarCollapsed ? 'is-sidebar-collapsed' : ''
-        }`}
-      >
-        {activeSection === 'home' && (
+          <div className="relative flex-1 min-h-0 overflow-hidden">
+            {activeSection !== 'settings' && (
+              <div aria-hidden="true" className="aurora-workspace-layer">
+                <Aurora
+                  colorStops={['#1e40af', '#296cff', '#5A4CF5', '#38bdf8']}
+                  amplitude={0.85}
+                  blend={0.55}
+                  height={0.48}
+                  speed={0.7}
+                  glow={0.55}
+                  scale={1.05}
+                  brightness={0.9}
+                  layers={2}
+                  direction="top"
+                  opacity={0.45}
+                  mouseInteraction
+                  intro
+                  lightMode={false}
+                  dpr={1.25}
+                />
+              </div>
+            )}
+
+            <div className="absolute inset-0 z-10 overflow-y-auto scroll-fade scrollbar-none">
+              {activeSection === 'home' && (
           <HomeView
             profile={profile}
             language={language}
@@ -534,7 +572,10 @@ export default function App() {
           />
         )}
 
-      </main>
-    </div>
+            </div>
+          </div>
+        </SidebarInset>
+      </SidebarProvider>
+    </>
   );
 }

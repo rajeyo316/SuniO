@@ -103,9 +103,9 @@ export function RemindersView({
   return (
     <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#383838] pb-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#b4b4b4] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
             Schedule &amp; Alerts
           </p>
           <SplitHeading revealKey="reminders" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
@@ -121,8 +121,8 @@ export function RemindersView({
 
       {/* Real Browser Notification Permission Banner (only when not granted) */}
       {notificationPermission !== 'granted' && (
-        <div className="bg-[#303030] border border-[#2F6BFF]/35 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3 text-[13.5px] text-[#b4b4b4]">
+        <div className="bg-[#030304] border border-[#2F6BFF]/35 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-[13.5px] text-[#686c76]">
             <Bell className="w-4 h-4 text-[#2F6BFF] shrink-0" />
             <span>
               {notificationPermission === 'unsupported'
@@ -148,7 +148,7 @@ export function RemindersView({
       {showAdd && (
         <form
           onSubmit={(e) => void handleAdd(e)}
-          className="bg-[#303030] border border-[#383838] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3"
+          className="bg-[#030304] border border-[#121215] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3"
         >
           <input
             type="text"
@@ -156,7 +156,7 @@ export function RemindersView({
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             required
-            className="sm:col-span-2 bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#b4b4b4] focus:outline-none focus:border-[#2F6BFF]"
+            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
           />
           <div className="flex gap-2">
             <input
@@ -164,7 +164,7 @@ export function RemindersView({
               value={dueAt}
               onChange={(e) => setDueAt(e.target.value)}
               required
-              className="flex-1 min-w-0 bg-[#212121] border border-[#383838] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
             />
             <button
               type="submit"
@@ -177,7 +177,7 @@ export function RemindersView({
       )}
 
       {/* Segmented Tabs: Upcoming / Overdue / Completed */}
-      <div className="flex items-center gap-2 border-b border-[#383838] pb-3 scroll-fade scrollbar-none overflow-x-auto">
+      <div className="flex items-center gap-2 border-b border-[#121215] pb-3 scroll-fade scrollbar-none overflow-x-auto">
         {(
           [
             { id: 'upcoming', label: 'Upcoming', count: upcoming.length },
@@ -191,32 +191,35 @@ export function RemindersView({
             onClick={() => setTab(t.id)}
             className={`px-3.5 py-1.5 rounded-lg text-[13.5px] transition-colors cursor-pointer ${
               tab === t.id
-                ? 'bg-[#262626] text-white border border-[#383838]'
-                : 'text-[#b4b4b4] hover:text-white border border-transparent'
+                ? 'bg-[#050506] text-white border border-[#121215]'
+                : 'text-[#686c76] hover:text-white border border-transparent'
             }`}
           >
-            {t.label} <span className="text-[#b4b4b4] tabular-nums ml-1">{t.count}</span>
+            {t.label} <span className="text-[#686c76] tabular-nums ml-1">{t.count}</span>
           </button>
         ))}
       </div>
 
       {/* List */}
       {activeList.length === 0 ? (
-        <div className="bg-[#303030] border border-[#383838] rounded-2xl p-10 text-center">
+        <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No {tab} reminders.</p>
-          <p className="mt-1.5 text-[14px] text-[#b4b4b4]">
+          <p className="mt-1.5 text-[14px] text-[#686c76]">
             Say &ldquo;Remind me to call Ananya tomorrow at 5 PM&rdquo; or create one above.
           </p>
         </div>
       ) : (
-        <div className="bg-[#303030] border border-[#383838] rounded-xl divide-y divide-[#383838]">
+        <div className="bg-[#030304] border border-[#121215] rounded-xl divide-y divide-[#121215]">
           {activeList.map((r) => {
             const isHighlighted = highlightId === r.id;
             const isOverdue = r.status === 'upcoming' && Date.parse(r.due_at) < nowMs;
-            const formattedDate = new Date(r.due_at).toLocaleString(undefined, {
-              dateStyle: 'medium',
-              timeStyle: 'short',
-            });
+            const isAllDay = Boolean(r.is_all_day);
+            const formattedDate = isAllDay
+              ? `${new Date(r.due_at).toLocaleDateString(undefined, { dateStyle: 'medium' })} · All day`
+              : new Date(r.due_at).toLocaleString(undefined, {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                });
 
             const delivery = deliveryByReminderId.get(r.id);
 
@@ -227,7 +230,7 @@ export function RemindersView({
                   rowRefs.current[r.id] = el;
                 }}
                 className={`px-4 py-3.5 flex items-center justify-between gap-4 transition-colors ${
-                  isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#262626]'
+                  isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#050506]'
                 }`}
               >
                 <div className="flex items-center gap-3.5 min-w-0">
@@ -249,12 +252,12 @@ export function RemindersView({
                   <div className="min-w-0">
                     <div
                       className={`text-[14.5px] font-medium truncate ${
-                        r.status === 'completed' ? 'line-through text-[#b4b4b4]' : 'text-white'
+                        r.status === 'completed' ? 'line-through text-[#686c76]' : 'text-white'
                       }`}
                     >
                       {r.title}
                     </div>
-                    <div className="mt-0.5 text-[12.5px] text-[#b4b4b4] flex flex-wrap items-center gap-2 tabular-nums">
+                    <div className="mt-0.5 text-[12.5px] text-[#686c76] flex flex-wrap items-center gap-2 tabular-nums">
                       <span className={isOverdue ? 'text-red-400' : ''}>{formattedDate}</span>
                       {r.timezone && r.timezone !== 'UTC' && (
                         <>
@@ -275,7 +278,7 @@ export function RemindersView({
                                 : delivery.status === 'failed' ||
                                   delivery.status === 'pending_browser_permission'
                                 ? 'text-amber-400'
-                                : 'text-[#b4b4b4]'
+                                : 'text-[#686c76]'
                             }
                             title={delivery.error || undefined}
                           >
@@ -299,7 +302,7 @@ export function RemindersView({
                   type="button"
                   onClick={() => void handleDelete(r.id)}
                   aria-label={`Delete ${r.title}`}
-                  className="p-1.5 rounded-md text-[#b4b4b4] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer shrink-0"
+                  className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer shrink-0"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>

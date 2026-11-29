@@ -6,7 +6,7 @@ export function InputGroup({ className = '', children, ...props }: InputGroupPro
   return (
     <div
       data-slot="input-group"
-      className={`flex w-full flex-col rounded-2xl bg-[#0a0a0a] backdrop-blur-md border border-[#1f1f1f] focus-within:border-[#2F6BFF]/80 transition-colors overflow-visible ${className}`}
+      className={`flex w-full flex-col rounded-2xl bg-[#030304] backdrop-blur-md border border-[#121215] focus-within:border-[#2F6BFF]/80 transition-colors overflow-visible ${className}`}
       {...props}
     >
       {children}
@@ -68,7 +68,7 @@ export const InputGroupTextarea = React.forwardRef<
       data-slot="input-group-textarea"
       rows={rows}
       value={value}
-      className={`w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-white placeholder:text-[#b4b4b4]/70 focus:outline-none min-h-[44px] max-h-[160px] scroll-fade scrollbar-none ${className}`}
+      className={`w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-white placeholder:text-[#686c76]/70 focus:outline-none min-h-[44px] max-h-[160px] scroll-fade scrollbar-none ${className}`}
       {...props}
     />
   );
@@ -96,10 +96,10 @@ export const InputGroupButton = React.forwardRef<
 
   const variantClasses =
     variant === 'default'
-      ? 'bg-[#f5f5f5] text-[#18181b] hover:bg-white disabled:bg-[#262626] disabled:text-[#737373]'
+      ? 'bg-[#f5f5f5] text-[#000000] hover:bg-white disabled:bg-[#060608] disabled:text-[#52555e]'
       : variant === 'ghost'
-        ? 'bg-transparent text-[#b4b4b4] hover:text-white hover:bg-[#141414]'
-        : 'bg-[#121212] border border-[#1f1f1f] text-[#e5e5e5] hover:bg-[#1a1a1a] hover:border-[#2a2a2a] hover:text-white';
+        ? 'bg-transparent text-[#686c76] hover:text-white hover:bg-[#060608]'
+        : 'bg-[#030304] border border-[#121215] text-[#e4e6ed] hover:bg-[#060608] hover:border-[#18181c] hover:text-white';
 
   return (
     <button

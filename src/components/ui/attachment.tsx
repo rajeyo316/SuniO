@@ -16,7 +16,7 @@ export function Attachment({
   return (
     <div
       data-slot="attachment"
-      className={`inline-flex items-center rounded-lg bg-[#141414] border border-[#1f1f1f] text-white max-w-[220px] ${sizeClasses} ${className}`}
+      className={`inline-flex items-center rounded-lg bg-[#060608] border border-[#121215] text-white max-w-[260px] ${sizeClasses} ${className}`}
       {...props}
     >
       {children}
@@ -60,7 +60,23 @@ export function AttachmentTitle({
   return (
     <span
       data-slot="attachment-title"
-      className={`block truncate text-[12px] font-medium text-[#e5e5e5] ${className}`}
+      className={`block truncate text-[12px] font-medium text-[#e4e6ed] ${className}`}
+      {...props}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function AttachmentSubtitle({
+  className = '',
+  children,
+  ...props
+}: React.HTMLAttributes<HTMLSpanElement>) {
+  return (
+    <span
+      data-slot="attachment-subtitle"
+      className={`block truncate text-[10.5px] text-[#686c76] tabular-nums leading-tight ${className}`}
       {...props}
     >
       {children}
@@ -94,7 +110,7 @@ export function AttachmentAction({
     <button
       type={type}
       data-slot="attachment-action"
-      className={`inline-flex items-center justify-center w-4 h-4 rounded text-[#8c8c8c] hover:text-white hover:bg-white/10 transition-colors cursor-pointer [&>svg]:w-3 [&>svg]:h-3 ${className}`}
+      className={`inline-flex items-center justify-center w-4 h-4 rounded text-[#52555e] hover:text-white hover:bg-white/10 transition-colors cursor-pointer [&>svg]:w-3 [&>svg]:h-3 ${className}`}
       {...props}
     >
       {children}

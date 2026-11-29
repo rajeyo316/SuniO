@@ -5,6 +5,7 @@ import type {
   AppLanguage,
   Conversation,
   ConversationMessage,
+  DocumentProcessingStatus,
   ExecutedActionRecord,
   ExpenseRecord,
   GroceryRecord,
@@ -13,6 +14,7 @@ import type {
   MoneyLentRecord,
   ProcessTraceStep,
   ReminderRecord,
+  ReviewActionDraft,
   ThoughtRecord,
   UserProfile,
 } from '../src/types.ts';
@@ -31,6 +33,15 @@ function ensureDbDirectoryAndSeed(targetPath: string): void {
     fs.mkdirSync(dir, { recursive: true });
   }
   if (!fs.existsSync(targetPath)) {
+    for (const suffix of ['-shm', '-wal']) {
+      if (fs.existsSync(targetPath + suffix)) {
+        try {
+          fs.unlinkSync(targetPath + suffix);
+        } catch {
+          // ignore stale sidecar cleanup errors
+        }
+      }
+    }
     const seedSource =
       targetPath !== defaultSunioDb && fs.existsSync(defaultSunioDb)
         ? defaultSunioDb
@@ -48,25 +59,45 @@ function ensureDbDirectoryAndSeed(targetPath: string): void {
   }
 }
 
+function openAndVerifySqlite(filePath: string): Database.Database {
+  const candidate = new Database(filePath);
+  try {
+    candidate.pragma('journal_mode = WAL');
+    candidate.pragma('foreign_keys = ON');
+    const check = candidate.pragma('quick_check(1)', { simple: true });
+    if (check !== 'ok') {
+      throw new Error(`SQLite integrity check failed: ${String(check)}`);
+    }
+    return candidate;
+  } catch (err) {
+    try {
+      candidate.close();
+    } catch {
+      // ignore close error
+    }
+    throw err;
+  }
+}
+
 function openDatabaseSafely(targetPath: string): Database.Database {
   try {
     ensureDbDirectoryAndSeed(targetPath);
-    return new Database(targetPath);
+    return openAndVerifySqlite(targetPath);
   } catch (err) {
     console.warn(`[SuniO DB] Failed to open DB at ${targetPath}, falling back to default:`, err);
     try {
       ensureDbDirectoryAndSeed(defaultSunioDb);
-      return new Database(defaultSunioDb);
+      return openAndVerifySqlite(defaultSunioDb);
     } catch (fallbackErr) {
       console.warn('[SuniO DB] Falling back to in-memory SQLite DB:', fallbackErr);
-      return new Database(':memory:');
+      const mem = new Database(':memory:');
+      mem.pragma('foreign_keys = ON');
+      return mem;
     }
   }
 }
 
 export const db = openDatabaseSafely(resolvedDbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
 
 export function initDatabase(): void {
   db.exec(`
@@ -323,6 +354,21 @@ export function initDatabase(): void {
       latency_ms INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS processed_documents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_key TEXT NOT NULL DEFAULT 'default',
+      file_hash TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+      message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'completed',
+      actions_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      UNIQUE(user_key, file_hash)
+    );
   `);
 
   const messageCols = db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>;
@@ -338,6 +384,12 @@ export function initDatabase(): void {
   if (!messageCols.some((c) => c.name === 'feedback')) {
     db.exec(`ALTER TABLE messages ADD COLUMN feedback TEXT`);
   }
+  if (!messageCols.some((c) => c.name === 'review_items_json')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN review_items_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (!messageCols.some((c) => c.name === 'document_status')) {
+    db.exec(`ALTER TABLE messages ADD COLUMN document_status TEXT`);
+  }
 
   const reminderCols = db.prepare(`PRAGMA table_info(reminders)`).all() as Array<{ name: string }>;
   if (!reminderCols.some((c) => c.name === 'timezone')) {
@@ -345,6 +397,9 @@ export function initDatabase(): void {
   }
   if (!reminderCols.some((c) => c.name === 'timezone_offset_minutes')) {
     db.exec(`ALTER TABLE reminders ADD COLUMN timezone_offset_minutes INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!reminderCols.some((c) => c.name === 'is_all_day')) {
+    db.exec(`ALTER TABLE reminders ADD COLUMN is_all_day INTEGER NOT NULL DEFAULT 0`);
   }
 
   const profileCols = db.prepare(`PRAGMA table_info(profile)`).all() as Array<{ name: string }>;
@@ -406,6 +461,8 @@ export function initDatabase(): void {
       ON learning_memory(user_key, is_confirmed, is_user_correction DESC, confidence_score DESC, usage_count DESC);
     CREATE INDEX IF NOT EXISTS idx_intelligence_logs_user_created
       ON intelligence_logs(user_key, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_processed_documents_user_hash
+      ON processed_documents(user_key, file_hash);
   `);
 
   const now = new Date().toISOString();
@@ -510,7 +567,7 @@ export function listConversations(): Conversation[] {
 export function getConversationMessages(conversationId: number): ConversationMessage[] {
   const rows = db
     .prepare(
-      `SELECT id, conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, reasoning, thinking_ms, feedback, created_at
+      `SELECT id, conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, review_items_json, document_status, trace_steps_json, reasoning, thinking_ms, feedback, created_at
        FROM messages
        WHERE conversation_id = ?
        ORDER BY id ASC`
@@ -525,6 +582,8 @@ export function getConversationMessages(conversationId: number): ConversationMes
     needs_clarification: number;
     clarification_question: string | null;
     actions_json: string;
+    review_items_json: string;
+    document_status: DocumentProcessingStatus | null;
     trace_steps_json: string;
     reasoning: string | null;
     thinking_ms: number | null;
@@ -538,6 +597,12 @@ export function getConversationMessages(conversationId: number): ConversationMes
       parsed = JSON.parse(r.actions_json || '[]') as ExecutedActionRecord[];
     } catch {
       parsed = [];
+    }
+    let parsedReviewItems: ReviewActionDraft[] = [];
+    try {
+      parsedReviewItems = JSON.parse(r.review_items_json || '[]') as ReviewActionDraft[];
+    } catch {
+      parsedReviewItems = [];
     }
     let parsedTrace: ProcessTraceStep[] = [];
     try {
@@ -555,6 +620,8 @@ export function getConversationMessages(conversationId: number): ConversationMes
       needs_clarification: Boolean(r.needs_clarification),
       clarification_question: r.clarification_question,
       actions: parsed,
+      review_items: parsedReviewItems.length > 0 ? parsedReviewItems : undefined,
+      document_status: r.document_status ?? null,
       trace_steps: parsedTrace,
       reasoning: r.reasoning ?? null,
       thinking_ms: r.thinking_ms ?? null,

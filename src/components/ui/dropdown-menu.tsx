@@ -114,7 +114,7 @@ export function DropdownMenuContent({
   return (
     <div
       role="menu"
-      className={`absolute bottom-full mb-2 z-50 min-w-[9rem] max-h-64 overflow-y-auto scroll-fade scrollbar-none rounded-xl bg-[#121212] border border-[#262626] p-1.5 text-white shadow-[0_14px_40px_rgba(0,0,0,0.75)] ${alignClass} ${className}`}
+      className={`absolute bottom-full mb-2 z-[120] min-w-[11rem] max-h-64 overflow-y-auto scroll-fade scrollbar-none rounded-xl bg-[#030304] border border-[#121215] p-1.5 text-white shadow-[0_14px_40px_rgba(0,0,0,0.85)] ${alignClass} ${className}`}
     >
       {children}
     </div>
@@ -144,7 +144,7 @@ export function DropdownMenuLabel({
 }) {
   return (
     <div
-      className={`px-2 py-1 text-[11px] font-medium uppercase tracking-[0.08em] text-[#8c8c8c] ${className}`}
+      className={`px-2 py-1 text-[11px] font-medium uppercase tracking-[0.08em] text-[#52555e] ${className}`}
     >
       {children}
     </div>
@@ -152,7 +152,33 @@ export function DropdownMenuLabel({
 }
 
 export function DropdownMenuSeparator({ className = '' }: { className?: string }) {
-  return <div role="separator" className={`my-1 h-px bg-[#242424] ${className}`} />;
+  return <div role="separator" className={`my-1 h-px bg-[#121215] ${className}`} />;
+}
+
+export function DropdownMenuItem({
+  onClick,
+  className = '',
+  children,
+}: {
+  onClick?: () => void;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const menuCtx = React.useContext(DropdownMenuContext);
+
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={() => {
+        onClick?.();
+        menuCtx?.setOpen(false);
+      }}
+      className={`w-full flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[#d6d8df] hover:bg-[#08080b] hover:text-white transition-colors cursor-pointer ${className}`}
+    >
+      {children}
+    </button>
+  );
 }
 
 interface RadioGroupContextValue {
@@ -206,8 +232,8 @@ export function DropdownMenuRadioItem({
       }}
       className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors cursor-pointer ${
         checked
-          ? 'bg-[#1f1f1f] text-white font-medium'
-          : 'text-[#d4d4d4] hover:bg-[#1a1a1a] hover:text-white'
+          ? 'bg-[#050506] text-white font-medium'
+          : 'text-[#d6d8df] hover:bg-[#060608] hover:text-white'
       } ${className}`}
     >
       <span className="truncate">{children}</span>

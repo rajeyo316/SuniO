@@ -100,13 +100,13 @@ export function DialogContent({
     >
       <div
         ref={contentRef}
-        className={`relative w-full max-w-[520px] max-h-[90dvh] scroll-fade scrollbar-none overflow-y-auto rounded-2xl bg-[#303030] border border-[#383838] p-5 text-white shadow-2xl ${className}`}
+        className={`relative w-full max-w-[520px] max-h-[90dvh] scroll-fade scrollbar-none overflow-y-auto rounded-2xl bg-[#030304] border border-[#121215] p-5 text-white shadow-2xl ${className}`}
       >
         <button
           type="button"
           onClick={() => ctx.onOpenChange(false)}
           aria-label="Close dialog"
-          className="absolute right-4 top-4 w-7 h-7 rounded-md flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#262626] cursor-pointer"
+          className="absolute right-4 top-4 w-7 h-7 rounded-md flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#060608] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -132,7 +132,7 @@ export function DialogDescription({
   children: React.ReactNode;
   className?: string;
 }) {
-  return <p className={`text-[13px] text-[#b4b4b4] ${className}`}>{children}</p>;
+  return <p className={`text-[13px] text-[#686c76] ${className}`}>{children}</p>;
 }
 
 export function DialogFooter({ children, className = '' }: { children: React.ReactNode; className?: string }) {

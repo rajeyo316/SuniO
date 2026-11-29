@@ -26,7 +26,9 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: payload.body,
-      tag: payload.targetId ? `sunio-reminder-${payload.targetId}` : 'sunio-reminder',
+      icon: '/pwa-192x192.png',
+      badge: '/favicon-48x48.png',
+      tag: payload.tag || (payload.targetId ? `sunio-reminder-${payload.targetId}` : 'sunio-reminder'),
       data: {
         section: payload.section || 'reminders',
         targetId: payload.targetId || null,

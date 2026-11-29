@@ -45,9 +45,9 @@ export function InboxView({
 
   return (
     <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#1f1f1f] pb-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#b4b4b4] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
             Notifications &amp; Scheduled Alerts
           </p>
           <SplitHeading revealKey="inbox" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
@@ -56,16 +56,16 @@ export function InboxView({
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="text-[13px] text-[#b4b4b4] tabular-nums">
+          <span className="text-[13px] text-[#686c76] tabular-nums">
             {unreadCount === 0 ? 'All caught up' : `${unreadCount} unread`}
           </span>
           {unreadCount > 0 && (
             <button
               type="button"
               onClick={() => void onMarkAllRead()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1f1f1f] bg-[#0a0a0a] px-3 py-1.5 text-[12.5px] text-white hover:bg-[#141414] hover:border-[#2a2a2a] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#121215] bg-[#030304] px-3 py-1.5 text-[12.5px] text-white hover:bg-[#060608] hover:border-[#18181c] transition-colors cursor-pointer"
             >
-              <CheckCheck className="w-3.5 h-3.5 text-[#b4b4b4]" />
+              <CheckCheck className="w-3.5 h-3.5 text-[#686c76]" />
               Mark all read
             </button>
           )}
@@ -73,12 +73,12 @@ export function InboxView({
       </div>
 
       {items.length === 0 ? (
-        <div className="bg-[#0a0a0a] border border-[#1f1f1f] rounded-2xl p-10 text-center">
-          <div className="w-10 h-10 rounded-full bg-[#141414] border border-[#1f1f1f] flex items-center justify-center mx-auto mb-3 text-[#b4b4b4]">
+        <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center">
+          <div className="w-10 h-10 rounded-full bg-[#060608] border border-[#121215] flex items-center justify-center mx-auto mb-3 text-[#686c76]">
             <Inbox className="w-4 h-4" />
           </div>
           <p className="text-[16px] text-white font-medium">Your inbox is empty.</p>
-          <p className="mt-1.5 text-[14px] text-[#b4b4b4]">
+          <p className="mt-1.5 text-[14px] text-[#686c76]">
             Scheduled reminders, due alerts, and notification delivery updates appear here automatically.
           </p>
         </div>
@@ -92,8 +92,8 @@ export function InboxView({
                 key={item.id}
                 className={`rounded-2xl border px-5 py-4 flex items-start justify-between gap-4 transition-colors ${
                   isUnread
-                    ? 'bg-[#0a0a0a] border-[#2a2a2a] hover:bg-[#121212]'
-                    : 'bg-[#0a0a0a] border-[#1f1f1f] hover:bg-[#121212] hover:border-[#2a2a2a]'
+                    ? 'bg-[#030304] border-[#18181c] hover:bg-[#050506]'
+                    : 'bg-[#030304] border-[#121215] hover:bg-[#050506] hover:border-[#18181c]'
                 }`}
               >
                 <button
@@ -101,11 +101,11 @@ export function InboxView({
                   onClick={() => void handleItemClick(item)}
                   className="flex-1 text-left flex items-start gap-3.5 min-w-0 cursor-pointer group"
                 >
-                  <div className="mt-0.5 shrink-0 relative w-8 h-8 rounded-lg bg-[#141414] border border-[#1f1f1f] flex items-center justify-center">
+                  <div className="mt-0.5 shrink-0 relative w-8 h-8 rounded-lg bg-[#060608] border border-[#121215] flex items-center justify-center">
                     {delivery.isError ? (
                       <AlertCircle className="w-4 h-4 text-red-400" />
                     ) : item.event_type === 'reminder_scheduled' ? (
-                      <Clock className="w-4 h-4 text-[#b4b4b4]" />
+                      <Clock className="w-4 h-4 text-[#686c76]" />
                     ) : (
                       <Bell className="w-4 h-4 text-white" />
                     )}
@@ -121,19 +121,19 @@ export function InboxView({
                     <div className="flex items-center gap-2">
                       <span
                         className={`text-[14.5px] truncate transition-colors group-hover:text-white ${
-                          isUnread ? 'font-medium text-white' : 'font-normal text-[#D4D4D4]'
+                          isUnread ? 'font-medium text-white' : 'font-normal text-[#d6d8df]'
                         }`}
                       >
                         {item.title}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-[13px] text-[#b4b4b4] leading-relaxed">
+                    <p className="mt-0.5 text-[13px] text-[#686c76] leading-relaxed">
                       {item.message}
                     </p>
-                    <div className="mt-1.5 text-[12px] text-[#8c8c8c] flex flex-wrap items-center gap-2 tabular-nums">
+                    <div className="mt-1.5 text-[12px] text-[#52555e] flex flex-wrap items-center gap-2 tabular-nums">
                       <span>{item.category}</span>
                       <span>·</span>
-                      <span className={delivery.isError ? 'text-red-400' : 'text-[#8c8c8c]'}>
+                      <span className={delivery.isError ? 'text-red-400' : 'text-[#52555e]'}>
                         {delivery.label}
                       </span>
                       <span>·</span>
@@ -142,7 +142,7 @@ export function InboxView({
                   </div>
 
                   {item.related_section && (
-                    <ArrowRight className="w-4 h-4 text-[#8c8c8c] group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0 mt-1.5" />
+                    <ArrowRight className="w-4 h-4 text-[#52555e] group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0 mt-1.5" />
                   )}
                 </button>
 
@@ -152,7 +152,7 @@ export function InboxView({
                     onClick={() => void onMarkRead(item.id)}
                     title="Mark as read"
                     aria-label="Mark as read"
-                    className="w-7 h-7 rounded-md flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#1a1a1a] cursor-pointer shrink-0 mt-0.5"
+                    className="w-7 h-7 rounded-md flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#08080a] cursor-pointer shrink-0 mt-0.5"
                   >
                     <Check className="w-3.5 h-3.5" />
                   </button>

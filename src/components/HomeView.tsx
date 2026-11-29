@@ -302,9 +302,9 @@ export function HomeView({
   return (
     <div className="max-w-[1160px] mx-auto px-4 sm:px-8 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5 bg-transparent min-h-full">
       {/* Compact Header */}
-      <div className="shrink-0 flex flex-col sm:flex-row sm:items-end justify-between gap-2 border-b border-[#1f1f1f] pb-3 sm:pb-4">
+      <div className="shrink-0 flex flex-col sm:flex-row sm:items-end justify-between gap-2 border-b border-[#121215] pb-3 sm:pb-4">
         <div>
-          <p className="text-[17px] sm:text-[19px] text-[#D4D4D4] mb-1 leading-snug">
+          <p className="text-[17px] sm:text-[19px] text-[#d6d8df] mb-1 leading-snug">
             <GreetingText name={profile?.name} language={language} />
           </p>
           <SplitHeading

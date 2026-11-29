@@ -107,6 +107,7 @@ export interface ExecutedActionRecord {
     person?: string;
     content?: string;
     topic?: string;
+    is_all_day?: boolean;
   };
 }
 
@@ -116,6 +117,33 @@ export interface ProcessTraceStep {
 }
 
 export type MessageFeedback = 'like' | 'dislike' | null;
+
+export type DocumentProcessingStatus = 'completed' | 'needs_review' | 'failed';
+
+export interface ReviewActionDraft {
+  id: string;
+  actionType:
+    | 'expense_add'
+    | 'reminder_add'
+    | 'grocery_add'
+    | 'money_lent_add'
+    | 'money_lent_repaid'
+    | 'thought_add';
+  targetSection: ActionTargetSection;
+  label: string;
+  amount?: number | null;
+  currency?: string | null;
+  quantity?: string | null;
+  category?: string | null;
+  date?: string | null;
+  dueAt?: string | null;
+  isAllDay?: boolean;
+  person?: string | null;
+  content?: string | null;
+  topic?: string | null;
+  confidence: number;
+  reason?: string | null;
+}
 
 export interface ConversationMessage {
   id: number;
@@ -127,6 +155,8 @@ export interface ConversationMessage {
   needs_clarification: boolean;
   clarification_question: string | null;
   actions: ExecutedActionRecord[];
+  review_items?: ReviewActionDraft[];
+  document_status?: DocumentProcessingStatus | null;
   trace_steps?: ProcessTraceStep[];
   reasoning?: string | null;
   thinking_ms?: number | null;
@@ -158,6 +188,7 @@ export interface ReminderRecord {
   timezone?: string;
   timezone_offset_minutes?: number;
   status: 'upcoming' | 'completed';
+  is_all_day?: number | boolean;
   notified_at: string | null;
   source: ActionSource;
   created_at: string;
@@ -236,6 +267,18 @@ export interface NotificationStatusInfo {
     scheduled_for: string;
     delivered_at: string | null;
     status: string;
+    error: string | null;
+  }>;
+}
+
+export interface TestPushNotificationResult {
+  ok: boolean;
+  deliveredCount: number;
+  totalSubscriptions: number;
+  results: Array<{
+    endpointHost: string;
+    statusCode: number | null;
+    delivered: boolean;
     error: string | null;
   }>;
 }
@@ -355,6 +398,9 @@ export interface ProcessCommandResponse {
       learningMemoryHits: number;
     };
   };
+  documentStatus?: DocumentProcessingStatus;
+  reviewItems?: ReviewActionDraft[];
+  duplicateDocument?: boolean;
   structuredActions?: Array<{
     action_id: string;
     action_type: string;
@@ -367,6 +413,7 @@ export interface ProcessCommandResponse {
     unit: string | null;
     person_name: string | null;
     scheduled_at: string | null;
+    is_all_day?: boolean | null;
     timezone: string | null;
     original_text: string;
     confidence: number;
@@ -395,5 +442,12 @@ export interface LearningMemoryEntry {
   last_used_at: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface AssistantAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  size?: number;
 }
 

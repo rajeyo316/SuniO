@@ -70,12 +70,12 @@ export function TraceCollapsibleTrigger({
       type="button"
       onClick={toggle}
       aria-expanded={open}
-      className={`group flex w-full items-center gap-2 py-1 text-left text-[13px] text-[#8C8C8C] hover:text-white transition-colors cursor-pointer ${className}`.trim()}
+      className={`group flex w-full items-center gap-2 py-1 text-left text-[13px] text-[#52555e] hover:text-white transition-colors cursor-pointer ${className}`.trim()}
       {...props}
     >
       <div className="flex-1 min-w-0">{children}</div>
       <ChevronRightIcon
-        className={`ml-auto h-3.5 w-3.5 shrink-0 text-[#6E6E6E] transition-transform duration-200 group-hover:text-white ${
+        className={`ml-auto h-3.5 w-3.5 shrink-0 text-[#4b4e57] transition-transform duration-200 group-hover:text-white ${
           open ? 'rotate-90' : ''
         }`}
       />
@@ -121,7 +121,7 @@ export function TraceLine({
       ? 'text-white'
       : status === 'error'
       ? 'text-red-400'
-      : 'text-[#8C8C8C]';
+      : 'text-[#52555e]';
 
   return (
     <div

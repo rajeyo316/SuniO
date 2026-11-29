@@ -2,8 +2,11 @@ import type {
   ActionTargetSection,
   ActivityRecord,
   AppLanguage,
+  AssistantAttachmentInput,
   Conversation,
   ConversationMessage,
+  DocumentProcessingStatus,
+  ExecutedActionRecord,
   ExpenseRecord,
   GroceryRecord,
   InboxEventRecord,
@@ -13,6 +16,8 @@ import type {
   NotificationStatusInfo,
   ProcessCommandResponse,
   ReminderRecord,
+  ReviewActionDraft,
+  TestPushNotificationResult,
   ThoughtRecord,
   UserProfile,
   WhatsAppStatusInfo,
@@ -98,18 +103,103 @@ export const api = {
   deleteConversation: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/conversations/${id}`, { method: 'DELETE' }),
 
-  processCommand: (payload: {
-    text?: string;
-    audioBase64?: string;
-    audioMimeType?: string;
-    source: 'voice' | 'text';
-    conversationId?: number | null;
+  processCommand: (
+    payload: {
+      text?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      attachments?: AssistantAttachmentInput[];
+      source: 'voice' | 'text';
+      conversationId?: number | null;
+      language?: AppLanguage;
+      timezone?: string;
+      timezoneOffsetMinutes?: number;
+      idempotencyKey?: string;
+    },
+    options?: {
+      onUploadProgress?: (percent: number) => void;
+    }
+  ): Promise<ProcessCommandResponse> => {
+    const bodyObj = {
+      ...payload,
+      timezone:
+        payload.timezone ||
+        (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC'),
+      timezoneOffsetMinutes:
+        typeof payload.timezoneOffsetMinutes === 'number'
+          ? payload.timezoneOffsetMinutes
+          : new Date().getTimezoneOffset(),
+    };
+
+    if (
+      payload.attachments &&
+      payload.attachments.length > 0 &&
+      typeof XMLHttpRequest !== 'undefined'
+    ) {
+      return new Promise<ProcessCommandResponse>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/assistant/process', true);
+        xhr.setRequestHeader('Accept', 'application/json');
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && event.total > 0) {
+            const pct = Math.min(99, Math.max(5, Math.round((event.loaded / event.total) * 100)));
+            options?.onUploadProgress?.(pct);
+          }
+        };
+        xhr.upload.onload = () => {
+          options?.onUploadProgress?.(100);
+        };
+        xhr.onload = () => {
+          const raw = (xhr.responseText || '').trim();
+          let parsed: unknown = null;
+          try {
+            parsed = raw ? (JSON.parse(raw) as unknown) : null;
+          } catch {
+            parsed = null;
+          }
+          if (xhr.status >= 200 && xhr.status < 300 && parsed && typeof parsed === 'object') {
+            resolve(parsed as ProcessCommandResponse);
+            return;
+          }
+          const serverErr =
+            parsed &&
+            typeof parsed === 'object' &&
+            'error' in parsed &&
+            typeof (parsed as { error?: unknown }).error === 'string'
+              ? (parsed as { error: string }).error
+              : `Request failed (${xhr.status})`;
+          reject(new Error(serverErr));
+        };
+        xhr.onerror = () => {
+          reject(new Error('Network error while uploading files. Please try again.'));
+        };
+        xhr.send(JSON.stringify(bodyObj));
+      });
+    }
+
+    return requestJson<ProcessCommandResponse>('/api/assistant/process', {
+      method: 'POST',
+      body: JSON.stringify(bodyObj),
+    });
+  },
+
+  confirmReviewedActions: (payload: {
+    messageId: number;
+    conversationId?: number;
+    approvedItems: ReviewActionDraft[];
     language?: AppLanguage;
     timezone?: string;
     timezoneOffsetMinutes?: number;
-    idempotencyKey?: string;
   }) =>
-    requestJson<ProcessCommandResponse>('/api/assistant/process', {
+    requestJson<{
+      ok: boolean;
+      conversationId: number;
+      assistantMessageId: number;
+      actions: ExecutedActionRecord[];
+      replyText: string;
+      documentStatus: DocumentProcessingStatus;
+    }>('/api/assistant/confirm-actions', {
       method: 'POST',
       body: JSON.stringify({
         ...payload,
@@ -325,6 +415,11 @@ export const api = {
     requestJson<{ ok: boolean }>('/api/notifications/ack', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  sendTestNotification: (endpoint?: string) =>
+    requestJson<TestPushNotificationResult>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify(endpoint ? { endpoint } : {}),
     }),
 
   getWhatsAppStatus: () => requestJson<WhatsAppStatusInfo>('/api/whatsapp/status'),

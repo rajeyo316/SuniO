@@ -64,9 +64,9 @@ export function MoneyLentView({
 
   return (
     <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#383838] pb-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#b4b4b4] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
             Personal Balances
           </p>
           <SplitHeading revealKey="money_lent" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
@@ -76,11 +76,11 @@ export function MoneyLentView({
 
         <div className="flex items-end gap-6">
           <div className="text-right">
-            <div className="text-[12px] text-[#b4b4b4]">Pending</div>
+            <div className="text-[12px] text-[#686c76]">Pending</div>
             <div className="text-[26px] font-medium text-white tabular-nums leading-tight">
               {currency} {pendingTotal.toFixed(2)}
             </div>
-            <div className="text-[12px] text-[#b4b4b4] tabular-nums">
+            <div className="text-[12px] text-[#686c76] tabular-nums">
               Settled: {currency} {repaidTotal.toFixed(2)}
             </div>
           </div>
@@ -95,7 +95,7 @@ export function MoneyLentView({
       {showAdd && (
         <form
           onSubmit={(e) => void handleAdd(e)}
-          className="bg-[#303030] border border-[#383838] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-4 gap-3"
+          className="bg-[#030304] border border-[#121215] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-4 gap-3"
         >
           <input
             type="text"
@@ -103,7 +103,7 @@ export function MoneyLentView({
             value={person}
             onChange={(e) => setPerson(e.target.value)}
             required
-            className="sm:col-span-2 bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#b4b4b4] focus:outline-none focus:border-[#2F6BFF]"
+            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
           />
           <input
             type="number"
@@ -113,14 +113,14 @@ export function MoneyLentView({
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
             required
-            className="bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#b4b4b4] tabular-nums focus:outline-none focus:border-[#2F6BFF]"
+            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] tabular-nums focus:outline-none focus:border-[#2F6BFF]"
           />
           <div className="flex gap-2">
             <input
               type="date"
               value={date}
               onChange={(e) => setDate(e.target.value)}
-              className="flex-1 min-w-0 bg-[#212121] border border-[#383838] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
             />
             <button
               type="submit"
@@ -133,14 +133,14 @@ export function MoneyLentView({
       )}
 
       {items.length === 0 ? (
-        <div className="bg-[#303030] border border-[#383838] rounded-2xl p-10 text-center">
+        <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No money lent entries yet.</p>
-          <p className="mt-1.5 text-[14px] text-[#b4b4b4]">
+          <p className="mt-1.5 text-[14px] text-[#686c76]">
             Say &ldquo;Lent 2000 to Rajeyo yesterday&rdquo; to track who owes you and settle when repaid.
           </p>
         </div>
       ) : (
-        <div className="bg-[#303030] border border-[#383838] rounded-xl divide-y divide-[#383838]">
+        <div className="bg-[#030304] border border-[#121215] rounded-xl divide-y divide-[#121215]">
           {items.map((row) => {
             const isHighlighted = highlightId === row.id;
             const isRepaid = row.status === 'repaid';
@@ -151,20 +151,20 @@ export function MoneyLentView({
                   rowRefs.current[row.id] = el;
                 }}
                 className={`px-4 py-3.5 flex items-center justify-between gap-4 transition-colors ${
-                  isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#262626]'
+                  isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#050506]'
                 }`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span
                       className={`text-[14.5px] font-medium ${
-                        isRepaid ? 'line-through text-[#b4b4b4]' : 'text-white'
+                        isRepaid ? 'line-through text-[#686c76]' : 'text-white'
                       }`}
                     >
                       {row.person}
                     </span>
                   </div>
-                  <div className="mt-0.5 text-[12.5px] text-[#b4b4b4] flex items-center gap-2 tabular-nums">
+                  <div className="mt-0.5 text-[12.5px] text-[#686c76] flex items-center gap-2 tabular-nums">
                     <span>{row.date}</span>
                     <span>·</span>
                     <span className={isRepaid ? 'text-emerald-400' : 'text-[#2F6BFF]'}>
@@ -181,7 +181,7 @@ export function MoneyLentView({
                   <button
                     type="button"
                     onClick={() => void handleToggleRepaid(row)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#383838] text-[12.5px] text-white hover:border-[#2F6BFF] transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#121215] text-[12.5px] text-white hover:border-[#2F6BFF] transition-colors cursor-pointer"
                   >
                     {isRepaid ? (
                       <>
@@ -200,7 +200,7 @@ export function MoneyLentView({
                     type="button"
                     onClick={() => void handleDelete(row.id)}
                     aria-label={`Delete entry for ${row.person}`}
-                    className="p-1.5 rounded-md text-[#b4b4b4] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
+                    className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

@@ -38,7 +38,7 @@ export function MessageFooter({
   children: React.ReactNode;
 }) {
   return (
-    <div className={`flex items-center gap-0.5 text-[#b4b4b4] ${className}`}>
+    <div className={`flex items-center gap-0.5 text-[#686c76] ${className}`}>
       {children}
     </div>
   );
@@ -67,13 +67,13 @@ export function MessageActionButton({
       className={`group relative w-7 h-7 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
         active
           ? 'text-[#2F6BFF] bg-[#2F6BFF]/12'
-          : 'text-[#b4b4b4] hover:text-white hover:bg-[#262626]'
+          : 'text-[#686c76] hover:text-white hover:bg-[#060608]'
       }`}
     >
       {children}
       <span
         role="tooltip"
-        className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#303030] border border-[#383838] px-2 py-0.5 text-[11px] text-white z-30"
+        className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#030304] border border-[#121215] px-2 py-0.5 text-[11px] text-white z-30"
       >
         {label}
       </span>

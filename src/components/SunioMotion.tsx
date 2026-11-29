@@ -175,7 +175,7 @@ export function MagneticButton({
   const baseStyles =
     variant === 'primary'
       ? 'bg-[#2F6BFF] text-white border border-[#2F6BFF]'
-      : 'bg-[#151515] text-white border border-white/12 hover:border-white/25';
+      : 'bg-[#050506] text-white border border-white/12 hover:border-white/25';
 
   return (
     <button
@@ -236,7 +236,7 @@ export function MorphSidebarToggle({
       type="button"
       onClick={onClick}
       aria-label={label}
-      className="w-9 h-9 rounded-lg flex items-center justify-center text-[#8C8C8C] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+      className="w-9 h-9 rounded-lg flex items-center justify-center text-[#52555e] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
     >
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <path

@@ -9,12 +9,34 @@ const resolvedKbPath = configuredKbPath
   ? path.resolve(process.cwd(), configuredKbPath)
   : defaultSunioKb;
 
+function removeDbWithSidecars(filePath: string): void {
+  for (const suffix of ['', '-shm', '-wal']) {
+    const full = filePath + suffix;
+    if (fs.existsSync(full)) {
+      try {
+        fs.unlinkSync(full);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
 function ensureKbDirectoryAndSeed(targetPath: string): void {
   const dir = path.dirname(targetPath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
   if (!fs.existsSync(targetPath)) {
+    for (const suffix of ['-shm', '-wal']) {
+      if (fs.existsSync(targetPath + suffix)) {
+        try {
+          fs.unlinkSync(targetPath + suffix);
+        } catch {
+          // ignore stale sidecar cleanup errors
+        }
+      }
+    }
     const seedSource =
       targetPath !== defaultSunioKb && fs.existsSync(defaultSunioKb) ? defaultSunioKb : null;
     if (seedSource) {
@@ -30,18 +52,44 @@ function ensureKbDirectoryAndSeed(targetPath: string): void {
   }
 }
 
+function openAndVerifyKbSqlite(filePath: string): Database.Database {
+  const candidate = new Database(filePath);
+  try {
+    candidate.pragma('journal_mode = WAL');
+    const check = candidate.pragma('quick_check(1)', { simple: true });
+    if (check !== 'ok') {
+      throw new Error(`SQLite KB integrity check failed: ${String(check)}`);
+    }
+    return candidate;
+  } catch (err) {
+    try {
+      candidate.close();
+    } catch {
+      // ignore close error
+    }
+    throw err;
+  }
+}
+
 function openKnowledgeDatabaseSafely(targetPath: string): { db: Database.Database; path: string } {
   try {
     ensureKbDirectoryAndSeed(targetPath);
-    return { db: new Database(targetPath), path: targetPath };
+    return { db: openAndVerifyKbSqlite(targetPath), path: targetPath };
   } catch (err) {
-    console.warn(`[SuniO KB] Failed to open KB at ${targetPath}, falling back to default:`, err);
+    console.warn(`[SuniO KB] Failed to open KB at ${targetPath}, rebuilding cleanly:`, err);
     try {
-      ensureKbDirectoryAndSeed(defaultSunioKb);
-      return { db: new Database(defaultSunioKb), path: defaultSunioKb };
-    } catch (fallbackErr) {
-      console.warn('[SuniO KB] Falling back to in-memory SQLite KB:', fallbackErr);
-      return { db: new Database(':memory:'), path: ':memory:' };
+      removeDbWithSidecars(targetPath);
+      ensureKbDirectoryAndSeed(targetPath);
+      return { db: openAndVerifyKbSqlite(targetPath), path: targetPath };
+    } catch (rebuildErr) {
+      console.warn(`[SuniO KB] Rebuild failed at ${targetPath}, falling back to default:`, rebuildErr);
+      try {
+        ensureKbDirectoryAndSeed(defaultSunioKb);
+        return { db: openAndVerifyKbSqlite(defaultSunioKb), path: defaultSunioKb };
+      } catch (fallbackErr) {
+        console.warn('[SuniO KB] Falling back to in-memory SQLite KB:', fallbackErr);
+        return { db: new Database(':memory:'), path: ':memory:' };
+      }
     }
   }
 }
@@ -50,7 +98,6 @@ const openedKb = openKnowledgeDatabaseSafely(resolvedKbPath);
 const KB_PATH = openedKb.path;
 
 export const knowledgeDb = openedKb.db;
-knowledgeDb.pragma('journal_mode = WAL');
 
 let cachedV2SystemPrompt: string | null = null;
 let cachedV2OutputSchema: Record<string, unknown> | null = null;

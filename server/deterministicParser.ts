@@ -110,6 +110,7 @@ export interface DeterministicOperation {
   expense_time?: string;
   title?: string;
   due_at?: string;
+  isAllDay?: boolean;
   quantity?: string;
   needed_date?: string;
   person?: string;

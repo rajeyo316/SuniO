@@ -42,16 +42,26 @@
   --border: #1f1f1f;
   --text-primary: #ffffff;
   --text-secondary: #b4b4b4;
-  --areyo-bg: #000000;
-  --areyo-surface: #000000;
-  --areyo-surface-raised: #0a0a0a;
-  --areyo-border: #1f1f1f;
-  --areyo-border-strong: rgba(255, 255, 255, 0.16);
-  --areyo-text: #ffffff;
-  --areyo-text-secondary: #b4b4b4;
-  --areyo-text-muted: #8c8c8c;
-  --areyo-blue: #2F6BFF;
-  --areyo-violet: #5A4CF5;
+  --sunio-bg: #000000;
+  --sunio-surface: #000000;
+  --sunio-surface-raised: #0a0a0a;
+  --sunio-border: #1f1f1f;
+  --sunio-border-strong: rgba(255, 255, 255, 0.16);
+  --sunio-text: #ffffff;
+  --sunio-text-secondary: #b4b4b4;
+  --sunio-text-muted: #8c8c8c;
+  --sunio-blue: #2F6BFF;
+  --sunio-violet: #5A4CF5;
+  --areyo-bg: var(--sunio-bg);
+  --areyo-surface: var(--sunio-surface);
+  --areyo-surface-raised: var(--sunio-surface-raised);
+  --areyo-border: var(--sunio-border);
+  --areyo-border-strong: var(--sunio-border-strong);
+  --areyo-text: var(--sunio-text);
+  --areyo-text-secondary: var(--sunio-text-secondary);
+  --areyo-text-muted: var(--sunio-text-muted);
+  --areyo-blue: var(--sunio-blue);
+  --areyo-violet: var(--sunio-violet);
   --font-display: 'Mdnichrometest', sans-serif;
   --font-display-dark: 'Mdnichrometest Dark', sans-serif;
   --font-sans: 'Neuemontreal', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -184,6 +194,14 @@ body {
 }
 
 /* Thinking shimmer sweep for MarkerContent */
+@keyframes sunioShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
 @keyframes areyoShimmer {
   0% {
     background-position: 200% 0;
@@ -205,7 +223,7 @@ body {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: areyoShimmer 1.8s linear infinite;
+  animation: sunioShimmer 1.8s linear infinite;
 }
 
 @keyframes marquee {

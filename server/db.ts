@@ -17,7 +17,26 @@ import type {
   UserProfile,
 } from '../src/types.ts';
 
-const DB_PATH = process.env.AREYO_DB_PATH || path.resolve(process.cwd(), 'areyo.db');
+import fs from 'fs';
+
+const defaultSunioDb = path.resolve(process.cwd(), 'sunio.db');
+const oldAreyoDb = path.resolve(process.cwd(), 'areyo.db');
+const resolvedDbPath = process.env.SUNIO_DB_PATH?.trim() || process.env.AREYO_DB_PATH?.trim() || defaultSunioDb;
+
+if (!process.env.SUNIO_DB_PATH && !process.env.AREYO_DB_PATH) {
+  if (!fs.existsSync(defaultSunioDb) && fs.existsSync(oldAreyoDb)) {
+    try {
+      fs.copyFileSync(oldAreyoDb, defaultSunioDb);
+      if (fs.existsSync(oldAreyoDb + '-shm')) fs.copyFileSync(oldAreyoDb + '-shm', defaultSunioDb + '-shm');
+      if (fs.existsSync(oldAreyoDb + '-wal')) fs.copyFileSync(oldAreyoDb + '-wal', defaultSunioDb + '-wal');
+      console.log('[SuniO DB] Migrated legacy areyo.db to sunio.db safely.');
+    } catch (e) {
+      console.warn('[SuniO DB] Legacy DB migration notice:', e);
+    }
+  }
+}
+
+const DB_PATH = resolvedDbPath;
 
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');

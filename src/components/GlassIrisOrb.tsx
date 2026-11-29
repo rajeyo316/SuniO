@@ -114,7 +114,7 @@ export function GlassIrisOrb({
       ? 'Stop listening'
       : state === 'understanding'
       ? 'Processing your request'
-      : 'Tap to speak to AreyO';
+      : 'Tap to speak to SuniO';
 
   const activeAudioBoost =
     state === 'listening'

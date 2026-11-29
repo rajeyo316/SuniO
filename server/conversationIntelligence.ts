@@ -22,11 +22,11 @@ export const DEFAULT_INTENT_MODEL = 'gemini-3.8-flash';
 export const DEFAULT_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
 export function getConfiguredIntentModel(): string {
-  return (process.env.AREYO_INTENT_MODEL || DEFAULT_INTENT_MODEL).trim();
+  return (process.env.SUNIO_INTENT_MODEL || process.env.AREYO_INTENT_MODEL || DEFAULT_INTENT_MODEL).trim();
 }
 
 export function getConfiguredTranscribeModel(): string {
-  return (process.env.AREYO_TRANSCRIBE_MODEL || DEFAULT_TRANSCRIBE_MODEL).trim();
+  return (process.env.SUNIO_TRANSCRIBE_MODEL || process.env.AREYO_TRANSCRIBE_MODEL || DEFAULT_TRANSCRIBE_MODEL).trim();
 }
 
 export type StructuredActionType =
@@ -332,7 +332,7 @@ export const CONVERSATION_INTENT_SCHEMA = {
 };
 
 // Section 6: Exact 7 Gemini Function Declarations shared by backend orchestration and Live Talk
-export const AREYO_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+export const SUNIO_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'create_expense',
     description:
@@ -458,6 +458,7 @@ export const AREYO_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
 ];
+export const AREYO_TOOL_DECLARATIONS: FunctionDeclaration[] = SUNIO_TOOL_DECLARATIONS;
 
 export function getRelevantContextFromDb(params: {
   section?: string;
@@ -643,7 +644,7 @@ function buildConversationSystemPrompt(params: {
   language: AppLanguage;
   source: ActionSource;
 }): string {
-  return `You are AreyO's Conversational Intelligence Engine. Your job is to understand a complete natural human utterance (English, Hinglish, Hindi, Bengali, Telugu, Kannada, or mixed speech) by MEANING, TENSE, and CONTEXT—not keywords—and output validated structured actions.
+  return `You are SuniO's Conversational Intelligence Engine. Your job is to understand a complete natural human utterance (English, Hinglish, Hindi, Bengali, Telugu, Kannada, or mixed speech) by MEANING, TENSE, and CONTEXT—not keywords—and output validated structured actions.
 
 RUNTIME CONTEXT:
 - Current UTC timestamp: ${params.nowIso}

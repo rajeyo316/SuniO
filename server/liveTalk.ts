@@ -18,7 +18,7 @@ import {
   executeLiveToolOperations,
 } from './actionEngine.ts';
 import {
-  AREYO_TOOL_DECLARATIONS,
+  SUNIO_TOOL_DECLARATIONS,
   getRelevantContextFromDb,
   logAndFormatGeminiError,
 } from './conversationIntelligence.ts';
@@ -30,10 +30,20 @@ import {
 import { onDueReminderBroadcast } from './notifications.ts';
 import type { AppLanguage } from '../src/types.ts';
 
-const LIVE_PROVIDER = (process.env.AREYO_LIVE_PROVIDER || 'gemini-live').trim();
-const LIVE_MODEL = (process.env.AREYO_LIVE_MODEL || 'gemini-3.8-live').trim();
+const LIVE_PROVIDER = (
+  process.env.SUNIO_LIVE_PROVIDER ||
+  process.env.AREYO_LIVE_PROVIDER ||
+  'gemini-live'
+).trim();
+const LIVE_MODEL = (
+  process.env.SUNIO_LIVE_MODEL ||
+  process.env.AREYO_LIVE_MODEL ||
+  'gemini-3.8-live'
+).trim();
 const LIVE_TRANSCRIBE_MODEL = (
-  process.env.AREYO_TRANSCRIBE_LIVE_MODEL || 'gemini-3.5-transcribe-live'
+  process.env.SUNIO_TRANSCRIBE_LIVE_MODEL ||
+  process.env.AREYO_TRANSCRIBE_LIVE_MODEL ||
+  'gemini-3.5-transcribe-live'
 ).trim();
 
 function createLiveAiClient(): GoogleGenAI {
@@ -72,7 +82,7 @@ function getLiveLanguageInstruction(language: AppLanguage): string {
 }
 
 // Use the 7 unified Section 6 Gemini Function Declarations from conversationIntelligence.ts
-const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = AREYO_TOOL_DECLARATIONS;
+const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = SUNIO_TOOL_DECLARATIONS;
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   if (ws.readyState === WebSocket.OPEN) {
@@ -135,7 +145,7 @@ async function handleLiveTalkConnection(ws: WebSocket, reqUrl: URL): Promise<voi
 
   const nowIso = new Date().toISOString();
   const snapshot = buildWorkspaceSnapshot(profile.currency || 'INR');
-  const systemInstruction = `You are AreyO, a natural, warm, fast personal voice assistant in a real-time two-way conversation.
+  const systemInstruction = `You are SuniO, a natural, warm, fast personal voice assistant in a real-time two-way conversation.
 Current UTC time: ${nowIso}
 User timezone: ${tzCtx.timezone} (local date: ${tzCtx.todayYmd}, local time: ${tzCtx.localTimeHm}, UTC offset minutes: ${tzCtx.timezoneOffsetMinutes})
 Default currency: ${profile.currency || 'INR'}

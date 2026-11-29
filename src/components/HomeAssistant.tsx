@@ -1293,7 +1293,7 @@ export function HomeAssistant({
                       WHAT'S ON YOUR MIND?
                     </SplitHeading>
                     <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#8C8C8C]">
-                      Speak naturally. AreyO remembers, calculates and organizes your day.
+                      Speak naturally. SuniO remembers, calculates and organizes your day.
                     </p>
                   </div>
                 )}
@@ -1813,7 +1813,7 @@ export function HomeAssistant({
           <DialogHeader>
             <DialogTitle>Edit Message</DialogTitle>
             <DialogDescription>
-              Update your prompt and re-run AreyO from this turn. Press Esc to cancel.
+              Update your prompt and re-run SuniO from this turn. Press Esc to cancel.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={(e) => void handleConfirmEditUserMessage(e)} className="mt-4 space-y-3">

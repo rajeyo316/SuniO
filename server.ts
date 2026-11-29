@@ -826,7 +826,7 @@ async function startServer(): Promise<void> {
   attachWebSocketHandlers(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`AreyO server listening on http://0.0.0.0:${PORT}`);
+    console.log(`SuniO server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

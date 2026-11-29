@@ -18,7 +18,7 @@ import type {
   UserProfile,
   WorkspaceSection,
 } from '../types';
-import { AreyoLogo, MorphSidebarToggle } from './Two26Motion';
+import { SunioLogo, MorphSidebarToggle } from './Two26Motion';
 
 interface SidebarProps {
   activeSection: WorkspaceSection;
@@ -124,21 +124,20 @@ export function Sidebar({
           isCompact ? 'is-collapsed' : ''
         } ${mobileOpen ? 'is-open' : ''}`}
       >
-        {/* Frozen Header: AreyO Logo + Morphing Toggle */}
+        {/* Frozen Header: SuniO Logo + Morphing Toggle */}
         <div
           className={`shrink-0 flex items-center h-12 pb-3 mb-3 border-b border-[#1f1f1f] ${
             isCompact ? 'justify-center px-0' : 'justify-between px-1'
           }`}
         >
-          {!isCompact && (
-            <button
-              type="button"
-              onClick={() => handleNavClick('home')}
-              className="cursor-pointer focus:outline-none"
-            >
-              <AreyoLogo />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => handleNavClick('home')}
+            className="cursor-pointer focus:outline-none"
+            aria-label="SuniO Home"
+          >
+            <SunioLogo compact={isCompact} />
+          </button>
           {mobileOpen ? (
             <button
               type="button"

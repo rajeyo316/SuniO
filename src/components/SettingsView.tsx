@@ -263,7 +263,7 @@ export function SettingsView({
             </div>
           )}
           <p className="text-[13px] text-[#b4b4b4]">
-            When connected, incoming WhatsApp messages, forwarded notices, and voice notes are verified and processed through the same AreyO action engine and logged in Activity.
+            When connected, incoming WhatsApp messages, forwarded notices, and voice notes are verified and processed through the same SuniO action engine and logged in Activity.
           </p>
         </div>
 

@@ -8,7 +8,7 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'AreyO Reminder',
+    title: 'SuniO Reminder',
     body: 'You have a scheduled reminder.',
     section: 'reminders',
     targetId: null,
@@ -26,7 +26,7 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: payload.body,
-      tag: payload.targetId ? `areyo-reminder-${payload.targetId}` : 'areyo-reminder',
+      tag: payload.targetId ? `sunio-reminder-${payload.targetId}` : 'sunio-reminder',
       data: {
         section: payload.section || 'reminders',
         targetId: payload.targetId || null,
@@ -48,7 +48,7 @@ self.addEventListener('notificationclick', (event) => {
       for (const client of clientList) {
         if ('focus' in client) {
           client.postMessage({
-            type: 'AREYO_NAVIGATE',
+            type: 'SUNIO_NAVIGATE',
             section: data.section || 'reminders',
             targetId: data.targetId || null,
           });

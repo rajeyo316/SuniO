@@ -56,10 +56,10 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
     <AnimatePresence onExitComplete={onComplete}>
       {!exiting && (
         <motion.div
-          key="areyo-hello-loader"
+          key="sunio-hello-loader"
           role="status"
           aria-live="polite"
-          aria-label={`${current.text} — AreyO`}
+          aria-label={`${current.text} — SuniO`}
           initial={{ opacity: 1, y: 0 }}
           exit={
             reducedMotion
@@ -130,7 +130,7 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
             </AnimatePresence>
           </div>
 
-          {/* Subtle AreyO wordmark */}
+          {/* Subtle SuniO wordmark */}
           <motion.div
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 0.72, y: 0 }}
@@ -176,7 +176,7 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
               />
             </svg>
             <span className="font-display text-[17px] tracking-[-0.02em] text-white/85 leading-none">
-              AreyO
+              SuniO
             </span>
           </motion.div>
         </motion.div>

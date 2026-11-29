@@ -11,7 +11,7 @@ import { RemindersView } from './components/RemindersView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { ThoughtsView } from './components/ThoughtsView';
-import { AreyoLogo, MorphSidebarToggle } from './components/Two26Motion';
+import { SunioLogo, MorphSidebarToggle } from './components/Two26Motion';
 import type {
   AppLanguage,
   Conversation,
@@ -122,7 +122,7 @@ export default function App() {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
       const onMessage = (event: MessageEvent) => {
         const data = event.data as { type?: string; section?: WorkspaceSection; targetId?: number };
-        if (data?.type === 'AREYO_NAVIGATE' && data.section) {
+        if ((data?.type === 'SUNIO_NAVIGATE' || data?.type === 'AREYO_NAVIGATE') && data.section) {
           setActiveSection(data.section);
           setHighlightId(data.targetId ?? null);
         }
@@ -179,15 +179,15 @@ export default function App() {
           try {
             if (!pushSubscribed) {
               if (reg) {
-                await reg.showNotification('AreyO Reminder', {
+                await reg.showNotification('SuniO Reminder', {
                   body: rem.title,
-                  tag: `areyo-reminder-${rem.id}`,
+                  tag: `sunio-reminder-${rem.id}`,
                   data: { section: 'reminders', targetId: rem.id },
                 });
               } else {
-                const notif = new Notification('AreyO Reminder', {
+                const notif = new Notification('SuniO Reminder', {
                   body: rem.title,
-                  tag: `areyo-reminder-${rem.id}`,
+                  tag: `sunio-reminder-${rem.id}`,
                 });
                 notif.onclick = () => {
                   window.focus();
@@ -372,7 +372,7 @@ export default function App() {
           onClick={() => handleSelectSection('home')}
           className="cursor-pointer"
         >
-          <AreyoLogo />
+          <SunioLogo />
         </button>
         <MorphSidebarToggle
           collapsed={!mobileMenuOpen}

@@ -1,6 +1,6 @@
 {
-  "name": "AreyO",
-  "description": "Speak naturally. AreyO remembers, organizes and manages your everyday essentials.",
+  "name": "SuniO",
+  "description": "Speak naturally. SuniO remembers, organizes and manages your everyday essentials.",
   "requestFramePermissions": [
     "microphone"
   ],

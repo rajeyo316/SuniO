@@ -4,7 +4,7 @@ import type { NotificationStatusInfo, ReminderRecord } from '../src/types.ts';
 
 const ENV_VAPID_PUBLIC_KEY = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const ENV_VAPID_PRIVATE_KEY = (process.env.VAPID_PRIVATE_KEY || '').trim();
-const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:notifications@areyo.local').trim();
+const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:notifications@sunio.local').trim();
 
 const MAX_TIMEOUT_MS = 2147483647; // ~24.8 days Node timer limit
 const scheduledTimers = new Map<number, NodeJS.Timeout>();
@@ -70,7 +70,7 @@ function ensureVapidKeys(): boolean {
         ).run(activeVapidPublicKey, activeVapidPrivateKey, new Date().toISOString());
       }
     } catch (err) {
-      console.error('[AreyO Notifications] Failed to initialize VAPID keypair:', err);
+      console.error('[SuniO Notifications] Failed to initialize VAPID keypair:', err);
       return false;
     }
   }
@@ -80,7 +80,7 @@ function ensureVapidKeys(): boolean {
       webpush.setVapidDetails(VAPID_SUBJECT, activeVapidPublicKey, activeVapidPrivateKey);
       return true;
     } catch (err) {
-      console.error('[AreyO Notifications] Failed to configure VAPID details:', err);
+      console.error('[SuniO Notifications] Failed to configure VAPID details:', err);
       return false;
     }
   }
@@ -109,7 +109,7 @@ function armExactTimer(reminderId: number, dueAt: string): void {
   const timer = setTimeout(() => {
     scheduledTimers.delete(reminderId);
     void processDueReminders().catch((err) => {
-      console.error('[AreyO Notifications] Exact timer dispatch error:', err);
+      console.error('[SuniO Notifications] Exact timer dispatch error:', err);
     });
   }, Math.max(0, delayMs));
 
@@ -285,7 +285,7 @@ async function runProcessDueReminders(): Promise<ReminderRecord[]> {
 
     if (vapidReady && subscriptions.length > 0) {
       const payload = JSON.stringify({
-        title: 'AreyO Reminder',
+        title: 'SuniO Reminder',
         body: reminder.title,
         section: 'reminders',
         targetId: reminder.id,
@@ -370,7 +370,7 @@ async function runProcessDueReminders(): Promise<ReminderRecord[]> {
     try {
       listener(claimedReminders);
     } catch (err) {
-      console.error('[AreyO Notifications] Due listener error:', err);
+      console.error('[SuniO Notifications] Due listener error:', err);
     }
   }
 
@@ -402,12 +402,12 @@ export function startReminderScheduler(): NodeJS.Timeout {
   }
 
   void processDueReminders().catch((err) => {
-    console.error('[AreyO Notifications] Startup due check error:', err);
+    console.error('[SuniO Notifications] Startup due check error:', err);
   });
 
   return setInterval(() => {
     void processDueReminders().catch((err) => {
-      console.error('[AreyO Notifications] Scheduler sweep error:', err);
+      console.error('[SuniO Notifications] Scheduler sweep error:', err);
     });
   }, 15000);
 }

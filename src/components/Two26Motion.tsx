@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import { getGsap, prefersReducedMotion, runSplitLineReveal } from '../lib/gsap';
 
-export function AreyoLogo({ compact = false }: { compact?: boolean }) {
+export function SunioLogo({ compact = false }: { compact?: boolean }) {
   return (
     <div className="flex items-center gap-3 select-none">
       <svg
@@ -15,23 +15,25 @@ export function AreyoLogo({ compact = false }: { compact?: boolean }) {
         aria-hidden="true"
       >
         <defs>
-          <linearGradient id="areyoMarkGrad" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+          <linearGradient id="sunioMarkGrad" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#2F6BFF" />
             <stop offset="100%" stopColor="#5A4CF5" />
           </linearGradient>
         </defs>
-        <circle cx="16" cy="16" r="13.5" stroke="url(#areyoMarkGrad)" strokeWidth="1.5" strokeOpacity="0.9" />
+        <circle cx="16" cy="16" r="13.5" stroke="url(#sunioMarkGrad)" strokeWidth="1.5" strokeOpacity="0.9" />
         <circle cx="16" cy="16" r="6.2" stroke="#FFFFFF" strokeWidth="1.35" strokeOpacity="0.88" />
         <circle cx="16" cy="11.5" r="1.4" fill="#2F6BFF" />
       </svg>
       {!compact && (
         <span className="font-display text-[22px] tracking-[-0.02em] text-white leading-none">
-          AreyO
+          SuniO
         </span>
       )}
     </div>
   );
 }
+
+export const AreyoLogo = SunioLogo;
 
 interface SplitHeadingProps {
   children: React.ReactNode;

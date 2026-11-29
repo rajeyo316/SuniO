@@ -92,7 +92,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
         <div className="bg-[#303030] border border-[#383838] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No thoughts saved yet.</p>
           <p className="mt-1.5 text-[14px] text-[#b4b4b4]">
-            Speak anything you want AreyO to remember that isn&apos;t an expense, reminder, or list item.
+            Speak anything you want SuniO to remember that isn&apos;t an expense, reminder, or list item.
           </p>
         </div>
       ) : (

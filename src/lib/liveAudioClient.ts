@@ -373,13 +373,15 @@ export class LiveTranscribeFallbackClient {
   public start(opts: {
     stream: MediaStream;
     language: AppLanguage;
-    onTranscript: (delta: string) => void;
+    onTranscript: (text: string, isFullTranscript?: boolean) => void;
     onError?: (err: string) => void;
   }): void {
     this.disposed = false;
     const url = buildWsUrl('/ws/transcribe', { language: opts.language });
     const ws = new WebSocket(url);
     this.ws = ws;
+    let committed = '';
+    let currentInterim = '';
 
     ws.onmessage = (ev) => {
       if (this.disposed) return;
@@ -387,16 +389,62 @@ export class LiveTranscribeFallbackClient {
         const msg = JSON.parse(ev.data as string) as {
           type?: string;
           text?: string;
+          interim?: boolean;
+          isFinal?: boolean;
           message?: string;
         };
         if (msg.type === 'transcript' && msg.text) {
-          opts.onTranscript(msg.text);
+          if (msg.interim && !msg.isFinal) {
+            currentInterim = msg.text.trim();
+          } else {
+            committed = `${committed} ${msg.text}`.replace(/\s+/g, ' ').trim();
+            currentInterim = '';
+          }
+          const combined = [committed, currentInterim].filter(Boolean).join(' ').trim();
+          opts.onTranscript(combined, true);
         } else if (msg.type === 'error' && msg.message && opts.onError) {
           opts.onError(msg.message);
         }
       } catch {
         // ignore
       }
+    };
+
+    const cleanupNodes = () => {
+      if (this.processor) {
+        this.processor.onaudioprocess = null;
+        try {
+          this.processor.disconnect();
+        } catch {
+          // ignore
+        }
+        this.processor = null;
+      }
+      if (this.sourceNode) {
+        try {
+          this.sourceNode.disconnect();
+        } catch {
+          // ignore
+        }
+        this.sourceNode = null;
+      }
+      if (this.ctx) {
+        void this.ctx.close().catch(() => {});
+        this.ctx = null;
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.disposed) return;
+      cleanupNodes();
+      if (opts.onError) {
+        opts.onError('Live cloud captions unavailable. Your voice is still being recorded.');
+      }
+    };
+
+    ws.onclose = () => {
+      if (this.disposed) return;
+      cleanupNodes();
     };
 
     ws.onopen = () => {

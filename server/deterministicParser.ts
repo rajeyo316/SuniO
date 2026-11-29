@@ -137,6 +137,7 @@ export interface RecentConversationActionHint {
   label: string;
   amountPaise?: number;
   date?: string;
+  dueAt?: string;
 }
 
 const DEFAULT_INDIAN_TIMEZONE = 'Asia/Kolkata';
@@ -345,11 +346,45 @@ function normalizeIndicDigits(text: string): string {
   return out;
 }
 
+const HINGLISH_HUNDRED_ONES: Record<string, number> = {
+  ek: 1,
+  one: 1,
+  do: 2,
+  two: 2,
+  teen: 3,
+  three: 3,
+  char: 4,
+  chaar: 4,
+  four: 4,
+  paanch: 5,
+  panch: 5,
+  five: 5,
+  chhe: 6,
+  che: 6,
+  six: 6,
+  saat: 7,
+  seven: 7,
+  aath: 8,
+  eight: 8,
+  nau: 9,
+  nine: 9,
+};
+
 export function replaceNumberWords(text: string): string {
-  const withDigits = normalizeIndicDigits(text).replace(
-    /(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)\s*k(?![\p{L}\p{M}\p{N}])/giu,
-    (_, n) => String(Math.round(Number(n) * 1000))
-  );
+  const withDigits = normalizeIndicDigits(text)
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)\s*k(?![\p{L}\p{M}\p{N}])/giu,
+      (_, n) => String(Math.round(Number(n) * 1000))
+    )
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(ek|one|do|two|teen|three|char|chaar|four|paanch|panch|five|chhe|che|six|saat|seven|aath|eight|nau|nine)\s+(sau|hundred|hazaar|hazar|thousand)(?![\p{L}\p{M}\p{N}])/giu,
+      (_, nWord: string, multWord: string) => {
+        const base = HINGLISH_HUNDRED_ONES[nWord.toLowerCase()];
+        if (!base) return `${nWord} ${multWord}`;
+        const mult = /haza+r|thousand/i.test(multWord) ? 1000 : 100;
+        return String(base * mult);
+      }
+    );
   const map: Record<string, string> = {
     ek: '1',
     one: '1',
@@ -378,19 +413,63 @@ export function replaceNumberWords(text: string): string {
     eleven: '11',
     barah: '12',
     twelve: '12',
+    terah: '13',
+    thirteen: '13',
+    chaudah: '14',
+    fourteen: '14',
     pandrah: '15',
     fifteen: '15',
+    solah: '16',
+    sixteen: '16',
+    satrah: '17',
+    seventeen: '17',
+    atharah: '18',
+    eighteen: '18',
+    unnis: '19',
+    nineteen: '19',
     bees: '20',
     twenty: '20',
+    ikkes: '21',
+    baees: '22',
     pachees: '25',
+    pachhees: '25',
+    pachis: '25',
     tees: '30',
     thirty: '30',
     chalis: '40',
+    chaalis: '40',
+    forty: '40',
+    paitalis: '45',
     pachas: '50',
+    pachaas: '50',
+    fifty: '50',
+    pachpan: '55',
+    sath: '60',
+    sixty: '60',
+    sattar: '70',
+    seventy: '70',
+    pachhattar: '75',
+    assi: '80',
+    eighty: '80',
+    nabbe: '90',
+    ninety: '90',
     sau: '100',
+    hundred: '100',
+    hazaar: '1000',
+    hazar: '1000',
+    thousand: '1000',
     एक: '1',
     दो: '2',
     तीन: '3',
+    बीस: '20',
+    तीस: '30',
+    चालीस: '40',
+    पचास: '50',
+    साठ: '60',
+    सत्तर: '70',
+    अस्सी: '80',
+    नब्बे: '90',
+    सौ: '100',
     চার: '4',
     পাঁচ: '5',
     দশ: '10',
@@ -401,10 +480,22 @@ export function replaceNumberWords(text: string): string {
     ಒಂದು: '1',
     ಎರಡು: '2',
   };
+  let lastToken = '';
   return withDigits.replace(
     /(?<![\p{L}\p{M}\p{N}])([\p{L}\p{M}]+)(?![\p{L}\p{M}\p{N}])/gu,
-    (w) => {
+    (w, _word: string, offset: number, full: string) => {
+      const prevSlice = full.slice(Math.max(0, offset - 16), offset);
+      const prevMatch = prevSlice.match(/([\p{L}\p{M}]+)\s+$/u);
+      lastToken = prevMatch ? prevMatch[1].toLowerCase() : '';
       const lower = w.toLowerCase();
+      if (
+        lower === 'do' &&
+        /^(?:kar|jod|ghata|kam|daal|dal|hata|nikal|nikaal|badal|change|update|edit|delete|remove|cancel|set|add|minus|multiply|divide|laga|bhej|de|le|rakh|bata|likh|tick)$/i.test(
+          lastToken
+        )
+      ) {
+        return w;
+      }
       return map[lower] ?? w;
     }
   );
@@ -542,7 +633,7 @@ export function parseSmartReminderTime(
   return details ? details.dueIso : null;
 }
 
-function parseSmartReminderDetails(
+export function parseSmartReminderDetails(
   text: string,
   timezoneOffsetMinutes: number,
   nowMs: number = Date.now()
@@ -697,10 +788,13 @@ function cleanReminderTitle(raw: string): string {
       ''
     )
     .replace(
-      /(?<![\p{L}\p{M}\p{N}])(?:tomorrow|today|day after tomorrow|kal|aaj|parson|subah|shaam|sham|raat|dopahar|morning|evening|night|afternoon|baad|mujhe|mujhko|yaad\s*dila\s*dena|yaad\s*dilana|yaad\s*dilao|yaad\s*karana|yaad\s*rakhna|leni\s*hai|lena\s*hai|karna\s*hai|karni\s*hai|hai|dena|कल|आज|सुबह|शाम|रात|याद\s*दिला(?:ना|ओ|\s*देना)?|কাল|আজ|সকাল|সন্ধ্যা|রাত|মনে\s*করিয়ে\s*দিও|రేపు|ఈరోజు|ఉదయం|సాయంత్రం|రాత్రి|గుర్తు\s*చేయి|ನಾಳೆ|ಇಂದು|ಬೆಳಿಗ್ಗೆ|ಸಂಜೆ|ರಾತ್ರಿ|ನೆನಪಿಸು)(?![\p{L}\p{M}\p{N}])/giu,
+      /(?<![\p{L}\p{M}\p{N}])(?:tomorrow|today|day after tomorrow|kal|aaj|parson|subah|shaam|sham|raat|dopahar|morning|evening|night|afternoon|baad|mujhe|mujhko|yaad\s*dila\s*dena|yaad\s*dilana|yaad\s*dilao|yaad\s*karana|yaad\s*rakhna|reminder\s*(?:laga\s*(?:dijiye|dena|diyo|karo|do|de)|set\s*kar(?:\s*(?:dena|do|de))?|rakh(?:\s*(?:dena|do|de))?)|alarm\s*(?:laga\s*(?:dijiye|dena|diyo|karo|do|de)|set\s*kar(?:\s*(?:dena|do|de))?)|reminder|alarm|laga\s*(?:dijiye|dena|diyo|karo|do|de)|leni\s*hai|lena\s*hai|karna\s*hai|karni\s*hai|hai|dena|कल|आज|सुबह|शाम|रात|याद\s*दिला(?:ना|ओ|\s*देना)?|কাল|আজ|সকাল|সন্ধ্যা|রাত|মনে\s*করিয়ে\s*দিও|రేపు|ఈరోజు|ఉదయం|సాయంత్రం|రాత్రి|గుర్తు\s*చేయి|ನಾಳೆ|ಇಂದು|ಬೆಳಿಗ್ಗೆ|ಸಂಜೆ|ರಾತ್ರಿ|ನೆನಪಿಸು)(?![\p{L}\p{M}\p{N}])/giu,
       ''
     )
-    .replace(/\b(?:to|for|ko|mein|me|pe|par)\b/gi, ' ')
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(?:to|for|ko|ka|ki|ke|mein|me|pe|par|mere\s*liye|mera|meri|apne\s*liye|for\s*me|ek|a|an)(?![\p{L}\p{M}\p{N}])/giu,
+      ' '
+    )
     .replace(/[.,!?;:।]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -708,7 +802,7 @@ function cleanReminderTitle(raw: string): string {
   const lower = cleaned.toLowerCase();
   if (lower === 'medicine' || lower === 'dawai' || lower === 'dava' || lower === 'दवाई' || lower === 'ওষুধ' || lower === 'మందు' || lower === 'ಔಷಧಿ') {
     cleaned = 'Take medicine';
-  } else if (lower === 'assignment submit' || lower === 'submit assignment') {
+  } else if (lower === 'assignment submit' || lower === 'submit assignment' || lower === 'assignment submit karna') {
     cleaned = 'Submit assignment';
   } else if (lower === 'call' || lower === 'call karna' || lower === 'make call' || lower === 'make a call') {
     cleaned = 'Make a call';
@@ -716,8 +810,11 @@ function cleanReminderTitle(raw: string): string {
     cleaned = 'Wake up';
   }
 
-  if (cleaned.length < 2) {
-    return 'Reminder';
+  if (
+    cleaned.length < 2 ||
+    /^(?:reminder|alarm|task|something|kuch|mere\s*liye|for\s*me)$/i.test(cleaned)
+  ) {
+    return '';
   }
   return titleCase(cleaned);
 }
@@ -965,16 +1062,24 @@ function parseGroceryManagementSpan(
   }
 
   // 3) Future / planned grocery add
-  const hasGroceryVerb =
-    /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|lani\s*hai|mangwana|chahiye|grocery|groceries|shopping\s*list|bazaar|sabzi\s*list)\b|किराने|खरीदना|लेना\s*है|लेनी\s*है|বাজার|কিনতে\s*হবে|আনতে\s*হবে|కిరాణా|కొనాలి|ಗ್ರೋಸರಿ|ಕೊಳ್ಳಬೇಕು)/iu.test(
-      lower
-    ) ||
-    /^(?:please\s+)?(?:add|buy|need|get)\s+(?!.*\b(?:rupaye|rupees?|rs\.?|inr|usd|\$|₹|spent|paid|kharch|liya|li)\b)/i.test(
+  const hasMathOrNoteCue =
+    /\b(?:plus|minus|multiply|guna|divide|bhaag|jod|jodo|ghata|ghatao|isme|issme|usme|note|thought|idea)\b|[+\-*/=]/i.test(
       lower
     );
+  const hasGroceryVerb =
+    !hasMathOrNoteCue &&
+    (/(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|lani\s*hai|mangwana|chahiye|grocery|groceries|shopping\s*list|bazaar|sabzi\s*list|bhi\s+(?:lena|lana))\b|किराने|खरीदना|लेना\s*है|लेनी\s*है|বাজার|কিনতে\s*হবে|আনতে\s*হবে|కిరాణా|కొనాలి|ಗ್ರೋಸರಿ|ಕೊಳ್ಳಬೇಕು)/iu.test(
+      lower
+    ) ||
+      /\b(?:add\s+kar\s*(?:do|de|dena|diyo|karo)|daal\s*(?:do|de|dena|karo)|dal\s*(?:do|de|dena|karo)|le\s*(?:aana|ana))\b/i.test(
+        lower
+      ) ||
+      /^(?:please\s+)?(?:add|buy|need|get)\s+(?!.*\b(?:rupaye|rupees?|rs\.?|inr|usd|\$|₹|spent|paid|kharch|liya|li)\b)/i.test(
+        lower
+      ));
 
   const hasMoneyOrPastPurchase =
-    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|kharch|spent|paid|liya|li|liye|diye|diya|udhaar|udhar|था|थी)\b)/iu.test(
+    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|kharch|spent|paid|liya|li|liye|diye|diya|laga|udhaar|udhar|था|थी)\b)/iu.test(
       lower
     );
   const hasClockTime =
@@ -996,11 +1101,11 @@ function parseGroceryManagementSpan(
   const body = span
     .replace(/^(?:please\s+)?(?:add|buy|need|get)\s+/i, '')
     .replace(
-      /(?:\s+(?:to|in|into|on|mein|me)\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)\s*(?:list)?(?:\s+(?:add|daal|dal)\s*(?:kar\s*)?(?:do|karo))?)/gi,
+      /(?:\s+(?:to|in|into|on)\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)(?:\s*list)?(?:\s+(?:mein|me|pe|par))?|\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)(?:\s*list)?\s*(?:mein|me|pe|par)?)(?:\s+(?:add|daal|dal)\s*(?:kar\s*)?(?:dijiye|dena|diyo|karo|do|de))?/gi,
       ''
     )
     .replace(
-      /(?<![\p{L}\p{M}\p{N}])(?:kal|tomorrow|aaj|today|parson|bhi|lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|lani\s*hai|chahiye|mangwana\s*hai|mangwana|कल|आज|परसों|लेना\s*है|लेनी\s*है|কাল|আজ|কিনতে\s*হবে|আনতে\s*হবে|రేపు|ఈరోజు|కొనాలి|ನಾಳೆ|ಇಂದು|ಕೊಳ್ಳಬೇಕು)(?![\p{L}\p{M}\p{N}])/giu,
+      /(?<![\p{L}\p{M}\p{N}])(?:kal|tomorrow|aaj|today|parson|bhi|add\s+kar\s*(?:dijiye|dena|diyo|karo|do|de)|daal\s*(?:dijiye|dena|diyo|karo|do|de)|dal\s*(?:dijiye|dena|diyo|karo|do|de)|le\s*(?:aana|ana)|lena\s*hai|leni\s*hai|lene\s*hain|lena|lana\s*hai|lani\s*hai|chahiye|mangwana\s*hai|mangwana|list\s*(?:mein|me|pe|par)?|कल|आज|परसों|लेना\s*है|लेनी\s*है|কাল|আজ|কিনতে\s*হবে|আনতে\s*হবে|రేపు|ఈరోజు|కొనాలి|ನಾಳೆ|ಇಂದು|ಕೊಳ್ಳಬೇಕು)(?![\p{L}\p{M}\p{N}])/giu,
       ' '
     )
     .replace(/[.,!?;।]+/g, ',')
@@ -1041,7 +1146,7 @@ function parseGroceryManagementSpan(
 }
 
 const EXPENSE_NOISE_RE =
-  /(?<![\p{L}\p{M}\p{N}])(?:aaj|today|yesterday|kal|spent|spend|paid|pay|bought|purchased|actually|sorry|i\s+mean|wait|nahi|nai|na|not|instead|matlab|liya|li|liye|hue|hua|hui|tha|thi|the|kiya|kiye|par|pe|mein|me|on|for|of|the|a|an|i|my|maine|main|mujhe|ne|bhi|rupaye|rupay|rupees?|rs\.?|inr|dollars?|usd|kharch(?:a|e)?|kharid[ai]|ka|ki|ke|ko|आज|रुपये|रुपए|खर्च|खरीदा|खरीदी|हुए|पर|लिया|ली|लिए|था|थी|किया|किए|मैंने|का|की|नहीं|के|আজ|টাকা|খরচ|হয়েছে|জন্য|কিনেছি|আসলে|না|ఈరోజు|రూపాయలు|ఖర్చు|అయింది|అయ్యాయి|కొన్నాను|నేను|నిజానికి|కాదు|ఇಂದು|ಇಂದು|ರೂಪಾಯಿ|ಖರ್ಚಾಯಿತು|ಖರ್ಚು|ಕೊಂಡೆ|ನಾನು|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)(?![\p{L}\p{M}\p{N}])/giu;
+  /(?<![\p{L}\p{M}\p{N}])(?:aaj|today|yesterday|kal|spent|spend|paid|pay|bought|purchased|actually|sorry|i\s+mean|wait|nahi|nai|na|not|instead|matlab|liya|li|liye|hue|hua|hui|tha|thi|the|kiya|kiye|laga|lag|gaye|gaya|diye|diya|woh|wo|ye|yeh|isko|isse|usko|usse|wala|wali|wale|last|pichhla|pichla|par|pe|mein|me|on|for|of|the|a|an|i|my|maine|main|mujhe|ne|bhi|rupaye|rupay|rupees?|rs\.?|inr|dollars?|usd|kharch(?:a|e)?|kharid[ai]|ka|ki|ke|ko|आज|रुपये|रुपए|खर्च|खरीदा|खरीदी|हुए|पर|लिया|ली|लिए|था|थी|किया|किए|मैंने|का|की|नहीं|के|আজ|টাকা|খরচ|হয়েছে|জন্য|কিনেছি|আসলে|না|ఈరోజు|రూపాయలు|ఖర్చు|అయింది|అయ్యాయి|కొన్నాను|నేను|నిజానికి|కాదు|ఇಂದು|ಇಂದು|ರೂಪಾಯಿ|ಖರ್ಚಾಯಿತು|ಖರ್ಚು|ಕೊಂಡೆ|ನಾನು|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)(?![\p{L}\p{M}\p{N}])/giu;
 
 function cleanExpenseItemLabel(rawClause: string): string | null {
   const stripped = replaceNumberWords(rawClause)
@@ -1068,12 +1173,22 @@ function parseSingleExpenseSubClause(params: {
   defaultCurrency: string;
   kb: RetrievedKnowledgeContext;
 }): AreyoV2Action | null {
-  const { clause, inheritedExpenseVerb, inheritedDateYmd, defaultCurrency, kb } = params;
+  const { clause, inheritedExpenseVerb, defaultCurrency, kb } = params;
   const norm = replaceNumberWords(clause).trim();
   const lower = norm.toLowerCase();
 
   if (
-    /\b(?:lent|loaned|udhaar|udhar|karza|wapas|vapas|repaid|remind|yaad|lena\s*hai|leni\s*hai|chahiye)\b/i.test(
+    /\b(?:lent|loaned|udhaar|udhar|karza|wapas|vapas|repaid|remind|yaad|lena\s*hai|leni\s*hai|chahiye|plus|minus|jod|jodo|ghatao|multiply|divide|isme|issme|usme)\b|[+\-*/=]/i.test(
+      lower
+    )
+  ) {
+    return null;
+  }
+
+  // Guard against indefinite Hindi article "ek <noun>" / planning phrases ("kal ek random cheez ka check karna hai")
+  if (
+    /\b(?:karna\s*hai|karni\s*hai|padega|shayad|check\s*karna)\b/i.test(lower) &&
+    !/(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|bought|purchased|kharch|liya|li|liye)\b)/i.test(
       lower
     )
   ) {
@@ -1143,9 +1258,20 @@ function parseSingleExpenseSubClause(params: {
 
   const hasCurrencyOrVerb =
     inheritedExpenseVerb ||
-    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|pay|bought|purchased|kharch(?:a|e)?|kharid[ai]|liya|li|liye|lag\s*gaye|tha|thi|ka|ki|ke)\b|खर्च|खरीद[ाी]?|रुपये|रुपए|लिया|ली|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|pay|bought|purchased|kharch(?:a|e)?|kharid[ai]|liya|li|liye|laga(?:\s*(?:diye|diya|gaye|gaya))?|lag\s*gaye|tha|thi)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b|खर्च|खरीद[ाी]?|रुपये|रुपए|लिया|ली|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
       lower
     );
+
+  // Guard: if amount is 1 derived from "ek <noun>" without explicit currency/price/purchase verb, reject
+  if (
+    amount === 1 &&
+    /\bek\b/i.test(clause) &&
+    !/(?:₹|\$|€|£|\b1\s*(?:ka|ki|ke|rupaye|rupee|rs|inr)\b|\b(?:spent|paid|kharch|liya|li|liye|bought)\b)/i.test(
+      lower
+    )
+  ) {
+    return null;
+  }
 
   const rawItem = cleanExpenseItemLabel(clause);
   if (!rawItem) {
@@ -1202,9 +1328,17 @@ function parseInlineCorrectionSpan(params: {
     /(?:\b(?:actually|sorry|i\s*mean|wait|nahi|nai|na|not|instead|matlab)\b|नहीं|আসলে|না|నిజానికి|కాదు|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)/iu.test(
       norm
     );
-  if (!hasCorrectionCue) return null;
+  const isIncrementalExpenseAdd =
+    /\b(?:aur|extra|more|bhi)\b/i.test(norm) &&
+    /\b(?:add|jod|jodo)\s*(?:kar|karo|do|de|dena)?\b/i.test(norm) &&
+    !/\b(?:nahi|nai|na|instead|not|list|grocery)\b/i.test(norm);
 
-  if (/\b(?:plus|minus|multiply|into|divide)\b|\d\s*[+\-*/]\s*\d/i.test(norm)) {
+  if (!hasCorrectionCue && !isIncrementalExpenseAdd) return null;
+
+  if (
+    !isIncrementalExpenseAdd &&
+    (/\b(?:plus|minus|multiply|into|divide)\b|\d\s*[+\-*/]\s*\d/i.test(norm))
+  ) {
     return null;
   }
 
@@ -1212,38 +1346,69 @@ function parseInlineCorrectionSpan(params: {
     ...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
   ].map((m) => Number(m[1]));
 
-  // Cross-turn correction: only 1 number in current turn ("Nahi 35 ka tha", "Actually 35")
+  // Cross-turn correction or incremental add: 1 number in current turn ("Nahi 35 ka tha", "Aur 20 rupaye add kar")
   if (nums.length === 1 && recentActions && recentActions.length > 0) {
     const newAmt = nums[0];
     if (Number.isFinite(newAmt) && newAmt > 0) {
       const cleanedItem = cleanExpenseItemLabel(span);
       const targetCanon = cleanedItem ? canonicalizeItem(cleanedItem) : null;
-      const recentExp =
-        (targetCanon
-          ? recentActions.find(
-              (a) =>
-                a.section === 'expenses' &&
-                (a.label.toLowerCase() === targetCanon.display.toLowerCase() ||
-                  a.label.toLowerCase() === targetCanon.canonical)
-            )
-          : undefined) || recentActions.find((a) => a.section === 'expenses');
+      const matchingRecent = targetCanon
+        ? recentActions.find(
+            (a) =>
+              (a.section === 'expenses' || a.section === 'money_lent') &&
+              (a.label.toLowerCase() === targetCanon.display.toLowerCase() ||
+                a.label.toLowerCase() === targetCanon.canonical)
+          )
+        : undefined;
+      const targetRecent =
+        matchingRecent ||
+        recentActions.find((a) => a.section === 'expenses' || a.section === 'money_lent');
 
-      if (recentExp) {
-        const display = targetCanon?.display || recentExp.label;
+      if (targetRecent?.section === 'expenses') {
+        const display =
+          isIncrementalExpenseAdd && (!cleanedItem || /\b(?:rupaye|add|aur|kar)\b/i.test(cleanedItem))
+            ? targetRecent.label
+            : targetCanon?.display || targetRecent.label;
         const cat = inferExpenseCategoryV2(display, kb.inferredCategory);
+        const resolvedPaise =
+          isIncrementalExpenseAdd && typeof targetRecent.amountPaise === 'number'
+            ? targetRecent.amountPaise + Math.round(newAmt * 100)
+            : Math.round(newAmt * 100);
         return [
           {
             intent: 'update_expense',
             entities: {
               item_name: display,
               canonical_item: display.toLowerCase(),
-              amount_paise: Math.round(newAmt * 100),
+              amount_paise: resolvedPaise,
               currency: kb.inferredCurrency || defaultCurrency,
               category: cat,
-              target_record_id: String(recentExp.id),
+              target_record_id: String(targetRecent.id),
             },
             source_span: span.trim(),
             confidence: 0.94,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ];
+      }
+
+      if (targetRecent?.section === 'money_lent') {
+        const resolvedPaise =
+          isIncrementalExpenseAdd && typeof targetRecent.amountPaise === 'number'
+            ? targetRecent.amountPaise + Math.round(newAmt * 100)
+            : Math.round(newAmt * 100);
+        return [
+          {
+            intent: 'lend_money',
+            entities: {
+              person: targetRecent.label,
+              amount_paise: resolvedPaise,
+              currency: kb.inferredCurrency || defaultCurrency,
+              target_record_id: String(targetRecent.id),
+            },
+            source_span: span.trim(),
+            confidence: 0.93,
             needs_clarification: false,
             clarification_question: null,
           },
@@ -1363,9 +1528,12 @@ function parseLendingOrAmbiguousSpan(
     span.match(/\b([A-Za-z\u0900-\u0D7F]+)\s+(?:ko|को|কে|కు|ಗೆ)\b/iu) ||
     span.match(/\b(?:to)\s+([A-Za-z\u0900-\u0D7F]+)\b/i);
 
+  const NON_PERSON_RECIPIENT_RE =
+    /^(?:i|me|my|aaj|today|rupaye|rs|money|someone|shop|dukaan|dukan|store|petrol|diesel|auto|cab|taxi|rickshaw|driver|doctor|clinic|hospital|chemist|pharmacy|landlord|kiraya|rent|maid|cook|vegetable|sabzi|fruit|grocery|groceries|milk|milkman|doodh|doodhwala|zomato|swiggy|amazon|flipkart|uber|ola|rapido|electricity|bijli|bill|recharge|wifi|college|school|fees|hotel|restaurant|cafe|coffee|chai|tea)$/i;
+
   const person = personMatch?.[1]?.trim();
   const validPerson =
-    person && !/^(?:i|me|my|aaj|today|rupaye|rs|money|someone|shop|dost)$/i.test(person)
+    person && !NON_PERSON_RECIPIENT_RE.test(person)
       ? titleCase(person)
       : null;
 
@@ -1388,22 +1556,6 @@ function parseLendingOrAmbiguousSpan(
   const amount = Number(nums[0][1]);
   if (!Number.isFinite(amount) || amount <= 0) return null;
 
-  if (!hasExplicitLoanCue) {
-    // Rule 10: "Rahul ko 500 diye" without udhaar/loan context -> ask loan vs payment
-    return {
-      intent: 'unknown_or_clarify',
-      entities: {
-        person: validPerson,
-        amount_paise: Math.round(amount * 100),
-        currency: kb.inferredCurrency || defaultCurrency,
-      },
-      source_span: span.trim(),
-      confidence: 0.72,
-      needs_clarification: true,
-      clarification_question: `Was ${amount} to ${validPerson} a loan (udhaar) or a payment/expense?`,
-    };
-  }
-
   return {
     intent: 'lend_money',
     entities: {
@@ -1412,7 +1564,7 @@ function parseLendingOrAmbiguousSpan(
       currency: kb.inferredCurrency || defaultCurrency,
     },
     source_span: span.trim(),
-    confidence: 0.97,
+    confidence: hasExplicitLoanCue ? 0.97 : 0.94,
     needs_clarification: false,
     clarification_question: null,
   };
@@ -1444,6 +1596,31 @@ function parseReminderSpan(
   }
 
   const title = cleanReminderTitle(span);
+  if (!title) {
+    const localMs = Date.parse(details.dueIso) - timezoneOffsetMinutes * 60 * 1000;
+    const dt = new Date(localMs);
+    const nowLocal = new Date(nowMs - timezoneOffsetMinutes * 60 * 1000);
+    const targetYmd = dt.toISOString().slice(0, 10);
+    const todayYmd = nowLocal.toISOString().slice(0, 10);
+    const tmrwYmd = new Date(nowLocal.getTime() + 86400000).toISOString().slice(0, 10);
+    let h = dt.getUTCHours();
+    const m = dt.getUTCMinutes();
+    const ampm = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    const tStr = m === 0 ? `${h} ${ampm}` : `${h}:${String(m).padStart(2, '0')} ${ampm}`;
+    const dayStr = targetYmd === todayYmd ? 'today' : targetYmd === tmrwYmd ? 'tomorrow' : `on ${targetYmd}`;
+    return {
+      intent: 'unknown_or_clarify',
+      entities: {
+        due_at_local: details.dueAtLocal,
+        relative_minutes: details.relativeMinutes,
+      },
+      source_span: span.trim(),
+      confidence: 0.9,
+      needs_clarification: true,
+      clarification_question: `What should I remind you about ${dayStr} at ${tStr}?`,
+    };
+  }
   return {
     intent: 'create_reminder',
     entities: {
@@ -1459,13 +1636,29 @@ function parseReminderSpan(
 }
 
 function parseThoughtSpan(span: string): AreyoV2Action | null {
-  const m = span.trim().match(/^(?:note|thought|idea)\s*[:\-]\s*(.+)$/i);
+  const trimmed = span.trim();
+  const m = trimmed.match(/^(?:note|thought|idea)\s*[:\-]\s*(.+)$/i);
   if (m && m[1].trim().length >= 3) {
     return {
       intent: 'save_thought',
       entities: { content: m[1].trim() },
-      source_span: span.trim(),
+      source_span: trimmed,
       confidence: 0.95,
+      needs_clarification: false,
+      clarification_question: null,
+    };
+  }
+  const hasClockOrReminderVerb =
+    /\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)|reminder|alarm|yaad\s*dila)\b/i.test(trimmed);
+  if (
+    !hasClockOrReminderVerb &&
+    /\b(?:ye|yeh|meri|ek|this)\s+baat\s+yaad\s+rakhna\b|\byaad\s+rakhna\b/i.test(trimmed)
+  ) {
+    return {
+      intent: 'save_thought',
+      entities: { content: trimmed },
+      source_span: trimmed,
+      confidence: 0.92,
       needs_clarification: false,
       clarification_question: null,
     };
@@ -1507,16 +1700,22 @@ function splitMajorSemanticSpans(rawText: string): string[] {
         continue;
       }
 
+      // Do not split Hinglish incremental math like "Isme 20 aur jod do"
+      if (/^(?:jod|jodo|add|plus|minus|ghata|ghatao|kam\s*kar|multiply|guna|divide|bhaag)\b/i.test(nextPart)) {
+        current = `${current}${sep}${nextPart}`;
+        continue;
+      }
+
       const leftHasExpenseVerb =
-        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|tha|thi)\b|लिया|ली|खर्च|खरीदा|কিনেছি|ఖర్చు|కొన్నాను|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|laga(?:\s*(?:diye|diya|gaye|gaya))?|tha|thi)\b|लिया|ली|खर्च|खरीदा|কিনেছি|ఖర్చు|కొన్నాను|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
           current
         );
       const leftHasReminderCue =
-        /(?:\b(?:remind(?:er)?|yaad\s*dila|yaad\s*rakhna|alarm)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
+        /(?:\b(?:remind(?:er)?|yaad\s*dila(?:na|o|de|dena|do)?|yaad\s*rakhna|alarm)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
           current
         );
       const leftHasGroceryCue =
-        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|list\s+se\s+hata|list\s+se\s+tick)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
+        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|add\s+kar\s*(?:do|de|dena|diyo)|daal\s*(?:do|de|dena)|dal\s*(?:do|de|dena)|le\s*aana|bhi\s+(?:lena|lana)|list\s+se\s+hata|list\s+se\s+tick)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
           current
         );
       const leftHasLentCue =
@@ -1535,8 +1734,17 @@ function splitMajorSemanticSpans(rawText: string): string[] {
         continue;
       }
 
+      const rightIsBareReminderDirective =
+        /^(?:(?:reminder|alarm)\s*(?:laga(?:\s*(?:do|de|dena|diyo))?|set\s*kar(?:\s*(?:do|de|dena))?|rakh(?:\s*(?:do|de))?)?|yaad\s*dila(?:na|o|\s*de(?:na)?)?)$/iu.test(
+          nextPart
+        );
+      if (rightIsBareReminderDirective) {
+        current = `${current}${sep}${nextPart}`;
+        continue;
+      }
+
       const rightHasReminderCue =
-        /(?:\b(?:remind(?:er)?|yaad\s*dila|yaad\s*rakhna|alarm)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
+        /(?:\b(?:remind(?:er)?|yaad\s*dila(?:na|o|de|dena|do)?|yaad\s*rakhna|alarm)\b|याद|মনে\s*করিয়ে|గుర్తు|ನೆನಪಿಸು)/iu.test(
           nextPart
         ) ||
         (/\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)|(?:minute|min|hour|hr|ghante)\s*baad|after\s+\d+)\b/iu.test(
@@ -1545,15 +1753,15 @@ function splitMajorSemanticSpans(rawText: string): string[] {
           !/(?:\b(?:rupaye|rupees?|rs\.?|inr|kharch|spent|liya|li)\b|₹)/i.test(nextPart));
 
       const rightHasGroceryCue =
-        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|list\s+se\s+hata|list\s+se\s+tick|grocery\s+list)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
+        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|add\s+kar\s*(?:do|de|dena|diyo)|daal\s*(?:do|de|dena)|dal\s*(?:do|de|dena)|le\s*aana|bhi\s+(?:lena|lana)|list\s+se\s+hata|list\s+se\s+tick|grocery\s+list)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
           nextPart
         );
       const rightHasLentCue =
         /(?:\b(?:udhaar|udhar|karza|lent|loaned|repaid|wapas|vapas|diye|diya)\b|उधार|ধার|అప్పు|ಸಾಲ)/iu.test(
           nextPart
-        );
+        ) && !/\b(?:laga\s*diye|kharch)\b/i.test(nextPart);
       const rightHasExpenseCue =
-        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|ka|ki|ke|rupaye|rupees?|rs\.?|inr)\b|₹|\$)/iu.test(
+        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|laga(?:\s*(?:diye|diya|gaye|gaya))?|rupaye|rupees?|rs\.?|inr)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b|₹|\$)/iu.test(
           nextPart
         );
 
@@ -1681,7 +1889,7 @@ export function convertV2ActionsToOperations(params: {
         item: e.item_name?.trim() || undefined,
       });
     } else if (act.intent === 'create_reminder') {
-      const title = e.title?.trim() || 'Reminder';
+      const title = e.title?.trim();
       let dueIso: string | null = null;
       if (typeof e.relative_minutes === 'number' && Number.isFinite(e.relative_minutes) && e.relative_minutes > 0) {
         dueIso = new Date(nowMs + Math.round(e.relative_minutes * 60 * 1000)).toISOString();
@@ -1691,11 +1899,21 @@ export function convertV2ActionsToOperations(params: {
       if (!dueIso) {
         dueIso = new Date(nowMs + 60 * 60 * 1000).toISOString();
       }
-      ops.push({
-        type: 'reminder_add',
-        title,
-        due_at: dueIso,
-      });
+      if (e.target_record_id) {
+        ops.push({
+          type: 'reminder_update',
+          targetId: Number(e.target_record_id),
+          title: title || undefined,
+          due_at: dueIso,
+        });
+      } else {
+        if (!title) continue;
+        ops.push({
+          type: 'reminder_add',
+          title,
+          due_at: dueIso,
+        });
+      }
     } else if (act.intent === 'complete_reminder') {
       ops.push({
         type: 'reminder_complete',
@@ -1752,6 +1970,17 @@ export function convertV2ActionsToOperations(params: {
     } else if (act.intent === 'lend_money') {
       const paise = typeof e.amount_paise === 'number' ? Math.round(e.amount_paise) : 0;
       const person = e.person?.trim();
+      if (e.target_record_id && paise > 0) {
+        ops.push({
+          type: 'money_lent_update',
+          targetId: Number(e.target_record_id),
+          person: person || undefined,
+          amount: Number((paise / 100).toFixed(2)),
+          amountPaise: paise,
+          currency: (e.currency || defaultCurrency || 'INR').toUpperCase(),
+        });
+        continue;
+      }
       if (!person || paise <= 0) continue;
       ops.push({
         type: 'money_lent_add',
@@ -1761,6 +1990,45 @@ export function convertV2ActionsToOperations(params: {
         currency: (e.currency || defaultCurrency || 'INR').toUpperCase(),
         date: todayYmd,
       });
+    } else if (act.intent === 'undo_last_action') {
+      const targetId = e.target_record_id ? Number(e.target_record_id) : undefined;
+      const sectionHint = e.category?.toLowerCase() || '';
+      if (sectionHint === 'groceries' || e.item_name && !e.amount_paise && e.canonical_item === 'grocery_delete') {
+        ops.push({
+          type: 'grocery_remove',
+          targetId,
+          item: e.item_name?.trim() || undefined,
+          matchQuery: e.item_name?.trim() || undefined,
+        });
+      } else if (sectionHint === 'health' && e.title) {
+        ops.push({
+          type: 'reminder_delete',
+          targetId,
+          title: e.title.trim(),
+          matchQuery: e.title.trim(),
+        });
+      } else if (e.person) {
+        ops.push({
+          type: 'money_lent_delete',
+          targetId,
+          person: e.person.trim(),
+          matchQuery: e.person.trim(),
+        });
+      } else if (e.content) {
+        ops.push({
+          type: 'thought_delete',
+          targetId,
+          content: e.content.trim(),
+          matchQuery: e.content.trim(),
+        });
+      } else {
+        ops.push({
+          type: 'expense_delete',
+          targetId,
+          item: e.item_name?.trim() || undefined,
+          matchQuery: e.item_name?.trim() || undefined,
+        });
+      }
     } else if (act.intent === 'record_repayment') {
       const person = e.person?.trim();
       if (!person && !e.target_record_id) continue;
@@ -1782,6 +2050,207 @@ export function convertV2ActionsToOperations(params: {
   }
 
   return ops;
+}
+
+function parseContextualEditOrDeleteSpan(params: {
+  span: string;
+  recentActions?: RecentConversationActionHint[];
+  timezoneOffsetMinutes?: number;
+}): AreyoV2Action | null {
+  const { span, recentActions, timezoneOffsetMinutes = -330 } = params;
+  const lower = span.trim().toLowerCase();
+  if (!recentActions || recentActions.length === 0) return null;
+
+  const hasPronounRef =
+    /\b(?:isko|isse|usko|usse|ye|yeh|woh|wo|last(?:\s+(?:wala|wali|wale|entry|record|item))?|pichhla|pichla|pichli|recent)\b/i.test(
+      lower
+    );
+
+  const isDelete =
+    (hasPronounRef &&
+      /\b(?:hata(?:\s*do|\s*de|\s*dena|\s*o)?|delete|remove|cancel|nikal\s*do|nikaal\s*do)\b/i.test(
+        lower
+      )) ||
+    /^(?:isko\s+hata(?:\s*do|\s*de)?|hata\s*(?:do|de)|undo|delete\s+(?:this|that|it|last))$/i.test(
+      lower
+    );
+
+  if (isDelete) {
+    const preferredSection: RecentConversationActionHint['section'] | null =
+      /\b(?:remind(?:er)?|alarm)\b/i.test(lower)
+        ? 'reminders'
+        : /\b(?:grocery|list|item)\b/i.test(lower)
+        ? 'grocery'
+        : /\b(?:expense|entry|spending)\b/i.test(lower)
+        ? 'expenses'
+        : /\b(?:lent|loan|udhaar|udhar)\b/i.test(lower)
+        ? 'money_lent'
+        : /\b(?:thought|note)\b/i.test(lower)
+        ? 'thoughts'
+        : null;
+    const target =
+      (preferredSection ? recentActions.find((a) => a.section === preferredSection) : undefined) ||
+      recentActions[0];
+    if (target.section === 'expenses') {
+      return {
+        intent: 'delete_expense',
+        entities: {
+          item_name: target.label,
+          target_record_id: String(target.id),
+        },
+        source_span: span.trim(),
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+    if (target.section === 'grocery') {
+      return {
+        intent: 'remove_grocery_item',
+        entities: {
+          item_name: target.label,
+          target_record_id: String(target.id),
+        },
+        source_span: span.trim(),
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+    if (target.section === 'money_lent') {
+      return {
+        intent: 'undo_last_action',
+        entities: {
+          person: target.label,
+          target_record_id: String(target.id),
+        },
+        source_span: span.trim(),
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+    if (target.section === 'reminders') {
+      return {
+        intent: 'undo_last_action',
+        entities: {
+          title: target.label,
+          category: 'Health',
+          target_record_id: String(target.id),
+        },
+        source_span: span.trim(),
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+    if (target.section === 'thoughts') {
+      return {
+        intent: 'undo_last_action',
+        entities: {
+          content: target.label,
+          target_record_id: String(target.id),
+        },
+        source_span: span.trim(),
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
+  const isVagueEdit =
+    hasPronounRef &&
+    /\b(?:change|update|edit|badal|badlo|modify)\b/i.test(lower) &&
+    !/\d+(?:\.\d+)?/.test(replaceNumberWords(lower));
+
+  if (isVagueEdit) {
+    const target = recentActions[0];
+    return {
+      intent: 'unknown_or_clarify',
+      entities: {
+        item_name: target.section === 'expenses' || target.section === 'grocery' ? target.label : null,
+        person: target.section === 'money_lent' ? target.label : null,
+        title: target.section === 'reminders' ? target.label : null,
+        target_record_id: String(target.id),
+      },
+      source_span: span.trim(),
+      confidence: 0.85,
+      needs_clarification: true,
+      clarification_question: `What update should I make to "${target.label}"? Tell me the new amount, name, or time.`,
+    };
+  }
+
+  // Day/weekday reschedule for recent reminder (e.g. "Actually kal nahi, Sunday ko.")
+  const hasDayPivot =
+    /\b(?:actually|nahi|nai|na|instead|not)\b/i.test(lower);
+  const namedWeekdayMatch = hasDayPivot
+    ? lower.match(
+        /\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday|ravivar|somvar|mangalvar|budhvar|guruvar|shukravar|shanivar)\b/i
+      )
+    : null;
+  const postNegationDayMatch = !namedWeekdayMatch && hasDayPivot
+    ? lower.match(
+        /\b(?:nahi|nai|na|instead|not)\b[, ]*\b(parson|kal|aaj|tomorrow|today)\b/i
+      )
+    : null;
+  const dayToken = (namedWeekdayMatch?.[1] || postNegationDayMatch?.[1] || '').toLowerCase();
+  if (dayToken) {
+    const remTarget = recentActions.find((a) => a.section === 'reminders');
+    if (remTarget) {
+      const weekdayMap: Record<string, number> = {
+        sunday: 0,
+        ravivar: 0,
+        monday: 1,
+        somvar: 1,
+        tuesday: 2,
+        mangalvar: 2,
+        wednesday: 3,
+        budhvar: 3,
+        thursday: 4,
+        guruvar: 4,
+        friday: 5,
+        shukravar: 5,
+        saturday: 6,
+        shanivar: 6,
+      };
+      const nowLocal = new Date(Date.now() - timezoneOffsetMinutes * 60 * 1000);
+      const todayYmd = nowLocal.toISOString().slice(0, 10);
+      let targetYmd = todayYmd;
+      if (dayToken === 'kal' || dayToken === 'tomorrow') {
+        targetYmd = shiftLocalYmd(todayYmd, 1);
+      } else if (dayToken === 'parson') {
+        targetYmd = shiftLocalYmd(todayYmd, 2);
+      } else if (dayToken in weekdayMap) {
+        const desiredDow = weekdayMap[dayToken];
+        const currentDow = nowLocal.getUTCDay();
+        let diff = (desiredDow - currentDow + 7) % 7;
+        if (diff === 0) diff = 7;
+        targetYmd = shiftLocalYmd(todayYmd, diff);
+      }
+      let hourStr = '09';
+      let minStr = '00';
+      if (remTarget.dueAt && !Number.isNaN(Date.parse(remTarget.dueAt))) {
+        const prevLocal = new Date(Date.parse(remTarget.dueAt) - timezoneOffsetMinutes * 60 * 1000);
+        hourStr = String(prevLocal.getUTCHours()).padStart(2, '0');
+        minStr = String(prevLocal.getUTCMinutes()).padStart(2, '0');
+      }
+      return {
+        intent: 'create_reminder',
+        entities: {
+          title: remTarget.label,
+          due_at_local: `${targetYmd} ${hourStr}:${minStr}`,
+          target_record_id: String(remTarget.id),
+        },
+        source_span: span.trim(),
+        confidence: 0.92,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
+  return null;
 }
 
 export function parseUtteranceV2Deterministically(params: {
@@ -1840,6 +2309,18 @@ export function parseUtteranceV2Deterministically(params: {
         resolvedSpanCount += 1;
         continue;
       }
+    }
+
+    // 1b) Contextual delete / vague update ("isko hata", "last wala change kar")
+    const ctxEditOrDelete = parseContextualEditOrDeleteSpan({
+      span,
+      recentActions: params.recentActions,
+      timezoneOffsetMinutes: params.timezoneOffsetMinutes,
+    });
+    if (ctxEditOrDelete) {
+      actions.push(ctxEditOrDelete);
+      resolvedSpanCount += 1;
+      continue;
     }
 
     // 2) Thought / note span

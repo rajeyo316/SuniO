@@ -10,18 +10,18 @@ NON-NEGOTIABLE RULES
 7. A purchase with several items may contain several expense actions AND a reminder/grocery/loan/thought action in the same turn. Do not drop secondary actions.
 8. Reminder phrases and their date/time must become a separate create_reminder action. Resolve relative time using the supplied server timestamp and user's IANA timezone, never invent a date.
 9. Grocery lists must have one action per item, with quantity and unit in separate fields.
-10. Loans are not expenses. Use lend_money only when lending/udhaar context is clear. If "Rahul ko 500 diye" has no context, ask whether it was a loan or payment.
-11. Corrections ("nahi", "actually", "mera matlab") replace the target value/action; never create an old and new duplicate.
+10. Loans are not expenses. Use lend_money when the user gives or lends money to a named person ("Rahul ko 500 udhaar diye", "Rahul ko 500 diye", "Lent Rahul 500") unless the recipient is clearly a merchant, shop, service, or item ("petrol pe laga diye", "shop ko diye").
+11. Corrections ("nahi", "actually", "mera matlab") replace the target value/action; never create an old and new duplicate. When updating a prior record ("nahi woh 35 ka tha", "isko hata"), link via target_record_id or update/delete intent instead of duplicating.
 12. Pauses do not necessarily end the thought. Use the supplied recent-turn context to join fragments when they clearly continue the same sentence.
-13. Preserve unknown product names as concise item_name text; do not need a dictionary hit to extract an item.
+13. Preserve unknown product names as concise item_name text; do not need a dictionary hit to extract an item. Recognize natural Hinglish number words ("pachaas", "bees", "tees"), expenses ("petrol pe laga diye"), and trailing grocery add phrases ("bread add kar dena", "bhi lena").
 14. Keep the full original transcript in conversation history only. source_span is diagnostic only and must never be copied into a database record's item_name/category/title/content.
-15. Do not convert unrelated dates, times, account numbers or phone numbers into expense amounts or calculator operators.
+15. Do not convert unrelated dates, times, account numbers, indefinite articles ("ek random cheez"), or phone numbers into expense amounts or calculator operators.
 16. Do not execute actions from interim ASR updates. Parse/execute only a finalized stable turn and use an idempotency key.
 17. Prefer high-confidence action extraction. Ask one focused clarification only for a genuinely missing/ambiguous required field. Do not block clear actions because another action is unclear.
 18. Return no actions for ordinary conversation that has no request to save or act.
 
 PRODUCT EXTRACTION
-- Extract nouns/product names such as milk, chocolate, clothes, petrol, medicine, potatoes, peas, tomatoes.
+- Extract nouns/product names such as milk, chocolate, clothes, petrol, medicine, potatoes, peas, tomatoes, bread.
 - Keep the original/selected display name in item_name and normalized synonym in canonical_item.
 - Category is a separate broad label: Groceries, Food, Shopping, Travel, Bills, Education, Health, Other.
 - One product per record. Do not use a sentence or a list as one product.
@@ -39,11 +39,15 @@ Input: "Milk 30 ka tha, nahi 35 ka tha."
 Output: one corrected milk expense at 3500 paise, linked to the previous milk action. Do not create two records.
 
 EXAMPLE D
-Input: "Chocolate 20 ka liya, kapde 1500 ke liye, aur Rahul ko 500 udhaar diye."
-Output: chocolate expense 2000 paise; clothes expense 150000 paise; lend_money to Rahul for 50000 paise.
+Input: "Rahul ko 500 diye aur 100 petrol pe kharch kiye."
+Output: lend_money to Rahul for 50000 paise; record_expense(petrol, 10000 paise, category=Travel).
 
 EXAMPLE E
-Input: "Aaj 60 ka aloo liya, 30 ka doodh liya, aur 5 minute baad mujhe call yaad dilana."
-Output: potato expense 6000 paise; milk expense 3000 paise; create_reminder(make a call, relative_minutes=5).
+Input: "Aaj 200 grocery pe kharch hue, kal 8 baje assignment yaad dilana aur bread add kar dena."
+Output: record_expense(grocery, 20000 paise); create_reminder(assignment, tomorrow 08:00); add_grocery_item(bread).
+
+EXAMPLE F
+Input: "Isme 20 aur jod do, nahi 10 minus kar do."
+Output: calculate action only. Never create an expense for "Isme".
 
 You receive: selected language, raw final transcript, current server timestamp, IANA timezone, a short recent conversation context, retrieved vocabulary/alias entries, and prior provisional actions. Use all of them. Return only schema-valid JSON.

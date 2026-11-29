@@ -70,14 +70,19 @@ const MULTILINGUAL_NUMBER_WORDS: Record<string, string> = {
   six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
   eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15',
   sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19', twenty: '20',
+  thirty: '30', forty: '40', fifty: '50', sixty: '60', seventy: '70', eighty: '80', ninety: '90', hundred: '100', thousand: '1000',
   shunya: '0', ek: '1', do: '2', teen: '3', char: '4', chaar: '4', paanch: '5', panch: '5',
-  chhe: '6', saat: '7', aath: '8', nau: '9', das: '10',
+  chhe: '6', che: '6', saat: '7', aath: '8', nau: '9', das: '10',
   gyarah: '11', barah: '12', terah: '13', chaudah: '14', pandrah: '15',
   solah: '16', satrah: '17', atharah: '18', unnis: '19', bees: '20',
+  ikkes: '21', baees: '22', pachees: '25', pachhees: '25', pachis: '25', tees: '30',
+  chalis: '40', chaalis: '40', paitalis: '45', pachas: '50', pachaas: '50', pachpan: '55',
+  sath: '60', sattar: '70', pachhattar: '75', assi: '80', nabbe: '90', sau: '100', hazaar: '1000', hazar: '1000',
   'शून्य': '0', 'एक': '1', 'दो': '2', 'तीन': '3', 'चार': '4', 'पाँच': '5', 'पांच': '5',
   'छह': '6', 'सात': '7', 'आठ': '8', 'नौ': '9', 'दस': '10',
   'ग्यारह': '11', 'बारह': '12', 'तेरह': '13', 'चौदह': '14', 'पंद्रह': '15',
   'सोलह': '16', 'सत्रह': '17', 'अठारह': '18', 'उन्नीस': '19', 'बीस': '20',
+  'तीस': '30', 'चालीस': '40', 'पचास': '50', 'साठ': '60', 'सत्तर': '70', 'अस्सी': '80', 'नब्बे': '90', 'सौ': '100',
   'শূন্য': '0', 'এক': '1', 'দুই': '2', 'তিন': '3', 'চার': '4', 'পাঁচ': '5',
   'ছয়': '6', 'সাত': '7', 'আট': '8', 'নয়': '9', 'দশ': '10',
   'এগারো': '11', 'বারো': '12', 'তেরো': '13', 'চৌদ্দ': '14', 'পনেরো': '15',
@@ -92,12 +97,37 @@ const MULTILINGUAL_NUMBER_WORDS: Record<string, string> = {
   'ಹದಿನಾರು': '16', 'ಹದಿನೇಳು': '17', 'ಹದಿನೆಂಟು': '18', 'ಹತ್ತೊಂಬತ್ತು': '19', 'ಇಪ್ಪತ್ತು': '20',
 };
 
+const HINGLISH_MULT_ONES: Record<string, number> = {
+  ek: 1, one: 1, do: 2, two: 2, teen: 3, three: 3, char: 4, chaar: 4, four: 4,
+  paanch: 5, panch: 5, five: 5, chhe: 6, che: 6, six: 6, saat: 7, seven: 7,
+  aath: 8, eight: 8, nau: 9, nine: 9,
+};
+
+const HINDI_IMP_PREV_RE =
+  /^(?:kar|jod|ghata|kam|daal|dal|hata|nikal|nikaal|badal|change|update|edit|delete|remove|cancel|set|add|minus|multiply|divide|laga|bhej|de|le|rakh|bata|likh|tick)$/i;
+
 function replaceStandaloneNumberWords(input: string): string {
-  return input
-    .split(/([\s.,!?;:()]+)/)
+  const expanded = input.replace(
+    /\b(ek|one|do|two|teen|three|char|chaar|four|paanch|panch|five|chhe|che|six|saat|seven|aath|eight|nau|nine)\s+(sau|hundred|hazaar|hazar|thousand)\b/gi,
+    (_, nWord: string, multWord: string) => {
+      const base = HINGLISH_MULT_ONES[nWord.toLowerCase()];
+      if (!base) return `${nWord} ${multWord}`;
+      const mult = /haza+r|thousand/i.test(multWord) ? 1000 : 100;
+      return String(base * mult);
+    }
+  );
+  const parts = expanded.split(/([\s.,!?;:()]+)/);
+  let lastWord = '';
+  return parts
     .map((part) => {
+      if (/^[\s.,!?;:()]+$/.test(part)) return part;
       const lower = part.toLowerCase();
-      return MULTILINGUAL_NUMBER_WORDS[lower] ?? part;
+      let mapped = MULTILINGUAL_NUMBER_WORDS[lower] ?? part;
+      if (lower === 'do' && HINDI_IMP_PREV_RE.test(lastWord)) {
+        mapped = part;
+      }
+      lastWord = lower;
+      return mapped;
     })
     .join('');
 }
@@ -171,6 +201,17 @@ export function evaluateCalcSteps(steps: LiveCalcStep[]): {
 } {
   if (steps.length === 0) {
     return { equation: null, resultPaise: null };
+  }
+
+  if (steps.length === 1 && steps[0].label === '__incremental__') {
+    const numStr = formatPaiseAmount(steps[0].amountPaise);
+    const resultPaise =
+      steps[0].operator === '-' ? -steps[0].amountPaise : steps[0].amountPaise;
+    const eq =
+      steps[0].operator === '-'
+        ? `−${numStr}`
+        : `${opSymbol(steps[0].operator)} ${numStr}`;
+    return { equation: eq, resultPaise };
   }
 
   // Evaluate sequentially (calculator accumulator semantics for voice steps)
@@ -247,7 +288,7 @@ function cleanItemLabel(clause: string): string {
     )
     .replace(/\b\d+(?:\.\d+)?\b/g, '')
     .replace(
-      /\b(aaj|today|spent|spend|paid|pay|bought|liya|liye|kiya|kiye|hue|hua|par|pe|mein|me|tha|thi|the|hai|actually|sorry|wait|nahi|only|ka|ki|ke|ko|se|for|at|per|each|apiece|plus|minus|into|times|divided|by)\b/gi,
+      /\b(aaj|today|spent|spend|paid|pay|bought|liya|liye|li|kiya|kiye|laga|lag|gaye|gaya|par|pe|mein|me|tha|thi|the|hai|actually|sorry|wait|nahi|only|isme|issme|usme|woh|wo|ye|yeh|isko|ka|ki|ke|ko|se|for|at|per|each|apiece|plus|minus|into|times|divided|by|jod|jodo|ghatao|kar|do|de)\b/gi,
       ''
     )
     .replace(/[+\-*/%()=]/g, ' ')
@@ -337,10 +378,11 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
     };
   }
 
-  // Normalize binary math phrasing before splitting on "and"/"aur"
-  // e.g. "add 50 and 30", "multiply 20 and 5", "divide 100 by 4"
-  const preNormalized = transcript
+  // Normalize binary & Hinglish incremental math phrasing before splitting on "and"/"aur"
+  // e.g. "add 50 and 30", "20 aur jod do", "multiply 20 and 5", "divide 100 by 4"
+  const preNormalized = replaceStandaloneNumberWords(transcript)
     .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+    .replace(/\b(?:aur)\s+(?=(?:jod|jodo|add|plus|minus|ghata|ghatao|kam\s*kar|multiply|guna|divide|bhaag)\b)/gi, '')
     .replace(/\b(?:add|jodo)\s+(\d+(?:__DEC__\d+)?)\s+(?:and|aur|&)\s+(\d+(?:__DEC__\d+)?)\b/gi, '$1 + $2')
     .replace(/\b(?:multiply)\s+(\d+(?:__DEC__\d+)?)\s+(?:and|by|aur|&)\s+(\d+(?:__DEC__\d+)?)\b/gi, '$1 * $2')
     .replace(/\b(?:divide)\s+(\d+(?:__DEC__\d+)?)\s+(?:by|aur)\s+(\d+(?:__DEC__\d+)?)\b/gi, '$1 / $2')
@@ -349,7 +391,7 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
   // Split continuous natural speech / pauses / conjunctions into clauses
   // Do NOT split on '.' inside decimal numbers like "12.50"
   const clauses = preNormalized
-    .split(/(?:\.\.\.+|[.!?\n;]+|\b(?:aur|and|then|phir)\b)/i)
+    .split(/(?:\.\.\.+|[.!?\n;]+|,(?=\s*(?:nahi|na|not|actually|sorry|wait|i\s+mean|matlab|\d+\s*(?:plus|minus|jod|ghata|into|multiply|divide)|[+\-*/]))|\b(?:aur|and|then|phir)\b)/i)
     .map((c) => c.replace(/__DEC__/g, '.').trim())
     .filter(Boolean);
 
@@ -448,8 +490,7 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
       }
     }
 
-    // 3) Check follow-up incremental operator on existing math steps (or promote a preceding bare numeric item like "100... plus 50"):
-    //    "Nahi, 20 minus kar do", "Isme 20 minus kar do", "Ab 5 se multiply kar"
+    // 3) Check follow-up incremental operator on existing math steps (or standalone incremental math like "Isme 20 aur jod do, nahi 10 minus kar do")
     if (hasExplicitMathKeyword(clause)) {
       const postOp = extractPostOpFromNaturalClause(clause);
       if (postOp && Number.isFinite(postOp.value)) {
@@ -467,16 +508,38 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
             amount: seedItem.amount,
           });
         }
+        const p = toPaise(postOp.value);
+        if (mathSteps.length > 0 && CORRECTION_PREFIX_RE.test(clause) && mathSteps.length === 1 && mathSteps[0].label === '__incremental__') {
+          mathSteps[0] = {
+            id: `step-${clauseIdx}-replace`,
+            operator: postOp.operator,
+            amountPaise: p,
+            amount: p / 100,
+            label: '__incremental__',
+          };
+          recognizedClauses.push(clause);
+          continue;
+        }
         if (
           mathSteps.length > 0 &&
           (CORRECTION_PREFIX_RE.test(clause) || FOLLOW_UP_OP_RE.test(clause) || !hasExpenseOrLentContext)
         ) {
-          const p = toPaise(postOp.value);
           mathSteps.push({
             id: `step-${clauseIdx}-follow`,
             operator: postOp.operator,
             amountPaise: p,
             amount: p / 100,
+          });
+          recognizedClauses.push(clause);
+          continue;
+        }
+        if (mathSteps.length === 0 && !hasExpenseOrLentContext) {
+          mathSteps.push({
+            id: `step-${clauseIdx}-inc`,
+            operator: postOp.operator,
+            amountPaise: p,
+            amount: p / 100,
+            label: '__incremental__',
           });
           recognizedClauses.push(clause);
           continue;
@@ -510,11 +573,12 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
       }
     }
 
-    // 5) Skip reminder-only / grocery-only clauses without money
+    // 5) Skip reminder-only / grocery-only / explicit-math clauses without expense money
     const isReminderOnly =
       /\b(remind|reminder|yaad dila|yaad rakhna|alarm)\b/i.test(clause) &&
       !/(?:₹|rs\.?|rupaye|rupees?|spent|paid|kharch)/i.test(clause);
     if (isReminderOnly) continue;
+    if (hasExplicitMathKeyword(clause) && !hasExpenseOrLentContext) continue;
 
     // 6) Expense / Money Lent item extraction
     const extracted = extractClauseAmount(clause);

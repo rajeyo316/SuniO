@@ -353,8 +353,12 @@ export function HomeAssistant({
       steps.push(`Scheduling reminder time in ${tz}`);
     }
 
-    if (/\b(grocery|milk|bread|eggs|sabzi|list|buy|need)\b/i.test(raw) && parsedPreview.items.length === 0) {
+    if (/\b(grocery|groceries|sabzi|aloo|tamatar|pyaz|matar|milk|bread|eggs|list|buy|need|lena hai|daal dena|dal dena)\b/i.test(raw)) {
       steps.push('Updating grocery shopping list');
+    }
+
+    if (/\b(udhaar|udhar|lent|lend|borrowed|diya|diye|repaid|wapas)\b/i.test(raw)) {
+      steps.push('Checking money lent records');
     }
 
     if (steps.length < 2) {
@@ -712,6 +716,8 @@ export function HomeAssistant({
       cleanupAudioHardware();
       const textToSend = (liveTranscriptRef.current || liveTranscript).trim();
 
+      const baseAudioMime = ((capturedBlob?.type || 'audio/webm').split(';')[0].trim()) || 'audio/webm';
+
       if (mode === 'edit') {
         setIsEditingTranscript(true);
         if (!textToSend && capturedBlob && capturedBlob.size > 800) {
@@ -720,7 +726,7 @@ export function HomeAssistant({
             const audioBase64 = await blobToBase64(capturedBlob);
             const res = await api.transcribeAudio({
               audioBase64,
-              audioMimeType: capturedBlob.type || 'audio/webm',
+              audioMimeType: baseAudioMime,
               language,
             });
             if (res.transcript) {
@@ -747,7 +753,7 @@ export function HomeAssistant({
         const audioBase64 = await blobToBase64(capturedBlob);
         await submitToAssistant({
           audioBase64,
-          audioMimeType: capturedBlob.type || 'audio/webm',
+          audioMimeType: baseAudioMime,
           source: 'voice',
         });
         return;
@@ -781,6 +787,34 @@ export function HomeAssistant({
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     let fatalSpeechError = false;
     let mediaCaptureStarted = false;
+
+    const ensureTranscribeFallback = (stream: MediaStream) => {
+      if (transcribeFallbackRef.current || !isListeningActiveRef.current) return;
+      const sttClient = new LiveTranscribeFallbackClient();
+      sttClient.start({
+        stream,
+        language,
+        onTranscript: (text, isFullTranscript) => {
+          const nowMs = Date.now();
+          if (!hasSpokenRef.current) firstVoiceAtRef.current = nowMs;
+          hasSpokenRef.current = true;
+          lastVoiceActivityAtRef.current = nowMs;
+          setVadPhase('speaking');
+          setSpeechNotice(null);
+          const next = isFullTranscript
+            ? text.replace(/\s+/g, ' ').trim()
+            : `${liveTranscriptRef.current} ${text}`.replace(/\s+/g, ' ').trim();
+          liveTranscriptRef.current = next;
+          setLiveTranscript(next);
+        },
+        onError: () => {
+          setSpeechNotice((curr) =>
+            curr || 'Live captions unavailable here. Speak freely — audio will be processed on Finish, or type below.'
+          );
+        },
+      });
+      transcribeFallbackRef.current = sttClient;
+    };
 
     const beginMediaCapture = async () => {
       if (mediaCaptureStarted || !isListeningActiveRef.current) return;
@@ -850,28 +884,12 @@ export function HomeAssistant({
         }
 
         // Start real-time WebSocket transcription fallback when browser SpeechRecognition is unavailable or failed
-        if ((!SpeechRec || fatalSpeechError) && !transcribeFallbackRef.current) {
-          const sttClient = new LiveTranscribeFallbackClient();
-          sttClient.start({
-            stream,
-            language,
-            onTranscript: (delta) => {
-              const nowMs = Date.now();
-              if (!hasSpokenRef.current) firstVoiceAtRef.current = nowMs;
-              hasSpokenRef.current = true;
-              lastVoiceActivityAtRef.current = nowMs;
-              setVadPhase('speaking');
-              setSpeechNotice(null);
-              const next = `${liveTranscriptRef.current} ${delta}`.replace(/\s+/g, ' ').trim();
-              liveTranscriptRef.current = next;
-              setLiveTranscript(next);
-            },
-          });
-          transcribeFallbackRef.current = sttClient;
+        if (!SpeechRec || fatalSpeechError) {
+          ensureTranscribeFallback(stream);
         }
 
         // Extended post-speech silence VAD monitor (10s after last speech)
-        // Also reveals the inline caption/typing fallback if browser speech captions stay empty after ~2.4s of voice.
+        // Also attaches cloud STT fallback / inline typing option if browser speech captions stay empty after ~2.4s of voice.
         silenceMonitorRef.current = setInterval(() => {
           if (!isListeningActiveRef.current || !hasSpokenRef.current) return;
           const nowMs = Date.now();
@@ -880,8 +898,11 @@ export function HomeAssistant({
             firstVoiceAtRef.current > 0 &&
             nowMs - firstVoiceAtRef.current >= 2400
           ) {
+            if (mediaStreamRef.current && !transcribeFallbackRef.current) {
+              ensureTranscribeFallback(mediaStreamRef.current);
+            }
             setSpeechNotice((curr) =>
-              curr || 'Live browser captions are unavailable here. You can type directly below.'
+              curr || 'Live browser captions are unavailable here. Speak freely or type below.'
             );
           }
           if (nowMs - lastVoiceActivityAtRef.current >= SILENCE_AUTO_FINISH_MS) {
@@ -943,13 +964,18 @@ export function HomeAssistant({
           code === 'service-not-allowed' ||
           code === 'network' ||
           code === 'audio-capture' ||
-          code === 'aborted'
+          code === 'aborted' ||
+          code === 'language-not-supported'
         ) {
           fatalSpeechError = true;
           setSpeechNotice(
-            'Live browser captions unavailable here. Speak or type directly below for instant calculation.'
+            'Live browser captions unavailable here. Speak naturally or type below.'
           );
-          void beginMediaCapture();
+          if (mediaStreamRef.current) {
+            ensureTranscribeFallback(mediaStreamRef.current);
+          } else {
+            void beginMediaCapture();
+          }
         }
       };
 
@@ -975,9 +1001,13 @@ export function HomeAssistant({
       } catch {
         fatalSpeechError = true;
         setSpeechNotice(
-          'Live browser captions unavailable here. Type directly below for instant calculation.'
+          'Live browser captions unavailable here. Speak naturally or type below.'
         );
-        void beginMediaCapture();
+        if (mediaStreamRef.current) {
+          ensureTranscribeFallback(mediaStreamRef.current);
+        } else {
+          void beginMediaCapture();
+        }
       }
     };
 
@@ -989,7 +1019,7 @@ export function HomeAssistant({
       }, 350);
     } else {
       setSpeechNotice(
-        'Browser live speech-to-text is unsupported here. Type below for instant calculation.'
+        'Live browser captions unavailable here. Speak naturally or type below.'
       );
       void beginMediaCapture();
     }
@@ -1295,7 +1325,10 @@ export function HomeAssistant({
                         ) : (
                           <textarea
                             value={liveTranscript}
-                            onChange={(e) => setLiveTranscript(e.target.value)}
+                            onChange={(e) => {
+                              liveTranscriptRef.current = e.target.value;
+                              setLiveTranscript(e.target.value);
+                            }}
                             rows={3}
                             autoFocus
                             placeholder="Edit recognized text..."

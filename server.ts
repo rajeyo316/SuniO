@@ -177,7 +177,9 @@ async function startServer(): Promise<void> {
       res.json(result);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to process request.';
-      res.status(500).json({ error: message });
+      const isUnavailable =
+        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit/i.test(message);
+      res.status(isUnavailable ? 503 : 500).json({ error: message });
     }
   });
 
@@ -246,7 +248,9 @@ async function startServer(): Promise<void> {
       res.json(result);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to update message.';
-      res.status(500).json({ error: message });
+      const isUnavailable =
+        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit/i.test(message);
+      res.status(isUnavailable ? 503 : 500).json({ error: message });
     }
   });
 
@@ -292,7 +296,9 @@ async function startServer(): Promise<void> {
       res.json({ transcript });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unable to transcribe audio.';
-      res.status(500).json({ error: message });
+      const isUnavailable =
+        /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|429|rate limit/i.test(message);
+      res.status(isUnavailable ? 503 : 500).json({ error: message });
     }
   });
 

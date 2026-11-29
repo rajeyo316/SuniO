@@ -160,20 +160,14 @@ export function HomeView({
             ? `${inboxUnreadCount} unread`
             : `${inboxItems.length} ${inboxItems.length === 1 ? 'alert' : 'alerts'}`,
         title: 'Inbox',
-        description: overview.latestInbox
-          ? `${overview.latestInbox.title} — ${overview.latestInbox.message}`
-          : 'Notifications, scheduled reminders, and alert logs appear here.',
         onClick: () => onNavigateSection('inbox'),
         visual: (
-          <div className="flex flex-col justify-end gap-2 h-full min-h-0">
+          <div className="flex flex-col justify-end h-full min-h-0">
             <div className="magic-bento__figure">
               <span className="magic-bento__figure-value">{inboxItems.length}</span>
               <span className="magic-bento__figure-note">
                 {inboxUnreadCount > 0 ? `${inboxUnreadCount} unread` : 'All caught up'}
               </span>
-            </div>
-            <div className="magic-bento__well px-2.5 py-1.5 text-[11.5px] text-[var(--mb-muted)] truncate tabular-nums">
-              {overview.latestInbox ? overview.latestInbox.title : 'No recent alerts'}
             </div>
           </div>
         ),
@@ -185,7 +179,6 @@ export function HomeView({
         icon: <Receipt className="w-3.5 h-3.5" strokeWidth={1.9} />,
         label: `${expenses.length} ${expenses.length === 1 ? 'entry' : 'entries'}`,
         title: 'Expenses',
-        description: `This month: ${currency} ${overview.monthExpenses.toFixed(2)}`,
         onClick: () => onNavigateSection('expenses'),
         visual: (
           <div className="magic-bento__bars">
@@ -217,133 +210,46 @@ export function HomeView({
       },
       {
         id: 'reminders',
-        colSpan: 2,
-        rowSpan: 2,
+        colSpan: 1,
+        rowSpan: 1,
         icon: <Bell className="w-3.5 h-3.5" strokeWidth={1.9} />,
         label:
           overview.pendingRemindersCount === 0
             ? '0 pending'
             : `${overview.pendingRemindersCount} upcoming`,
         title: 'Reminders',
-        description: overview.nextReminder
-          ? `${overview.nextReminder.title} · ${formatShortDue(overview.nextReminder.due_at)}`
-          : 'No upcoming reminders scheduled right now.',
         onClick: () => onNavigateSection('reminders'),
         visual: (
-          <div
-            className="magic-bento__flow"
-            style={{ ['--n' as string]: Math.max(1, overview.visibleReminders.length) }}
-          >
-            <div className="magic-bento__flow-trigger magic-bento__tile">
-              <span className="magic-bento__flow-glyph">
-                <Bell className="w-3.5 h-3.5" strokeWidth={1.9} />
-              </span>
-              <span className="magic-bento__flow-copy">
-                <span className="magic-bento__flow-name">
-                  {overview.nextReminder ? overview.nextReminder.title : 'Schedule clear'}
-                </span>
-                <span className="magic-bento__flow-meta">
-                  {overview.nextReminder
-                    ? formatShortDue(overview.nextReminder.due_at)
-                    : '0 upcoming'}
-                </span>
+          <div className="flex flex-col justify-end h-full min-h-0">
+            <div className="magic-bento__figure">
+              <span className="magic-bento__figure-value">{overview.pendingRemindersCount}</span>
+              <span className="magic-bento__figure-note truncate max-w-[140px]">
+                {overview.nextReminder ? overview.nextReminder.title : 'Upcoming'}
               </span>
             </div>
-            <ol className="magic-bento__steps magic-bento__well">
-              <span className="magic-bento__rail" aria-hidden="true">
-                <span className="magic-bento__rail-fill" />
-              </span>
-              {overview.visibleReminders.length === 0 ? (
-                <li className="magic-bento__step text-[var(--mb-muted)]">
-                  <span className="magic-bento__status">
-                    <span className="magic-bento__done" />
-                  </span>
-                  <span className="magic-bento__step-label">
-                    Ask AreyO to remind you about tasks or medicines
-                  </span>
-                </li>
-              ) : (
-                overview.visibleReminders.map((rem, idx) => (
-                  <li
-                    key={rem.id}
-                    className="magic-bento__step"
-                    style={{ ['--i' as string]: idx }}
-                  >
-                    <span className="magic-bento__status">
-                      <span className="magic-bento__done">
-                        {rem.status === 'completed' ? '✓' : '•'}
-                      </span>
-                    </span>
-                    <span className="magic-bento__step-label">{rem.title}</span>
-                    <span className="magic-bento__step-time">{formatShortDue(rem.due_at)}</span>
-                  </li>
-                ))
-              )}
-            </ol>
           </div>
         ),
       },
       {
         id: 'grocery',
-        colSpan: 2,
-        rowSpan: 2,
+        colSpan: 1,
+        rowSpan: 1,
         icon: <ShoppingBasket className="w-3.5 h-3.5" strokeWidth={1.9} />,
         label: `${overview.remainingGrocery.length} ${
           overview.remainingGrocery.length === 1 ? 'item' : 'items'
         }`,
         title: 'Grocery',
-        description:
-          overview.remainingGrocery.length === 0
-            ? 'Your shopping list is empty right now.'
-            : `${overview.remainingGrocery.length} remaining · ${overview.completedGroceryCount} done`,
         onClick: () => onNavigateSection('grocery'),
         visual: (
-          <div
-            className="magic-bento__flow"
-            style={{ ['--n' as string]: Math.max(1, overview.visibleGroceries.length) }}
-          >
-            <div className="magic-bento__flow-trigger magic-bento__tile">
-              <span className="magic-bento__flow-glyph">
-                <ShoppingBasket className="w-3.5 h-3.5" strokeWidth={1.9} />
-              </span>
-              <span className="magic-bento__flow-copy">
-                <span className="magic-bento__flow-name">
-                  {overview.remainingGrocery.length > 0
-                    ? `${overview.remainingGrocery.length} items to pick up`
-                    : 'Shopping list empty'}
-                </span>
-                <span className="magic-bento__flow-meta">
-                  {groceries.length > 0 ? `${groceries.length} total` : 'Ready'}
-                </span>
+          <div className="flex flex-col justify-end h-full min-h-0">
+            <div className="magic-bento__figure">
+              <span className="magic-bento__figure-value">{overview.remainingGrocery.length}</span>
+              <span className="magic-bento__figure-note">
+                {overview.completedGroceryCount > 0
+                  ? `${overview.completedGroceryCount} done`
+                  : 'To buy'}
               </span>
             </div>
-            <ol className="magic-bento__steps magic-bento__well">
-              <span className="magic-bento__rail" aria-hidden="true">
-                <span className="magic-bento__rail-fill" />
-              </span>
-              {overview.visibleGroceries.length === 0 ? (
-                <li className="magic-bento__step text-[var(--mb-muted)]">
-                  <span className="magic-bento__status">
-                    <span className="magic-bento__done" />
-                  </span>
-                  <span className="magic-bento__step-label">
-                    Mention items you need to add them here
-                  </span>
-                </li>
-              ) : (
-                overview.visibleGroceries.map((g, idx) => (
-                  <li key={g.id} className="magic-bento__step" style={{ ['--i' as string]: idx }}>
-                    <span className="magic-bento__status">
-                      <span className="magic-bento__done">{g.completed ? '✓' : '•'}</span>
-                    </span>
-                    <span className="magic-bento__step-label">{g.item}</span>
-                    <span className="magic-bento__step-time">
-                      {g.quantity || (g.completed ? 'Done' : 'Pending')}
-                    </span>
-                  </li>
-                ))
-              )}
-            </ol>
           </div>
         ),
       },
@@ -354,28 +260,14 @@ export function HomeView({
         icon: <HandCoins className="w-3.5 h-3.5" strokeWidth={1.9} />,
         label: `${overview.activeDebtors.length} pending`,
         title: 'Money Lent',
-        description:
-          overview.activeDebtors.length === 0
-            ? 'No outstanding balances right now.'
-            : overview.activeDebtors
-                .slice(0, 3)
-                .map((d) => d.person)
-                .join(', '),
         onClick: () => onNavigateSection('money_lent'),
         visual: (
-          <div className="flex flex-col justify-end gap-2 h-full min-h-0">
+          <div className="flex flex-col justify-end h-full min-h-0">
             <div className="magic-bento__figure">
               <span className="magic-bento__figure-value">
                 {currency} {overview.moneyLentTotal.toFixed(0)}
               </span>
               <span className="magic-bento__figure-note">Outstanding</span>
-            </div>
-            <div className="magic-bento__well px-2.5 py-1.5 text-[11.5px] text-[var(--mb-muted)] truncate tabular-nums">
-              {overview.activeDebtors[0]
-                ? `${overview.activeDebtors[0].person} · ${currency} ${Number(
-                    overview.activeDebtors[0].amount
-                  ).toFixed(0)}`
-                : 'All balances settled'}
             </div>
           </div>
         ),
@@ -387,19 +279,12 @@ export function HomeView({
         icon: <Lightbulb className="w-3.5 h-3.5" strokeWidth={1.9} />,
         label: `${overview.thoughtsCount} ${overview.thoughtsCount === 1 ? 'note' : 'notes'}`,
         title: 'Thoughts',
-        description: overview.latestThought
-          ? overview.latestThought.content
-          : 'Dictate or save a quick note anytime.',
         onClick: () => onNavigateSection('thoughts'),
         visual: (
-          <div className="flex flex-col justify-end gap-2 h-full min-h-0">
+          <div className="flex flex-col justify-end h-full min-h-0">
             <div className="magic-bento__figure">
               <span className="magic-bento__figure-value">{overview.thoughtsCount}</span>
               <span className="magic-bento__figure-note">Saved</span>
-            </div>
-            <div className="magic-bento__well px-2.5 py-1.5 text-[11.5px] text-[var(--mb-muted)] truncate">
-              {overview.latestThought?.topic ||
-                (overview.latestThought ? 'Latest thought saved' : 'Capture ideas by voice')}
             </div>
           </div>
         ),
@@ -408,7 +293,6 @@ export function HomeView({
   }, [
     currency,
     expenses.length,
-    groceries.length,
     inboxItems.length,
     inboxUnreadCount,
     onNavigateSection,
@@ -430,18 +314,14 @@ export function HomeView({
             HOME
           </SplitHeading>
         </div>
-
-        <div className="text-[12.5px] text-[#b4b4b4] tabular-nums">
-          {language} · {currency}
-        </div>
       </div>
 
       {/* MagicBento 6-Card Workspace Grid */}
       <section aria-label="Everyday overview cards" className="pb-4">
         <MagicBento
           items={bentoItems}
-          columns={4}
-          rowHeight={200}
+          columns={3}
+          rowHeight={180}
           gap={12}
           radius={20}
           enableBorderGlow

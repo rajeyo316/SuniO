@@ -295,4 +295,28 @@ export interface ProcessCommandResponse {
   processSteps: ProcessTraceStep[];
   reasoning?: string | null;
   thinkingMs?: number | null;
+  timings?: {
+    transcriptionMs: number;
+    intentParsingMs: number;
+    actionPersistenceMs: number;
+    totalMs: number;
+  };
+  structuredActions?: Array<{
+    action_id: string;
+    action_type: string;
+    destination: string | null;
+    item_name: string | null;
+    title: string | null;
+    amount: number | null;
+    currency: string | null;
+    quantity: number | null;
+    unit: string | null;
+    person_name: string | null;
+    scheduled_at: string | null;
+    timezone: string | null;
+    original_text: string;
+    confidence: number;
+    missing_fields: string[];
+    correction_reference: string | null;
+  }>;
 }

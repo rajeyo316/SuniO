@@ -9,12 +9,24 @@ import {
   type LiveServerMessage,
 } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
-import { getProfile } from './db.ts';
+import {
+  db,
+  getProfile,
+} from './db.ts';
 import {
   buildWorkspaceSnapshot,
   executeLiveToolOperations,
 } from './actionEngine.ts';
-import { resolveTimezoneContext } from './deterministicParser.ts';
+import {
+  AREYO_TOOL_DECLARATIONS,
+  getRelevantContextFromDb,
+  logAndFormatGeminiError,
+} from './conversationIntelligence.ts';
+import {
+  resolveLocalDateTimeToIso,
+  resolveTimezoneContext,
+  type DeterministicOperation,
+} from './deterministicParser.ts';
 import { onDueReminderBroadcast } from './notifications.ts';
 import type { AppLanguage } from '../src/types.ts';
 
@@ -59,95 +71,39 @@ function getLiveLanguageInstruction(language: AppLanguage): string {
   }
 }
 
-const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
-  {
-    name: 'execute_areyo_turn',
-    description:
-      'Commit expenses, reminders, grocery items, money lent records, or thoughts to AreyO database whenever the user mentions purchases, spending, reminders, shopping items, lending/repayment, or notes. Call this BEFORE confirming to the user.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        userText: {
-          type: Type.STRING,
-          description: 'Clean summary of what the user just asked.',
-        },
-        operations: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              type: {
-                type: Type.STRING,
-                enum: [
-                  'expense_add',
-                  'expense_update',
-                  'expense_delete',
-                  'reminder_add',
-                  'reminder_complete',
-                  'reminder_update',
-                  'reminder_delete',
-                  'grocery_add',
-                  'grocery_remove',
-                  'grocery_complete',
-                  'grocery_update',
-                  'money_lent_add',
-                  'money_lent_repaid',
-                  'money_lent_update',
-                  'money_lent_delete',
-                  'thought_add',
-                  'thought_update',
-                  'thought_delete',
-                ],
-              },
-              targetId: { type: Type.NUMBER },
-              matchQuery: { type: Type.STRING },
-              item: { type: Type.STRING },
-              amount: { type: Type.NUMBER },
-              unitPrice: { type: Type.NUMBER },
-              unitQuantity: { type: Type.NUMBER },
-              currency: { type: Type.STRING },
-              category: { type: Type.STRING },
-              date: { type: Type.STRING },
-              title: { type: Type.STRING },
-              due_at: {
-                type: Type.STRING,
-                description:
-                  'Exact ISO 8601 UTC timestamp computed from current clock & user timezone.',
-              },
-              quantity: { type: Type.STRING },
-              needed_date: {
-                type: Type.STRING,
-                description: 'Optional YYYY-MM-DD required date for grocery items.',
-              },
-              person: { type: Type.STRING },
-              content: { type: Type.STRING },
-              topic: { type: Type.STRING },
-              notes: { type: Type.STRING },
-            },
-            required: ['type'],
-          },
-        },
-      },
-      required: ['operations'],
-    },
-  },
-  {
-    name: 'query_workspace_state',
-    description:
-      'Read current expenses, pending money lent, upcoming reminders, grocery list, and recent thoughts from the database before answering user questions.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        topic: { type: Type.STRING },
-      },
-    },
-  },
-];
+// Use the 7 unified Section 6 Gemini Function Declarations from conversationIntelligence.ts
+const LIVE_TOOL_DECLARATIONS: FunctionDeclaration[] = AREYO_TOOL_DECLARATIONS;
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
+}
+
+function normalizeLiveScheduledAt(
+  rawVal: unknown,
+  offsetMin: number,
+  existingDueAtIso?: string
+): string | undefined {
+  if (typeof rawVal !== 'string' || !rawVal.trim()) return undefined;
+  const raw = rawVal.trim();
+  const relMatch = raw.match(/^\+(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i);
+  if (relMatch) {
+    const val = Number(relMatch[1]);
+    const mins = Math.max(1, Math.round(val * (/^h/i.test(relMatch[2]) ? 60 : 1)));
+    return new Date(Date.now() + mins * 60 * 1000).toISOString();
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && existingDueAtIso && !Number.isNaN(Date.parse(existingDueAtIso))) {
+    const exLocal = new Date(Date.parse(existingDueAtIso) - offsetMin * 60 * 1000);
+    const hh = String(exLocal.getUTCHours()).padStart(2, '0');
+    const mm = String(exLocal.getUTCMinutes()).padStart(2, '0');
+    return resolveLocalDateTimeToIso(`${raw} ${hh}:${mm}`, offsetMin) || undefined;
+  }
+  const localMatch = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (localMatch) {
+    return resolveLocalDateTimeToIso(`${localMatch[1]} ${localMatch[2]}:${localMatch[3]}`, offsetMin) || undefined;
+  }
+  return raw;
 }
 
 async function handleLiveTalkConnection(ws: WebSocket, reqUrl: URL): Promise<void> {
@@ -187,11 +143,11 @@ Language preference: ${requestedLang}. ${getLiveLanguageInstruction(requestedLan
 
 BEHAVIOR RULES:
 1. Speak concisely (1-2 crisp sentences), like a helpful human assistant. Zero emojis or markdown formatting in spoken replies.
-2. Whenever the user mentions spending/purchases ("20 rupaye ka milk liya"), reminders ("ek minute baad yaad dilana", "kal subah 8 baje medicine"), groceries ("kal ek kilo aloo, do kilo matar"), lending/repayment ("Rahul ko 500 diye"), or thoughts, ALWAYS call execute_areyo_turn immediately BEFORE confirming the saved update.
-3. For mid-sentence corrections ("Milk 20 ka liya, actually 25 ka tha"), pass ONLY the final corrected value (25) to execute_areyo_turn.
-4. For grocery items, preserve exact user quantities ("1 kg", "0.5 kg", "") and never invent quantities when unspecified.
-5. For reminders, compute the exact ISO 8601 UTC timestamp for due_at based on the current UTC time (${nowIso}) and user's local timezone (${tzCtx.timezone}).
-6. For pure arithmetic ("200 plus 50 minus 30"), answer directly without logging an expense; if mixed with lending/purchases, answer math AND save the real operations via execute_areyo_turn.
+2. Understand the user's meaning, tense, and multiple intentions in one turn. You may call multiple tools in the same turn (e.g. create_expense + create_reminder + add_grocery_item + record_money_lent).
+3. For mid-sentence corrections ("Milk 100 ka liya tha, nahi 120 ka tha"), call create_expense ONCE with the final corrected amount (120). For cross-turn changes/cancellations, call correct_existing_action.
+4. For reminders, NEVER invent a missing title. If user says "kal subah 10 baje ka reminder laga dena" without stating what to remind about, do NOT call create_reminder—ask one brief follow-up question for the reminder title while saving any other clear items.
+5. For grocery items, preserve exact user quantities ("1 kg", "0.5 kg") and leave quantity omitted when unspecified.
+6. For personal notes/observations ("Ye baat yaad rakhna"), call save_thought—do not confuse them with timed reminders.
 7. Ask a brief question ONLY when essential information is genuinely unclear.
 
 Current workspace snapshot: ${snapshot}`;
@@ -272,57 +228,225 @@ Current workspace snapshot: ${snapshot}`;
               response: Record<string, unknown>;
             }> = [];
 
+            const writeOperations: DeterministicOperation[] = [];
+            const writeCallIds: Array<{ id?: string; name?: string }> = [];
+
             for (const call of message.toolCall.functionCalls) {
-              if (call.name === 'execute_areyo_turn') {
-                try {
-                  const args = (call.args || {}) as {
-                    userText?: string;
-                    operations?: Parameters<typeof executeLiveToolOperations>[0]['operations'];
-                  };
-                  const committed = executeLiveToolOperations({
-                    operations: Array.isArray(args.operations) ? args.operations : [],
-                    conversationId: activeConversationId,
-                    userText: args.userText || lastUserSpeechBuffer.trim(),
-                    language: requestedLang,
-                    timezone: tzCtx.timezone,
-                    timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
-                  });
-                  activeConversationId = committed.conversationId;
-                  sendJson(ws, {
-                    type: 'actions_committed',
-                    conversationId: committed.conversationId,
-                    assistantMessageId: committed.assistantMessageId,
-                    actions: committed.executedActions,
-                    confirmationText: committed.confirmationText,
-                  });
-                  functionResponses.push({
-                    id: call.id,
-                    name: call.name,
-                    response: {
-                      ok: true,
-                      savedCount: committed.executedActions.length,
-                      confirmationText: committed.confirmationText,
-                      actions: committed.executedActions.map((a) => ({
-                        section: a.targetSection,
-                        summary: a.summary,
-                      })),
-                    },
-                  });
-                } catch (err: unknown) {
-                  const msg = err instanceof Error ? err.message : 'Database commit failed';
-                  functionResponses.push({
-                    id: call.id,
-                    name: call.name,
-                    response: { ok: false, error: msg },
-                  });
-                }
-              } else if (call.name === 'query_workspace_state') {
-                const latestSnap = buildWorkspaceSnapshot(getProfile().currency || 'INR');
+              const args = (call.args || {}) as Record<string, unknown>;
+              if (call.name === 'get_relevant_context') {
+                const ctx = getRelevantContextFromDb({
+                  section: typeof args.section === 'string' ? args.section : 'all',
+                  searchQuery: typeof args.search_query === 'string' ? args.search_query : undefined,
+                  conversationId: activeConversationId,
+                  limit: typeof args.limit === 'number' ? args.limit : 6,
+                  defaultCurrency: getProfile().currency || 'INR',
+                });
                 functionResponses.push({
                   id: call.id,
                   name: call.name,
-                  response: { snapshot: latestSnap },
+                  response: ctx,
                 });
+              } else if (call.name === 'create_expense') {
+                writeOperations.push({
+                  type: 'expense_add',
+                  item: String(args.item_name || ''),
+                  amount: Number(args.amount || 0),
+                  currency: typeof args.currency === 'string' ? args.currency : undefined,
+                  category: typeof args.category === 'string' ? args.category : undefined,
+                  date: typeof args.date === 'string' ? args.date : undefined,
+                  unitQuantity: typeof args.quantity === 'number' ? args.quantity : undefined,
+                  unit: typeof args.unit === 'string' ? args.unit : undefined,
+                  notes: typeof args.notes === 'string' ? args.notes : undefined,
+                });
+                writeCallIds.push({ id: call.id, name: call.name });
+              } else if (call.name === 'create_reminder') {
+                writeOperations.push({
+                  type: 'reminder_add',
+                  title: String(args.title || ''),
+                  due_at: normalizeLiveScheduledAt(args.scheduled_at, tzCtx.timezoneOffsetMinutes),
+                });
+                writeCallIds.push({ id: call.id, name: call.name });
+              } else if (call.name === 'add_grocery_item') {
+                const qty =
+                  typeof args.quantity === 'number' && Number.isFinite(args.quantity)
+                    ? typeof args.unit === 'string' && args.unit.trim()
+                      ? `${args.quantity} ${args.unit.trim()}`
+                      : String(args.quantity)
+                    : '';
+                writeOperations.push({
+                  type: 'grocery_add',
+                  item: String(args.item_name || ''),
+                  quantity: qty,
+                  needed_date: typeof args.needed_on_date === 'string' ? args.needed_on_date : undefined,
+                  category: typeof args.category === 'string' ? args.category : 'Groceries',
+                });
+                writeCallIds.push({ id: call.id, name: call.name });
+              } else if (call.name === 'record_money_lent') {
+                writeOperations.push({
+                  type: 'money_lent_add',
+                  person: String(args.person_name || ''),
+                  amount: Number(args.amount || 0),
+                  currency: typeof args.currency === 'string' ? args.currency : undefined,
+                  date: typeof args.date === 'string' ? args.date : undefined,
+                  notes: typeof args.notes === 'string' ? args.notes : undefined,
+                });
+                writeCallIds.push({ id: call.id, name: call.name });
+              } else if (call.name === 'save_thought') {
+                writeOperations.push({
+                  type: 'thought_add',
+                  content: String(args.content || ''),
+                  topic: typeof args.topic === 'string' ? args.topic : 'General',
+                });
+                writeCallIds.push({ id: call.id, name: call.name });
+              } else if (call.name === 'correct_existing_action') {
+                const sec = String(args.target_section || 'expenses');
+                const opMode = String(args.operation || 'update');
+                const targetId = typeof args.target_id === 'number' ? args.target_id : undefined;
+                const matchQuery =
+                  typeof args.match_query === 'string'
+                    ? args.match_query
+                    : typeof args.item_name === 'string'
+                    ? args.item_name
+                    : typeof args.title === 'string'
+                    ? args.title
+                    : typeof args.person_name === 'string'
+                    ? args.person_name
+                    : undefined;
+
+                if (sec === 'expenses') {
+                  let resolvedAmount = typeof args.amount === 'number' ? args.amount : undefined;
+                  const delta = typeof args.delta_amount === 'number' && Number.isFinite(args.delta_amount) ? args.delta_amount : undefined;
+                  if (opMode !== 'delete' && delta !== undefined && delta !== 0) {
+                    const row = targetId
+                      ? (db.prepare(`SELECT amount FROM expenses WHERE id = ?`).get(targetId) as { amount: number } | undefined)
+                      : matchQuery
+                      ? (db.prepare(`SELECT amount FROM expenses WHERE LOWER(item) LIKE LOWER(?) ORDER BY id DESC LIMIT 1`).get(`%${matchQuery}%`) as { amount: number } | undefined)
+                      : (db.prepare(`SELECT amount FROM expenses ORDER BY id DESC LIMIT 1`).get() as { amount: number } | undefined);
+                    if (row) {
+                      resolvedAmount = Number(Math.max(0.01, row.amount + delta).toFixed(2));
+                    }
+                  }
+                  writeOperations.push({
+                    type: opMode === 'delete' ? 'expense_delete' : 'expense_update',
+                    targetId,
+                    matchQuery,
+                    item: typeof args.item_name === 'string' ? args.item_name : undefined,
+                    amount: resolvedAmount,
+                  });
+                } else if (sec === 'reminders') {
+                  let existingDue: string | undefined;
+                  if (opMode === 'update' && typeof args.scheduled_at === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.scheduled_at.trim())) {
+                    const row = targetId
+                      ? (db.prepare(`SELECT due_at FROM reminders WHERE id = ?`).get(targetId) as { due_at: string } | undefined)
+                      : matchQuery
+                      ? (db.prepare(`SELECT due_at FROM reminders WHERE LOWER(title) LIKE LOWER(?) ORDER BY id DESC LIMIT 1`).get(`%${matchQuery}%`) as { due_at: string } | undefined)
+                      : (db.prepare(`SELECT due_at FROM reminders ORDER BY id DESC LIMIT 1`).get() as { due_at: string } | undefined);
+                    existingDue = row?.due_at;
+                  }
+                  writeOperations.push({
+                    type:
+                      opMode === 'delete'
+                        ? 'reminder_delete'
+                        : opMode === 'complete'
+                        ? 'reminder_complete'
+                        : 'reminder_update',
+                    targetId,
+                    matchQuery,
+                    title: typeof args.title === 'string' ? args.title : undefined,
+                    due_at: normalizeLiveScheduledAt(args.scheduled_at, tzCtx.timezoneOffsetMinutes, existingDue),
+                  });
+                } else if (sec === 'grocery') {
+                  writeOperations.push({
+                    type:
+                      opMode === 'delete'
+                        ? 'grocery_remove'
+                        : opMode === 'complete'
+                        ? 'grocery_complete'
+                        : 'grocery_update',
+                    targetId,
+                    matchQuery,
+                    item: typeof args.item_name === 'string' ? args.item_name : undefined,
+                  });
+                } else if (sec === 'money_lent') {
+                  let resolvedLentAmount = typeof args.amount === 'number' ? args.amount : undefined;
+                  const delta = typeof args.delta_amount === 'number' && Number.isFinite(args.delta_amount) ? args.delta_amount : undefined;
+                  if (opMode !== 'delete' && delta !== undefined && delta !== 0) {
+                    const row = targetId
+                      ? (db.prepare(`SELECT amount FROM money_lent WHERE id = ?`).get(targetId) as { amount: number } | undefined)
+                      : matchQuery
+                      ? (db.prepare(`SELECT amount FROM money_lent WHERE LOWER(person) LIKE LOWER(?) ORDER BY id DESC LIMIT 1`).get(`%${matchQuery}%`) as { amount: number } | undefined)
+                      : (db.prepare(`SELECT amount FROM money_lent ORDER BY id DESC LIMIT 1`).get() as { amount: number } | undefined);
+                    if (row) {
+                      resolvedLentAmount = Number(Math.max(0.01, row.amount + delta).toFixed(2));
+                    }
+                  }
+                  writeOperations.push({
+                    type:
+                      opMode === 'delete'
+                        ? 'money_lent_delete'
+                        : opMode === 'repaid'
+                        ? 'money_lent_repaid'
+                        : 'money_lent_update',
+                    targetId,
+                    matchQuery,
+                    person: typeof args.person_name === 'string' ? args.person_name : undefined,
+                    amount: resolvedLentAmount,
+                  });
+                } else if (sec === 'thoughts') {
+                  writeOperations.push({
+                    type: opMode === 'delete' ? 'thought_delete' : 'thought_update',
+                    targetId,
+                    matchQuery,
+                    content: typeof args.content === 'string' ? args.content : undefined,
+                  });
+                }
+                writeCallIds.push({ id: call.id, name: call.name });
+              }
+            }
+
+            if (writeOperations.length > 0) {
+              try {
+                const committed = executeLiveToolOperations({
+                  operations: writeOperations,
+                  conversationId: activeConversationId,
+                  userText: lastUserSpeechBuffer.trim(),
+                  language: requestedLang,
+                  timezone: tzCtx.timezone,
+                  timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+                });
+                activeConversationId = committed.conversationId;
+                sendJson(ws, {
+                  type: 'actions_committed',
+                  conversationId: committed.conversationId,
+                  assistantMessageId: committed.assistantMessageId,
+                  actions: committed.executedActions,
+                  confirmationText: committed.confirmationText,
+                });
+                for (let idx = 0; idx < writeCallIds.length; idx++) {
+                  const wc = writeCallIds[idx];
+                  const committedAct = committed.executedActions[idx];
+                  functionResponses.push({
+                    id: wc.id,
+                    name: wc.name,
+                    response: {
+                      ok: true,
+                      savedCount: committed.executedActions.length,
+                      action: committedAct
+                        ? { section: committedAct.targetSection, summary: committedAct.summary }
+                        : null,
+                      confirmationText: committed.confirmationText,
+                    },
+                  });
+                }
+              } catch (err: unknown) {
+                const msg = err instanceof Error ? err.message : 'Database commit failed';
+                for (const wc of writeCallIds) {
+                  functionResponses.push({
+                    id: wc.id,
+                    name: wc.name,
+                    response: { ok: false, error: msg },
+                  });
+                }
               }
             }
 
@@ -332,9 +456,8 @@ Current workspace snapshot: ${snapshot}`;
           }
         },
         onerror: (err: unknown) => {
-          const message =
-            err instanceof Error ? err.message : 'Live voice connection encountered an error.';
-          sendJson(ws, { type: 'error', message });
+          const formatted = logAndFormatGeminiError('live_conversation', LIVE_MODEL, err);
+          sendJson(ws, { type: 'error', message: formatted.message });
         },
         onclose: () => {
           if (!closed) {
@@ -345,9 +468,9 @@ Current workspace snapshot: ${snapshot}`;
       },
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Unable to start Live Talk session.';
-    sendJson(ws, { type: 'error', message });
-    ws.close(1011, message.slice(0, 120));
+    const formatted = logAndFormatGeminiError('live_conversation', LIVE_MODEL, err);
+    sendJson(ws, { type: 'error', message: formatted.message });
+    ws.close(1011, formatted.message.slice(0, 120));
     return;
   }
 
@@ -410,28 +533,41 @@ async function handleLiveTranscribeConnection(ws: WebSocket, reqUrl: URL): Promi
         },
         onmessage: (message: LiveServerMessage) => {
           if (closed) return;
-          const sc = message.serverContent;
+          const sc = message.serverContent as (LiveServerMessage['serverContent'] & {
+            interimInputTranscription?: { text?: string };
+          }) | undefined;
+          if (sc?.interimInputTranscription?.text) {
+            sendJson(ws, {
+              type: 'transcript',
+              text: sc.interimInputTranscription.text,
+              isFinal: false,
+              interim: true,
+            });
+          }
           if (sc?.inputTranscription?.text) {
             sendJson(ws, {
               type: 'transcript',
               text: sc.inputTranscription.text,
-              isFinal: false,
+              isFinal: true,
+              interim: false,
             });
-          }
-          const textParts = (sc?.modelTurn?.parts || [])
-            .map((p) => p.text || '')
-            .join('');
-          if (textParts) {
-            sendJson(ws, {
-              type: 'transcript',
-              text: textParts,
-              isFinal: Boolean(sc?.turnComplete),
-            });
+          } else {
+            const textParts = (sc?.modelTurn?.parts || [])
+              .map((p) => p.text || '')
+              .join('');
+            if (textParts) {
+              sendJson(ws, {
+                type: 'transcript',
+                text: textParts,
+                isFinal: Boolean(sc?.turnComplete),
+                interim: false,
+              });
+            }
           }
         },
         onerror: (err: unknown) => {
-          const msg = err instanceof Error ? err.message : 'Transcription stream error';
-          sendJson(ws, { type: 'error', message: msg });
+          const formatted = logAndFormatGeminiError('transcription', LIVE_TRANSCRIBE_MODEL, err);
+          sendJson(ws, { type: 'error', message: formatted.message });
         },
         onclose: () => {
           if (!closed) ws.close();
@@ -439,9 +575,9 @@ async function handleLiveTranscribeConnection(ws: WebSocket, reqUrl: URL): Promi
       },
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Unable to start transcription stream';
-    sendJson(ws, { type: 'error', message: msg });
-    ws.close(1011, msg.slice(0, 120));
+    const formatted = logAndFormatGeminiError('transcription', LIVE_TRANSCRIBE_MODEL, err);
+    sendJson(ws, { type: 'error', message: formatted.message });
+    ws.close(1011, formatted.message.slice(0, 120));
     return;
   }
 

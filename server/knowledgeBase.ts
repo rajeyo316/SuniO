@@ -715,20 +715,28 @@ const NUMBER_WORDS_SEED: Array<[string, string, number]> = [
   ['English', 'twelve', 12], ['English', 'thirteen', 13], ['English', 'fourteen', 14], ['English', 'fifteen', 15],
   ['English', 'sixteen', 16], ['English', 'seventeen', 17], ['English', 'eighteen', 18], ['English', 'nineteen', 19],
   ['English', 'twenty', 20],
-  // Hinglish (0-20)
+  // Hinglish (0-1000)
   ['Hinglish', 'shunya', 0], ['Hinglish', 'ek', 1], ['Hinglish', 'do', 2], ['Hinglish', 'teen', 3],
   ['Hinglish', 'char', 4], ['Hinglish', 'chaar', 4], ['Hinglish', 'paanch', 5], ['Hinglish', 'panch', 5],
   ['Hinglish', 'chhe', 6], ['Hinglish', 'saat', 7], ['Hinglish', 'aath', 8], ['Hinglish', 'nau', 9],
   ['Hinglish', 'das', 10], ['Hinglish', 'gyarah', 11], ['Hinglish', 'barah', 12], ['Hinglish', 'terah', 13],
   ['Hinglish', 'chaudah', 14], ['Hinglish', 'pandrah', 15], ['Hinglish', 'solah', 16], ['Hinglish', 'satrah', 17],
   ['Hinglish', 'atharah', 18], ['Hinglish', 'unnis', 19], ['Hinglish', 'bees', 20],
-  // Hindi (0-20)
+  ['Hinglish', 'pachees', 25], ['Hinglish', 'pachhees', 25], ['Hinglish', 'tees', 30],
+  ['Hinglish', 'chalis', 40], ['Hinglish', 'chaalis', 40], ['Hinglish', 'paitalis', 45],
+  ['Hinglish', 'pachas', 50], ['Hinglish', 'pachaas', 50], ['Hinglish', 'pachpan', 55],
+  ['Hinglish', 'sath', 60], ['Hinglish', 'sattar', 70], ['Hinglish', 'pachhattar', 75],
+  ['Hinglish', 'assi', 80], ['Hinglish', 'nabbe', 90], ['Hinglish', 'sau', 100],
+  ['Hinglish', 'hazaar', 1000], ['Hinglish', 'hazar', 1000],
+  // Hindi (0-100)
   ['Hindi', 'शून्य', 0], ['Hindi', 'एक', 1], ['Hindi', 'दो', 2], ['Hindi', 'तीन', 3],
   ['Hindi', 'चार', 4], ['Hindi', 'पाँच', 5], ['Hindi', 'पांच', 5], ['Hindi', 'छह', 6],
   ['Hindi', 'सात', 7], ['Hindi', 'आठ', 8], ['Hindi', 'नौ', 9], ['Hindi', 'दस', 10],
   ['Hindi', 'ग्यारह', 11], ['Hindi', 'बारह', 12], ['Hindi', 'तेरह', 13], ['Hindi', 'चौदह', 14],
   ['Hindi', 'पंद्रह', 15], ['Hindi', 'सोलह', 16], ['Hindi', 'सत्रह', 17], ['Hindi', 'अठारह', 18],
   ['Hindi', 'उन्नीस', 19], ['Hindi', 'बीस', 20],
+  ['Hindi', 'तीस', 30], ['Hindi', 'चालीस', 40], ['Hindi', 'पचास', 50],
+  ['Hindi', 'साठ', 60], ['Hindi', 'सत्तर', 70], ['Hindi', 'अस्सी', 80], ['Hindi', 'नब्बे', 90], ['Hindi', 'सौ', 100],
   // Bengali (0-20)
   ['Bengali', 'শূন্য', 0], ['Bengali', 'এক', 1], ['Bengali', 'দুই', 2], ['Bengali', 'তিন', 3],
   ['Bengali', 'চার', 4], ['Bengali', 'পাঁচ', 5], ['Bengali', 'ছয়', 6], ['Bengali', 'সাত', 7],
@@ -1037,21 +1045,15 @@ function seedKnowledgeBaseIfNeeded(): void {
     })();
   }
 
-  const numCount = knowledgeDb
-    .prepare(`SELECT COUNT(*) AS count FROM number_words`)
-    .get() as { count: number };
-
-  if ((numCount?.count || 0) === 0) {
-    const insertNum = knowledgeDb.prepare(
-      `INSERT OR IGNORE INTO number_words (language, word, normalized_word, numeric_value)
-       VALUES (?, ?, ?, ?)`
-    );
-    knowledgeDb.transaction(() => {
-      for (const [lang, word, val] of NUMBER_WORDS_SEED) {
-        insertNum.run(lang, word, normalizeTextForLookup(word), val);
-      }
-    })();
-  }
+  const insertNum = knowledgeDb.prepare(
+    `INSERT OR IGNORE INTO number_words (language, word, normalized_word, numeric_value)
+     VALUES (?, ?, ?, ?)`
+  );
+  knowledgeDb.transaction(() => {
+    for (const [lang, word, val] of NUMBER_WORDS_SEED) {
+      insertNum.run(lang, word, normalizeTextForLookup(word), val);
+    }
+  })();
 
   const exCount = knowledgeDb
     .prepare(`SELECT COUNT(*) AS count FROM speech_examples`)

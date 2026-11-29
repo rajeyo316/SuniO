@@ -1,14 +1,34 @@
 import * as React from 'react';
+import { ShineBorder } from '@/components/ui/shine-border';
 
-export interface InputGroupProps extends React.HTMLAttributes<HTMLDivElement> {}
+export interface InputGroupProps extends React.HTMLAttributes<HTMLDivElement> {
+  shineBorder?: boolean;
+  shineColor?: string | string[];
+  shineDuration?: number;
+}
 
-export function InputGroup({ className = '', children, ...props }: InputGroupProps) {
+export function InputGroup({
+  shineBorder = false,
+  shineColor = 'rgba(255, 255, 255, 0.24)',
+  shineDuration = 14,
+  className = '',
+  children,
+  ...props
+}: InputGroupProps) {
   return (
     <div
       data-slot="input-group"
-      className={`flex w-full flex-col rounded-2xl bg-[#030304] backdrop-blur-md border border-[#121215] focus-within:border-[#2F6BFF]/80 transition-colors overflow-visible ${className}`}
+      className={`relative flex w-full flex-col rounded-2xl bg-[#030304] backdrop-blur-md border border-[#16161b] focus-within:border-white/[0.18] transition-colors overflow-visible ${className}`}
       {...props}
     >
+      {shineBorder ? (
+        <ShineBorder
+          shineColor={shineColor}
+          borderWidth={1}
+          duration={shineDuration}
+          className="-inset-px size-auto rounded-2xl z-[1]"
+        />
+      ) : null}
       {children}
     </div>
   );

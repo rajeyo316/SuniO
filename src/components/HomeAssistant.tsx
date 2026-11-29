@@ -184,6 +184,18 @@ function normalizeEchoText(text: string): string {
     .trim();
 }
 
+function stripAgentStageDirections(rawText: string): string {
+  return rawText
+    .replace(/\[[^\]]{1,48}\]/g, ' ')
+    .replace(
+      /^\s*\((?:warmly|softly|gently|happily|cheerfully|calmly|excitedly|laughs|chuckles|sighs|whispers|smiles)[^)]*\)\s*/i,
+      ' '
+    )
+    .replace(/\s+([,.;!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 const ECHO_STOPWORDS = new Set([
   'a',
   'an',
@@ -355,7 +367,6 @@ function HomeAssistantStage({
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
   const [userAgentMicMuted, setUserAgentMicMuted] = useState(false);
   const [agentSpeakingDucking, setAgentSpeakingDucking] = useState(false);
-  const [agentVoiceLabel, setAgentVoiceLabel] = useState('P1bg08DkjqiVEzOn76yG');
   const agentEndSessionRef = useRef<(() => void) | null>(null);
   const agentSessionGenRef = useRef(0);
   const agentSessionUuidRef = useRef('');
@@ -880,7 +891,7 @@ function HomeAssistantStage({
             setAgentError(
               refreshErr instanceof Error
                 ? refreshErr.message
-                : 'ElevenLabs agent disconnected unexpectedly.'
+                : 'Sunio Agent disconnected unexpectedly.'
             );
           });
         return;
@@ -891,7 +902,7 @@ function HomeAssistantStage({
         setAgentError(
           details.message ||
             details.closeReason ||
-            'ElevenLabs agent disconnected unexpectedly.'
+            'Sunio Agent disconnected unexpectedly.'
         );
       }
     },
@@ -910,7 +921,7 @@ function HomeAssistantStage({
       setDuckingState(false);
       setIsAgentStarting(false);
       setAgentAudioLevel(0);
-      setAgentError(message || 'ElevenLabs conversation encountered an error.');
+      setAgentError(message || 'Sunio Agent conversation encountered an error.');
     },
     onModeChange: ({ mode }) => {
       clearAgentDuckingTimer();
@@ -932,12 +943,15 @@ function HomeAssistantStage({
       }, 220);
     },
     onMessage: (payload) => {
-      const text = payload.message?.trim();
-      if (!text) return;
+      const rawMessage = payload.message?.trim();
+      if (!rawMessage) return;
 
       // Never save or process the agent's own spoken replies as user actions
       if (payload.role !== 'user' || payload.source === 'ai') {
-        const norm = normalizeEchoText(text);
+        const cleanedText = stripAgentStageDirections(rawMessage);
+        if (!cleanedText) return;
+
+        const norm = normalizeEchoText(cleanedText);
         if (norm) {
           recentAgentUtterancesRef.current = [
             ...recentAgentUtterancesRef.current.slice(-6),
@@ -960,13 +974,15 @@ function HomeAssistantStage({
             {
               id: agentRowId,
               role: 'agent',
-              text,
+              text: cleanedText,
               createdAt: new Date().toISOString(),
             },
           ];
         });
         return;
       }
+
+      const text = rawMessage;
 
       const eventKey =
         typeof payload.event_id === 'number'
@@ -2087,7 +2103,6 @@ function HomeAssistantStage({
       agentUsedCachedCredRef.current = Boolean(session.cacheHit);
       agentRetriedFreshCredRef.current = false;
 
-      setAgentVoiceLabel(session.voiceId);
       setAgentMessages([]);
 
       if (session.conversationToken) {
@@ -2125,7 +2140,7 @@ function HomeAssistantStage({
       const message =
         err instanceof Error
           ? err.message
-          : 'Unable to connect to ElevenLabs Conversational AI.';
+          : 'Unable to connect to Sunio Agent.';
       setAgentError(message);
     } finally {
       isOrbStartingRef.current = false;
@@ -3653,14 +3668,14 @@ function HomeAssistantStage({
                         />
                         <span className="text-[12px] uppercase tracking-[0.1em] text-[#d6d8df] truncate">
                           {isAgentConnecting
-                            ? 'Connecting to ElevenLabs Agent…'
+                            ? 'Connecting to Sunio Agent…'
                             : isAgentConnected
                             ? conversation.isSpeaking
-                              ? `Agent Speaking (Mic Auto-Muted) · Voice ${agentVoiceLabel}`
+                              ? 'Sunio Agent · Speaking'
                               : userAgentMicMuted || agentMicMuted
-                              ? 'Mic Muted · ElevenLabs Agent'
-                              : 'Listening · ElevenLabs Conversational AI'
-                            : 'Agent Session Ended'}
+                              ? 'Mic Muted · Sunio Agent'
+                              : 'Listening · Sunio Agent'
+                            : 'Sunio Agent Session Ended'}
                         </span>
                       </div>
 
@@ -3686,7 +3701,12 @@ function HomeAssistantStage({
                       </div>
                     )}
 
-                    {agentMessages.map((item) => (
+                    {agentMessages.map((item) => {
+                      const displayText =
+                        item.role === 'agent'
+                          ? stripAgentStageDirections(item.text)
+                          : item.text;
+                      return (
                       <div
                         key={item.id}
                         className={`flex flex-col ${
@@ -3701,11 +3721,15 @@ function HomeAssistantStage({
                           }`}
                         >
                           <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
-                            <span>{item.role === 'user' ? 'You' : 'SuniO Agent'}</span>
-                            <span>·</span>
-                            <span>{item.role === 'user' ? 'voice' : 'ElevenLabs'}</span>
+                            <span>{item.role === 'user' ? 'You' : 'Sunio Agent'}</span>
+                            {item.role === 'user' && (
+                              <>
+                                <span>·</span>
+                                <span>voice</span>
+                              </>
+                            )}
                           </div>
-                          <p className="leading-[1.6] whitespace-pre-wrap">{item.text}</p>
+                          <p className="leading-[1.6] whitespace-pre-wrap">{displayText}</p>
 
                           {item.role === 'user' && item.processing && (
                             <div className="mt-2 pt-2 border-t border-white/[0.07] inline-flex items-center gap-1.5 text-[12px] text-[#87CEFA]">
@@ -3749,7 +3773,8 @@ function HomeAssistantStage({
                             )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                     <div ref={messagesEndRef} />
                   </div>
                 )}
@@ -4263,7 +4288,7 @@ function HomeAssistantStage({
             onChange={(e) => void handleComposerAttach(e)}
           />
           <form ref={composerFormRef} onSubmit={handleTextSubmit}>
-            <InputGroup>
+            <InputGroup shineBorder shineColor="rgba(255, 255, 255, 0.22)" shineDuration={14}>
               {uploadCards.length > 0 && (
                 <InputGroupAddon align="block-start" className="flex-wrap gap-2">
                   {uploadCards.map((card) => {
@@ -4440,8 +4465,8 @@ function HomeAssistantStage({
                   <PaperclipIcon />
                 </InputGroupButton>
                 <VoicePill
-                  accentColor="#f5f5f5"
-                  iconColor="#686c76"
+                  accentColor="#ffffff"
+                  iconColor="#ffffff"
                   background="#000000"
                   size={28}
                   shape="pill"
@@ -4463,6 +4488,9 @@ function HomeAssistantStage({
                   active={orbState === 'listening'}
                   ariaLabel="Dictate"
                   idleLabel="Dictate"
+                  shineBorder
+                  shineColor="white"
+                  shineDuration={8}
                   className="ml-auto"
                   onStart={() => handleVoicePillStart()}
                   onStop={handleVoicePillStop}

@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowLeft01Icon, Mic01Icon } from '@hugeicons/core-free-icons';
+import { ShineBorder } from '@/components/ui/shine-border';
 
 const LOOP = 4.8;
 const SYLLABLES: ReadonlyArray<readonly [number, number, number]> = [
@@ -67,6 +68,9 @@ export interface VoicePillProps {
   active?: boolean;
   ariaLabel?: string;
   idleLabel?: string;
+  shineBorder?: boolean;
+  shineColor?: string | string[];
+  shineDuration?: number;
   onStart?: (payload: { source: VoicePillReactiveMode }) => void;
   onStop?: (payload: { reason: VoicePillStopReason; duration: number }) => void;
   className?: string;
@@ -256,6 +260,9 @@ export default function VoicePill({
   active,
   ariaLabel = 'Dictate',
   idleLabel,
+  shineBorder = false,
+  shineColor = 'white',
+  shineDuration = 8,
   onStart,
   onStop,
   className = '',
@@ -578,6 +585,7 @@ export default function VoicePill({
       data-input={input}
       data-time={showTime ? '' : undefined}
       data-labeled={idleLabel ? '' : undefined}
+      data-shine={shineBorder ? 'true' : undefined}
       ref={rootRef}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -590,6 +598,14 @@ export default function VoicePill({
       style={pillStyle}
     >
       <span className="voice-pill__capsule" aria-hidden="true" />
+      {shineBorder ? (
+        <ShineBorder
+          shineColor={shineColor}
+          borderWidth={1.25}
+          duration={shineDuration}
+          className="z-[1] rounded-[var(--vp-radius,9999px)]"
+        />
+      ) : null}
       {idleLabel ? (
         <span ref={idleRef} className="voice-pill__idle" aria-hidden="true">
           <HugeiconsIcon icon={Mic01Icon} size={Math.round(size * 0.54)} strokeWidth={2} />

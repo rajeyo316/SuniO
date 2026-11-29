@@ -225,7 +225,7 @@ export function AppSidebar({
       {/* Header: Sunio Primary Logo + Search & Sidebar Toggle (collapsed shows symbol only, hover smoothly reveals white toggle) */}
       <SidebarHeader
         className={`!flex-row items-center border-b border-[#121215] h-14 min-h-14 !py-0 ${
-          isCollapsed ? 'justify-center !px-2' : 'justify-between gap-2 !pl-[23px] !pr-2.5'
+          isCollapsed ? 'justify-center !px-2' : 'justify-between gap-2 !pl-[9px] !pr-2.5'
         }`}
       >
         {isCollapsed ? (

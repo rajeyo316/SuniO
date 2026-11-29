@@ -18,12 +18,12 @@ export function SunioLogo({
         <img
           src={SUNIO_SYMBOL_LOGO_SRC}
           alt="Sunio"
-          width={42}
-          height={25}
+          width={49}
+          height={29}
           loading="eager"
           decoding="async"
           draggable={false}
-          className="h-[25px] w-auto max-w-none object-contain shrink-0 pointer-events-none select-none mix-blend-screen"
+          className="h-[29px] w-auto max-w-none object-contain shrink-0 pointer-events-none select-none mix-blend-screen"
         />
       </div>
     );
@@ -34,12 +34,12 @@ export function SunioLogo({
       <img
         src={SUNIO_PRIMARY_LOGO_SRC}
         alt="Sunio"
-        width={86}
-        height={25}
+        width={103}
+        height={30}
         loading="eager"
         decoding="async"
         draggable={false}
-        className="h-[25px] w-auto max-w-[104px] -translate-y-[0.5px] object-contain object-left shrink-0 pointer-events-none select-none"
+        className="h-[30px] w-auto max-w-[118px] -translate-y-[0.5px] object-contain object-left shrink-0 pointer-events-none select-none"
       />
     </div>
   );

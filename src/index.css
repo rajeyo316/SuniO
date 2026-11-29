@@ -782,7 +782,8 @@ body::-webkit-scrollbar {
     box-shadow 180ms ease;
 }
 
-.voice-pill:not(:disabled):hover .voice-pill__capsule {
+.voice-pill:not(:disabled):hover .voice-pill__capsule,
+.voice-pill[data-shine='true'] .voice-pill__capsule {
   border-color: rgba(255, 255, 255, 0.24);
 }
 
@@ -1716,4 +1717,20 @@ body::-webkit-scrollbar {
 
 .sunio-toast-in {
   animation: sunio-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes shine {
+  0% {
+    background-position: 0% 0%;
+  }
+  50% {
+    background-position: 100% 100%;
+  }
+  100% {
+    background-position: 0% 0%;
+  }
+}
+
+.animate-shine {
+  animation: shine var(--duration, 14s) infinite linear;
 }

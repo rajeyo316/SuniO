@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { SunioV2Action } from '../deterministicParser.ts';
 
 const tempDbPath = path.join(os.tmpdir(), `sunio-v2-test-${Date.now()}-${Math.random().toString(16).slice(2)}.db`);
 process.env.SUNIO_DB_PATH = tempDbPath;
@@ -67,7 +68,7 @@ async function main(): Promise<void> {
 
       for (let i = 0; i < tc.expected_actions.length; i++) {
         const exp = tc.expected_actions[i];
-        const got = parsed.v2Output.actions[i];
+        const got: SunioV2Action = parsed.v2Output.actions[i];
         const gotEntities = got.entities as unknown as Record<string, unknown>;
         assert.equal(got.intent, exp.intent, `${tc.test_id}[${i}] intent mismatch`);
         for (const [k, v] of Object.entries(exp.entities)) {

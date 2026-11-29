@@ -18,15 +18,39 @@ import {
 import type { RetrievedKnowledgeContext } from './knowledgeBase.ts';
 import type { ActionSource, ActionTargetSection, AppLanguage } from '../src/types.ts';
 
-export const DEFAULT_INTENT_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_INTENT_MODEL = 'gemini-4-hydrogen';
+export const FALLBACK_INTENT_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
+const INVALID_OR_DEPRECATED_MODELS = new Set([
+  'gemini-3.8-flash',
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
+
+function isPlausibleGeminiModelName(candidate: string): boolean {
+  if (!candidate) return false;
+  if (candidate.includes('/') || candidate.includes('\\') || candidate.endsWith('.db')) {
+    return false;
+  }
+  if (INVALID_OR_DEPRECATED_MODELS.has(candidate)) {
+    return false;
+  }
+  return /^[a-z0-9][a-z0-9._-]{2,80}$/i.test(candidate);
+}
+
 export function getConfiguredIntentModel(): string {
-  return (process.env.SUNIO_INTENT_MODEL || process.env.AREYO_INTENT_MODEL || DEFAULT_INTENT_MODEL).trim();
+  const raw = (process.env.SUNIO_INTENT_MODEL || process.env.AREYO_INTENT_MODEL || '').trim();
+  return isPlausibleGeminiModelName(raw) ? raw : DEFAULT_INTENT_MODEL;
 }
 
 export function getConfiguredTranscribeModel(): string {
-  return (process.env.SUNIO_TRANSCRIBE_MODEL || process.env.AREYO_TRANSCRIBE_MODEL || DEFAULT_TRANSCRIBE_MODEL).trim();
+  const raw = (process.env.SUNIO_TRANSCRIBE_MODEL || process.env.AREYO_TRANSCRIBE_MODEL || '').trim();
+  return isPlausibleGeminiModelName(raw) ? raw : DEFAULT_TRANSCRIBE_MODEL;
 }
 
 export type StructuredActionType =
@@ -196,12 +220,61 @@ export function logAndFormatGeminiError(
   }
   if (details.status === 404) {
     return new Error(
-      `Gemini model "${model}" was not found (404 ${details.code}). Verify AREYO_INTENT_MODEL / model access.`
+      `Gemini model "${model}" was not found (404 ${details.code}). Verify SUNIO_INTENT_MODEL / model access.`
     );
   }
   return new Error(
     `Gemini ${stage} error (${details.status ?? 'error'} ${details.code}, model=${model}): ${details.message}`
   );
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const { status, code, message } = extractGeminiApiErrorDetails(err);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  return /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|timed out|ECONNRESET/i.test(
+    `${code} ${message}`
+  );
+}
+
+async function generateContentWithResilience(params: {
+  ai: GoogleGenAI;
+  stage: 'transcription' | 'intent_understanding';
+  primaryModel: string;
+  fallbackModel?: string;
+  buildRequest: (model: string, isFallback: boolean) => Parameters<GoogleGenAI['models']['generateContent']>[0];
+}): Promise<{ response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>; modelUsed: string }> {
+  const { ai, stage, primaryModel, fallbackModel = FALLBACK_INTENT_MODEL, buildRequest } = params;
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent(buildRequest(primaryModel, false));
+      return { response, modelUsed: primaryModel };
+    } catch (err: unknown) {
+      lastErr = err;
+      if (!isTransientGeminiError(err)) {
+        throw logAndFormatGeminiError(stage, primaryModel, err);
+      }
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+  }
+
+  if (fallbackModel && fallbackModel !== primaryModel) {
+    try {
+      console.warn(`[Gemini Fallback] ${stage} switching from ${primaryModel} to ${fallbackModel} after transient error.`);
+      const response = await ai.models.generateContent(buildRequest(fallbackModel, true));
+      return { response, modelUsed: fallbackModel };
+    } catch (fallbackErr: unknown) {
+      lastErr = fallbackErr;
+      throw logAndFormatGeminiError(stage, fallbackModel, fallbackErr);
+    }
+  }
+
+  throw logAndFormatGeminiError(stage, primaryModel, lastErr);
 }
 
 export const CONVERSATION_INTENT_SCHEMA = {
@@ -1403,9 +1476,12 @@ export async function transcribeAudioWithGemini(params: {
 
   const prompt = `Transcribe this spoken audio accurately verbatim. ${getLanguageScriptRule(activeLanguage)} Preserve numbers, prices, dates, quantities, and names. Return only the spoken transcript text.`;
 
-  try {
-    const response = await ai.models.generateContent({
-      model,
+  const { response, modelUsed } = await generateContentWithResilience({
+    ai,
+    stage: 'transcription',
+    primaryModel: model,
+    buildRequest: (m) => ({
+      model: m,
       contents: {
         parts: [
           {
@@ -1417,16 +1493,14 @@ export async function transcribeAudioWithGemini(params: {
           { text: prompt },
         ],
       },
-    });
-    const transcript = (response.text || '').trim();
-    return {
-      transcript,
-      modelUsed: model,
-      transcriptionMs: Math.max(1, Date.now() - startedAt),
-    };
-  } catch (err: unknown) {
-    throw logAndFormatGeminiError('transcription', model, err);
-  }
+    }),
+  });
+  const transcript = (response.text || '').trim();
+  return {
+    transcript,
+    modelUsed,
+    transcriptionMs: Math.max(1, Date.now() - startedAt),
+  };
 }
 
 export async function understandConversationWithGemini(params: {
@@ -1513,22 +1587,22 @@ export async function understandConversationWithGemini(params: {
     });
   }
 
-  let rawResponseText = '{}';
-  try {
-    const response = await ai.models.generateContent({
-      model,
+  const { response, modelUsed } = await generateContentWithResilience({
+    ai,
+    stage: 'intent_understanding',
+    primaryModel: model,
+    buildRequest: (m, isFallback) => ({
+      model: m,
       contents: parts,
       config: {
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: CONVERSATION_INTENT_SCHEMA,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
       },
-    });
-    rawResponseText = response.text || '{}';
-  } catch (err: unknown) {
-    throw logAndFormatGeminiError('intent_understanding', model, err);
-  }
+    }),
+  });
+  const rawResponseText = response.text || '{}';
 
   const rawParsed = JSON.parse(rawResponseText) as Partial<StructuredIntentResponse>;
   const transcript = (rawParsed.transcript || params.text || '').trim();
@@ -1554,7 +1628,7 @@ export async function understandConversationWithGemini(params: {
     structuredActions: validated.structuredActions,
     operations: validated.operations,
     v2Output: validated.v2Output,
-    modelUsed: model,
+    modelUsed,
     intentParsingMs: Math.max(1, Date.now() - startedAt),
   };
 }

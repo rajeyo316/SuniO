@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+# Local secrets written by `elevenlabs onboard`
+/.env

@@ -2,33 +2,41 @@ import React, { useEffect, useRef } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import { getGsap, prefersReducedMotion, runSplitLineReveal } from '../lib/gsap';
 
-export function SunioLogo({ compact = false }: { compact?: boolean }) {
+export const SUNIO_PRIMARY_LOGO_SRC = '/assets/aistudio/Sunio_primary_logo_png_28a1fbe9.png?v=2';
+export const SUNIO_SYMBOL_LOGO_SRC = '/assets/aistudio/Sunio_symbol_logo_png_71d6129f.png';
+
+export function SunioLogo({
+  compact = false,
+  className = '',
+}: {
+  compact?: boolean;
+  className?: string;
+}) {
+  if (compact) {
+    return (
+      <div className={`flex items-center justify-center select-none ${className}`}>
+        <img
+          src={SUNIO_SYMBOL_LOGO_SRC}
+          alt="Sunio"
+          width={36}
+          height={21}
+          decoding="async"
+          className="h-7 w-auto max-w-[40px] object-contain shrink-0 pointer-events-none"
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="flex items-center gap-3 select-none">
-      <svg
-        width="28"
-        height="28"
-        viewBox="0 0 32 32"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        className="shrink-0"
-        aria-hidden="true"
-      >
-        <defs>
-          <linearGradient id="sunioMarkGrad" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#2F6BFF" />
-            <stop offset="100%" stopColor="#5A4CF5" />
-          </linearGradient>
-        </defs>
-        <circle cx="16" cy="16" r="13.5" stroke="url(#sunioMarkGrad)" strokeWidth="1.5" strokeOpacity="0.9" />
-        <circle cx="16" cy="16" r="6.2" stroke="#FFFFFF" strokeWidth="1.35" strokeOpacity="0.88" />
-        <circle cx="16" cy="11.5" r="1.4" fill="#2F6BFF" />
-      </svg>
-      {!compact && (
-        <span className="font-display text-[22px] tracking-[-0.02em] text-white leading-none">
-          SuniO
-        </span>
-      )}
+    <div className={`flex items-center justify-start select-none ${className}`}>
+      <img
+        src={SUNIO_PRIMARY_LOGO_SRC}
+        alt="Sunio"
+        width={114}
+        height={32}
+        decoding="async"
+        className="h-7 w-auto max-w-[140px] object-contain object-left shrink-0 pointer-events-none"
+      />
     </div>
   );
 }

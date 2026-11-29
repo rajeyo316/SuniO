@@ -71,7 +71,7 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
                   transition: { duration: 0.56, ease: EASE_EXPO },
                 }
           }
-          className="fixed inset-0 z-[200] flex flex-col items-center justify-center overflow-hidden bg-[#020205] select-none"
+          className="fixed inset-0 z-[200] flex flex-col items-center justify-center overflow-hidden bg-[#000000] select-none"
         >
           {/* Subtle atmospheric blue-violet radial lighting */}
           <div
@@ -79,7 +79,7 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
             className="pointer-events-none absolute inset-0"
             style={{
               background:
-                'radial-gradient(62% 48% at 50% 45%, rgba(47, 107, 255, 0.14) 0%, rgba(90, 76, 245, 0.08) 42%, rgba(2, 2, 5, 0) 76%)',
+                'radial-gradient(62% 48% at 50% 45%, rgba(47, 107, 255, 0.14) 0%, rgba(90, 76, 245, 0.08) 42%, rgba(0, 0, 0, 0) 76%)',
             }}
           />
 
@@ -130,53 +130,23 @@ export function HelloLoader({ onComplete }: HelloLoaderProps) {
             </AnimatePresence>
           </div>
 
-          {/* Subtle SuniO wordmark */}
+          {/* Official Sunio primary logo with slogan */}
           <motion.div
             initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 0.72, y: 0 }}
+            animate={{ opacity: 0.92, y: 0 }}
             transition={{ duration: reducedMotion ? 0.15 : 0.55, delay: 0.08, ease: EASE_EXPO }}
-            className="pointer-events-none absolute bottom-10 left-1/2 -translate-x-1/2 flex items-center gap-2.5"
+            className="pointer-events-none absolute bottom-8 left-1/2 -translate-x-1/2 flex flex-col items-center justify-center gap-1.5 px-4 text-center"
           >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 32 32"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-              aria-hidden="true"
-            >
-              <defs>
-                <linearGradient
-                  id="helloLoaderMarkGrad"
-                  x1="4"
-                  y1="3"
-                  x2="28"
-                  y2="29"
-                  gradientUnits="userSpaceOnUse"
-                >
-                  <stop offset="0%" stopColor="#2F6BFF" />
-                  <stop offset="100%" stopColor="#5A4CF5" />
-                </linearGradient>
-              </defs>
-              <circle
-                cx="16"
-                cy="16"
-                r="13.5"
-                stroke="url(#helloLoaderMarkGrad)"
-                strokeWidth="1.5"
-                strokeOpacity="0.9"
-              />
-              <circle
-                cx="16"
-                cy="16"
-                r="6.2"
-                stroke="#FFFFFF"
-                strokeWidth="1.35"
-                strokeOpacity="0.85"
-              />
-            </svg>
-            <span className="font-display text-[17px] tracking-[-0.02em] text-white/85 leading-none">
-              SuniO
+            <img
+              src="/assets/aistudio/Sunio_primary_logo_png_28a1fbe9.png?v=2"
+              alt="Sunio"
+              width={160}
+              height={45}
+              decoding="async"
+              className="h-9 sm:h-10 w-auto max-w-[200px] object-contain"
+            />
+            <span className="text-[11.5px] sm:text-[12px] tracking-[0.04em] text-white/60">
+              Say It. Sunio Reminds You When It Matters.
             </span>
           </motion.div>
         </motion.div>

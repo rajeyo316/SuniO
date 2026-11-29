@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConversationProvider, useConversation } from '@elevenlabs/react';
 import {
   ArrowRight,
+  AudioLines,
   BellOff,
   Check,
   CheckIcon,
@@ -8,8 +10,10 @@ import {
   CopyIcon,
   LoaderCircleIcon,
   Mic,
+  MicOff,
   Pencil,
   PencilIcon,
+  PhoneOff,
   RefreshCcwIcon,
   Square,
   ThumbsDownIcon,
@@ -45,6 +49,7 @@ import type {
   ActionTargetSection,
   AppLanguage,
   ConversationMessage,
+  ElevenLabsMessageItem,
   ExecutedActionRecord,
   MessageFeedback,
   ProcessTraceStep,
@@ -146,7 +151,7 @@ interface HomeAssistantProps {
   onDataMutated: () => Promise<void>;
 }
 
-export function HomeAssistant({
+function HomeAssistantStage({
   profile,
   language,
   conversationId,
@@ -210,7 +215,92 @@ export function HomeAssistant({
   const revealedMsgIdsRef = useRef<Set<number>>(new Set());
   const [stageHeight, setStageHeight] = useState(560);
 
+  // Independent ElevenLabs Conversational AI state ("Speak with Agent")
+  const [isAgentStarting, setIsAgentStarting] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [agentAudioLevel, setAgentAudioLevel] = useState(0);
+  const [agentMessages, setAgentMessages] = useState<ElevenLabsMessageItem[]>([]);
+  const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+  const agentEndSessionRef = useRef<(() => void) | null>(null);
+
   const currency = profile?.currency || 'INR';
+
+  const conversation = useConversation({
+    onConnect: () => {
+      setIsAgentStarting(false);
+      setAgentError(null);
+      setAgentPanelOpen(true);
+    },
+    onDisconnect: (details) => {
+      setIsAgentStarting(false);
+      setAgentAudioLevel(0);
+      if (details.reason === 'error') {
+        setAgentError(
+          details.message ||
+            details.closeReason ||
+            'ElevenLabs agent disconnected unexpectedly.'
+        );
+      }
+    },
+    onError: (message) => {
+      setIsAgentStarting(false);
+      setAgentAudioLevel(0);
+      setAgentError(message || 'ElevenLabs conversation encountered an error.');
+    },
+    onMessage: (payload) => {
+      const text = payload.message?.trim();
+      if (!text) return;
+      setAgentMessages((prev) => [
+        ...prev,
+        {
+          id: `el-${payload.event_id ?? prev.length}-${Date.now()}`,
+          role: payload.role === 'user' ? 'user' : 'agent',
+          text,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+    },
+  });
+
+  const isAgentConnecting = isAgentStarting || conversation.status === 'connecting';
+  const isAgentConnected = conversation.status === 'connected';
+  const isAgentActive = isAgentConnecting || isAgentConnected;
+
+  useEffect(() => {
+    agentEndSessionRef.current = () => {
+      try {
+        conversation.endSession();
+      } catch {
+        // ignore cleanup errors
+      }
+    };
+  }, [conversation]);
+
+  useEffect(() => {
+    return () => {
+      agentEndSessionRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAgentConnected) {
+      setAgentAudioLevel(0);
+      return undefined;
+    }
+    let rafId = 0;
+    const sampleVolume = () => {
+      const level = Math.max(
+        conversation.getInputVolume(),
+        conversation.getOutputVolume()
+      );
+      setAgentAudioLevel(Math.min(1, level * 1.45));
+      rafId = requestAnimationFrame(sampleVolume);
+    };
+    rafId = requestAnimationFrame(sampleVolume);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [conversation, isAgentConnected]);
 
   const cleanupAudioHardware = useCallback(() => {
     isListeningActiveRef.current = false;
@@ -272,7 +362,12 @@ export function HomeAssistant({
   }, [cleanupAudioHardware]);
 
   useEffect(() => {
-    if (conversationId === null && messages.length === 0 && !pendingUserTurn) {
+    if (
+      conversationId === null &&
+      messages.length === 0 &&
+      !pendingUserTurn &&
+      !isListeningActiveRef.current
+    ) {
       setOrbState('idle');
       setErrorMessage(null);
     }
@@ -702,25 +797,46 @@ export function HomeAssistant({
       let capturedBlob: Blob | null = null;
       if (recorder && recorder.state !== 'inactive') {
         capturedBlob = await new Promise<Blob | null>((resolve) => {
-          recorder.onstop = () => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
             if (audioChunksRef.current.length > 0) {
-              resolve(new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' }));
+              resolve(
+                new Blob(audioChunksRef.current, {
+                  type: recorder.mimeType || 'audio/webm',
+                })
+              );
             } else {
               resolve(null);
             }
           };
-          recorder.stop();
+          const timer = setTimeout(finish, 1000);
+          recorder.onstop = () => {
+            clearTimeout(timer);
+            finish();
+          };
+          try {
+            if (typeof recorder.requestData === 'function') {
+              recorder.requestData();
+            }
+            recorder.stop();
+          } catch {
+            clearTimeout(timer);
+            finish();
+          }
         });
       }
 
       cleanupAudioHardware();
       const textToSend = (liveTranscriptRef.current || liveTranscript).trim();
 
-      const baseAudioMime = ((capturedBlob?.type || 'audio/webm').split(';')[0].trim()) || 'audio/webm';
+      const baseAudioMime =
+        ((capturedBlob?.type || 'audio/webm').split(';')[0].trim()) || 'audio/webm';
 
       if (mode === 'edit') {
         setIsEditingTranscript(true);
-        if (!textToSend && capturedBlob && capturedBlob.size > 800) {
+        if (!textToSend && capturedBlob && capturedBlob.size > 250) {
           setIsTranscribingEdit(true);
           try {
             const audioBase64 = await blobToBase64(capturedBlob);
@@ -749,7 +865,7 @@ export function HomeAssistant({
         return;
       }
 
-      if (capturedBlob && capturedBlob.size > 800) {
+      if (capturedBlob && capturedBlob.size > 250) {
         const audioBase64 = await blobToBase64(capturedBlob);
         await submitToAssistant({
           audioBase64,
@@ -759,11 +875,16 @@ export function HomeAssistant({
         return;
       }
 
-      setErrorMessage('No speech detected. Tap the orb to try again or type below.');
+      setErrorMessage('No speech detected. Tap to Speak and try again, or type below.');
       setOrbState('idle');
     },
     [cleanupAudioHardware, language, liveTranscript, submitToAssistant]
   );
+
+  const stopListeningRef = useRef(stopListening);
+  useEffect(() => {
+    stopListeningRef.current = stopListening;
+  }, [stopListening]);
 
   const startListening = useCallback(async () => {
     setErrorMessage(null);
@@ -873,7 +994,19 @@ export function HomeAssistant({
         }
 
         if (typeof MediaRecorder !== 'undefined') {
-          const recorder = new MediaRecorder(stream);
+          const preferredTypes = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/ogg;codecs=opus',
+            'audio/mp4',
+          ];
+          const chosenMime =
+            typeof MediaRecorder.isTypeSupported === 'function'
+              ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t))
+              : undefined;
+          const recorder = chosenMime
+            ? new MediaRecorder(stream, { mimeType: chosenMime })
+            : new MediaRecorder(stream);
           recorder.ondataavailable = (e) => {
             if (e.data && e.data.size > 0) {
               audioChunksRef.current.push(e.data);
@@ -906,7 +1039,7 @@ export function HomeAssistant({
             );
           }
           if (nowMs - lastVoiceActivityAtRef.current >= SILENCE_AUTO_FINISH_MS) {
-            void stopListening('submit');
+            void stopListeningRef.current('submit');
           }
         }, 600);
       } catch {
@@ -1023,9 +1156,88 @@ export function HomeAssistant({
       );
       void beginMediaCapture();
     }
-  }, [cleanupAudioHardware, language, stopListening]);
+  }, [cleanupAudioHardware, language]);
+
+  const handleStopAgentSession = useCallback(() => {
+    setIsAgentStarting(false);
+    setAgentAudioLevel(0);
+    try {
+      conversation.endSession();
+    } catch {
+      // ignore close errors
+    }
+  }, [conversation]);
+
+  const handleStartAgentSession = useCallback(async () => {
+    if (isAgentActive) {
+      handleStopAgentSession();
+      return;
+    }
+
+    if (orbState === 'listening') {
+      await stopListening('cancel');
+    }
+
+    setErrorMessage(null);
+    setAgentError(null);
+    setIsAgentStarting(true);
+    setAgentPanelOpen(true);
+
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Microphone access is not supported in this browser.');
+      }
+
+      const probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      for (const track of probeStream.getTracks()) {
+        track.stop();
+      }
+
+      const session = await api.createElevenLabsSession();
+      setAgentMessages([]);
+
+      conversation.startSession({
+        signedUrl: session.signedUrl,
+        connectionType: 'websocket',
+        overrides: {
+          tts: {
+            voiceId: session.voiceId,
+          },
+        },
+      });
+    } catch (err: unknown) {
+      setIsAgentStarting(false);
+      setAgentAudioLevel(0);
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to connect to ElevenLabs Conversational AI.';
+      setAgentError(message);
+    }
+  }, [conversation, handleStopAgentSession, isAgentActive, orbState, stopListening]);
+
+  const handleTapToSpeakButton = useCallback(() => {
+    if (isAgentActive) {
+      handleStopAgentSession();
+    }
+    setAgentPanelOpen(false);
+    setAgentError(null);
+
+    if (orbState === 'listening') {
+      void stopListening('submit');
+    } else if (orbState !== 'understanding') {
+      void startListening();
+    }
+  }, [handleStopAgentSession, isAgentActive, orbState, startListening, stopListening]);
 
   const handleOrbClick = () => {
+    if (isAgentConnected) {
+      conversation.setMuted(!conversation.isMuted);
+      return;
+    }
+    if (isAgentConnecting) return;
+
+    setAgentPanelOpen(false);
     if (orbState === 'listening') {
       void stopListening('submit');
     } else if (orbState !== 'understanding') {
@@ -1037,6 +1249,11 @@ export function HomeAssistant({
     e.preventDefault();
     const cleaned = typedInput.trim();
     if (!cleaned || orbState === 'understanding') return;
+    if (isAgentActive) {
+      handleStopAgentSession();
+    }
+    setAgentPanelOpen(false);
+    setAgentError(null);
     void submitToAssistant({ text: cleaned, source: 'text' });
   };
 
@@ -1237,12 +1454,21 @@ export function HomeAssistant({
   };
 
   const hasConversationHistory = messages.length > 0 || pendingUserTurn !== null;
+  const hasAgentView =
+    isAgentActive || (agentPanelOpen && (agentMessages.length > 0 || Boolean(agentError)));
   const isOrbDocked =
-    orbState !== 'idle' || hasConversationHistory || isEditingTranscript;
+    orbState !== 'idle' || hasConversationHistory || isEditingTranscript || hasAgentView;
   const dockedOffsetY = Math.max(60, Math.round(stageHeight / 2 - DOCKED_BOTTOM_CLEARANCE));
 
+  const effectiveOrbState: OrbState = isAgentConnecting
+    ? 'understanding'
+    : isAgentConnected
+    ? 'listening'
+    : orbState;
+  const effectiveAudioLevel = isAgentConnected ? agentAudioLevel : audioLevel;
+
   return (
-    <div className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-[#000000]">
+    <div className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-transparent">
       {/* Top atmospheric blue-violet subtle light */}
       <div
         aria-hidden="true"
@@ -1293,7 +1519,7 @@ export function HomeAssistant({
                       WHAT'S ON YOUR MIND?
                     </SplitHeading>
                     <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#8C8C8C]">
-                      Speak naturally. SuniO remembers, calculates and organizes your day.
+                      Say it. Sunio Reminds You When It Matters
                     </p>
                   </div>
                 )}
@@ -1414,8 +1640,85 @@ export function HomeAssistant({
                   </div>
                 )}
 
+                {/* ElevenLabs Real-Time Two-Way Agent Transcript Behind Docked Orb */}
+                {hasAgentView && orbState !== 'listening' && (
+                  <div className="w-full space-y-4 pt-2">
+                    <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/[0.04] backdrop-blur-xl border border-white/[0.12] px-4 py-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            isAgentConnecting
+                              ? 'bg-[#87CEFA] animate-pulse'
+                              : isAgentConnected
+                              ? conversation.isSpeaking
+                                ? 'bg-[#2F6BFF] animate-pulse'
+                                : 'bg-emerald-400 animate-pulse'
+                              : 'bg-[#8c8c8c]'
+                          }`}
+                        />
+                        <span className="text-[12px] uppercase tracking-[0.1em] text-[#d4d4d4] truncate">
+                          {isAgentConnecting
+                            ? 'Connecting to ElevenLabs Agent…'
+                            : isAgentConnected
+                            ? conversation.isSpeaking
+                              ? 'Agent Speaking · Voice P1bg08DkjqiVEzOn76yG'
+                              : conversation.isMuted
+                              ? 'Mic Muted · ElevenLabs Agent'
+                              : 'Listening · ElevenLabs Conversational AI'
+                            : 'Agent Session Ended'}
+                        </span>
+                      </div>
+
+                      {!isAgentActive && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAgentPanelOpen(false);
+                            setAgentError(null);
+                          }}
+                          className="text-[12px] text-[#87CEFA] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Return to Chat
+                        </button>
+                      )}
+                    </div>
+
+                    {agentMessages.length === 0 && isAgentActive && (
+                      <div className="rounded-2xl bg-[#0a0a0a]/85 backdrop-blur-md border border-[#1f1f1f] px-5 py-4 text-center text-[14px] text-[#b4b4b4]">
+                        {isAgentConnecting
+                          ? 'Establishing secure real-time voice session…'
+                          : 'Connected. Speak naturally — your two-way conversation appears here.'}
+                      </div>
+                    )}
+
+                    {agentMessages.map((item) => (
+                      <div
+                        key={item.id}
+                        className={`flex flex-col ${
+                          item.role === 'user' ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md border ${
+                            item.role === 'user'
+                              ? 'bg-[#0a0a0a] text-white border-[#1f1f1f]'
+                              : 'bg-[#0a0a0a]/90 text-white border-white/[0.12]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#b4b4b4]">
+                            <span>{item.role === 'user' ? 'You' : 'SuniO Agent'}</span>
+                            <span>·</span>
+                            <span>{item.role === 'user' ? 'voice' : 'ElevenLabs'}</span>
+                          </div>
+                          <p className="leading-[1.6] whitespace-pre-wrap">{item.text}</p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Multi-Turn Conversation Thread Behind Stationary Docked Orb */}
-                {hasConversationHistory && orbState !== 'listening' && (
+                {hasConversationHistory && !hasAgentView && orbState !== 'listening' && (
                   <div className="w-full space-y-4 pt-2">
                     {messages.map((msg, msgIdx) => {
                       const hasReminderAction =
@@ -1655,7 +1958,7 @@ export function HomeAssistant({
 
                 {/* Spacer so idle layout keeps bottom clean */}
                 {!isOrbDocked && (
-                  <div className="pb-2 text-center">
+                  <div className="hidden sm:block pb-2 text-center">
                     <p className="text-[12.5px] text-[#b4b4b4]">
                       Tap to speak or type below.
                     </p>
@@ -1666,32 +1969,136 @@ export function HomeAssistant({
           </div>
         </div>
 
-        {/* LAYER B (z-10): PERMANENT FLOATING GLASS IRIS ORB (Centered when Idle; Locked Lower-Centre when Active) */}
+        {/* LAYER B (z-10): PERMANENT FLOATING GLASS IRIS ORB + LEFT/RIGHT GLASSMORPHISM MODE PILLS */}
         <div className="pointer-events-none absolute inset-0 z-10">
           <div className="pointer-events-auto">
             <GlassIrisOrb
-              state={orbState}
-              audioLevel={audioLevel}
+              state={effectiveOrbState}
+              audioLevel={effectiveAudioLevel}
               docked={isOrbDocked}
               dockedOffsetY={dockedOffsetY}
               onClick={handleOrbClick}
+              disabled={isAgentConnecting}
             />
           </div>
+
+          {/* Left Glassmorphism Pill: "Speak with Agent" (ElevenLabs Conversational AI) */}
+          <button
+            type="button"
+            onClick={() => void handleStartAgentSession()}
+            aria-label={isAgentActive ? 'End ElevenLabs Agent conversation' : 'Speak with Agent'}
+            aria-pressed={isAgentActive}
+            className={`pointer-events-auto absolute inline-flex items-center gap-2 rounded-full backdrop-blur-xl transition-all duration-300 select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 ${
+              isOrbDocked
+                ? 'left-2 bottom-4 px-3 py-2 text-[12px] sm:left-auto sm:right-[calc(50%+74px)] sm:bottom-[36px] sm:px-4 sm:py-2.5 sm:text-[13px]'
+                : 'left-2 top-[calc(50%+138px)] px-3.5 py-2 text-[12.5px] sm:left-auto sm:right-[calc(50%+136px)] sm:top-[calc(50%+24px)] sm:-translate-y-1/2 sm:px-4 sm:py-2.5 sm:text-[13.5px]'
+            } ${
+              isAgentActive
+                ? 'bg-[#2F6BFF]/22 hover:bg-[#2F6BFF]/30 text-white border border-[#2F6BFF]/60 shadow-[0_0_26px_rgba(47,107,255,0.34),inset_0_1px_0_rgba(255,255,255,0.3)]'
+                : 'bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/[0.16] shadow-[0_10px_32px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.22)]'
+            }`}
+          >
+            {isAgentConnecting ? (
+              <LoaderCircleIcon className="w-3.5 h-3.5 animate-spin text-[#87CEFA] shrink-0" />
+            ) : isAgentConnected ? (
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            ) : (
+              <AudioLines className="w-4 h-4 text-[#87CEFA] shrink-0" />
+            )}
+            <span className="font-medium tracking-[-0.01em] whitespace-nowrap">
+              {isAgentConnecting
+                ? 'Connecting…'
+                : isAgentConnected
+                ? 'End Agent'
+                : 'Speak with Agent'}
+            </span>
+          </button>
+
+          {/* Right Glassmorphism Pill: "Tap to Speak" (Existing Voice-Command Flow) */}
+          <button
+            type="button"
+            onClick={handleTapToSpeakButton}
+            disabled={orbState === 'understanding'}
+            aria-label={orbState === 'listening' ? 'Finish speaking' : 'Tap to Speak'}
+            aria-pressed={orbState === 'listening'}
+            className={`pointer-events-auto absolute inline-flex items-center gap-2 rounded-full backdrop-blur-xl transition-all duration-300 select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 disabled:opacity-45 disabled:cursor-wait ${
+              isOrbDocked
+                ? 'right-2 bottom-4 px-3 py-2 text-[12px] sm:right-auto sm:left-[calc(50%+74px)] sm:bottom-[36px] sm:px-4 sm:py-2.5 sm:text-[13px]'
+                : 'right-2 top-[calc(50%+138px)] px-3.5 py-2 text-[12.5px] sm:right-auto sm:left-[calc(50%+136px)] sm:top-[calc(50%+24px)] sm:-translate-y-1/2 sm:px-4 sm:py-2.5 sm:text-[13.5px]'
+            } ${
+              orbState === 'listening'
+                ? 'bg-[#2F6BFF]/22 hover:bg-[#2F6BFF]/30 text-white border border-[#2F6BFF]/60 shadow-[0_0_26px_rgba(47,107,255,0.34),inset_0_1px_0_rgba(255,255,255,0.3)]'
+                : 'bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/[0.16] shadow-[0_10px_32px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.22)]'
+            }`}
+          >
+            {orbState === 'listening' ? (
+              <span className="w-2 h-2 rounded-full bg-[#2F6BFF] animate-pulse shrink-0" />
+            ) : (
+              <Mic className="w-4 h-4 text-[#87CEFA] shrink-0" />
+            )}
+            <span className="font-medium tracking-[-0.01em] whitespace-nowrap">
+              {orbState === 'listening' ? 'Finish Speaking' : 'Tap to Speak'}
+            </span>
+          </button>
         </div>
       </div>
 
-      {/* Inline Error Message */}
-      {errorMessage && (
+      {/* Inline Error Message (Command Mode or ElevenLabs Agent) */}
+      {(agentError || errorMessage) && (
         <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#0a0a0a] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
-          <span>{errorMessage}</span>
+          <span>{agentError || errorMessage}</span>
           <button
             type="button"
-            onClick={() => setErrorMessage(null)}
+            onClick={() => {
+              setAgentError(null);
+              setErrorMessage(null);
+            }}
             className="text-[#b4b4b4] hover:text-white cursor-pointer"
             aria-label="Dismiss error"
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Docked Controls While ElevenLabs Agent Session is Active */}
+      {isAgentActive && orbState !== 'listening' && (
+        <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
+          <div className="w-44 h-[2px] bg-[#1f1f1f] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
+              style={{ width: `${Math.max(8, Math.round(agentAudioLevel * 100))}%` }}
+            />
+          </div>
+          <div className="flex items-center gap-3">
+            {isAgentConnected && (
+              <button
+                type="button"
+                onClick={() => conversation.setMuted(!conversation.isMuted)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.16] bg-white/[0.06] backdrop-blur-xl px-4 py-2 text-[13px] text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
+              >
+                {conversation.isMuted ? (
+                  <>
+                    <MicOff className="w-3.5 h-3.5 text-amber-300" />
+                    Unmute Mic
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-3.5 h-3.5 text-[#87CEFA]" />
+                    Mute Mic
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleStopAgentSession}
+              className="inline-flex items-center gap-1.5 rounded-full border border-red-500/40 bg-red-500/15 backdrop-blur-xl px-4 py-2 text-[13px] text-red-200 hover:bg-red-500/25 transition-colors cursor-pointer"
+            >
+              <PhoneOff className="w-3.5 h-3.5" />
+              {isAgentConnecting ? 'Cancel' : 'End Conversation'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1757,7 +2164,7 @@ export function HomeAssistant({
           >
             <button
               type="button"
-              onClick={() => void startListening()}
+              onClick={handleTapToSpeakButton}
               disabled={orbState === 'understanding'}
               aria-label="Start voice input"
               className="w-9 h-9 rounded-xl flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#141414] transition-colors cursor-pointer shrink-0"
@@ -1778,6 +2185,11 @@ export function HomeAssistant({
               onSend={() => {
                 const cleaned = typedInput.trim();
                 if (!cleaned || orbState === 'understanding') return;
+                if (isAgentActive) {
+                  handleStopAgentSession();
+                }
+                setAgentPanelOpen(false);
+                setAgentError(null);
                 void submitToAssistant({ text: cleaned, source: 'text' });
               }}
               padColor="#f5f5f5"
@@ -1846,5 +2258,13 @@ export function HomeAssistant({
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+export function HomeAssistant(props: HomeAssistantProps) {
+  return (
+    <ConversationProvider>
+      <HomeAssistantStage {...props} />
+    </ConversationProvider>
   );
 }

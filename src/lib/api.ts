@@ -15,29 +15,66 @@ import type {
   ThoughtRecord,
   UserProfile,
   WhatsAppStatusInfo,
+  ElevenLabsStatusInfo,
+  ElevenLabsSessionInfo,
 } from '../types';
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(url: string, init?: RequestInit, retryOnHtml = true): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
+    ...init,
     headers: {
+      Accept: 'application/json',
       'Content-Type': 'application/json',
       ...(init?.headers || {}),
     },
-    ...init,
   });
+
+  const contentType = res.headers.get('content-type') || '';
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html');
+
+  if (looksLikeHtml && retryOnHtml) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    return requestJson<T>(url, init, false);
+  }
+
+  let parsed: unknown = null;
+  if (trimmed && !looksLikeHtml) {
+    try {
+      parsed = JSON.parse(trimmed) as unknown;
+    } catch {
+      parsed = null;
+    }
+  }
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
-    try {
-      const errBody = (await res.json()) as { error?: string };
-      if (errBody.error) message = errBody.error;
-    } catch {
-      // ignore
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'error' in parsed &&
+      typeof (parsed as { error?: unknown }).error === 'string'
+    ) {
+      message = (parsed as { error: string }).error;
+    } else if (looksLikeHtml) {
+      message = `API endpoint ${url} returned HTML (HTTP ${res.status}). The backend server may still be restarting — please wait a moment and reload.`;
     }
     throw new Error(message);
   }
 
-  return (await res.json()) as T;
+  if (looksLikeHtml || parsed === null) {
+    throw new Error(
+      `API endpoint ${url} returned ${looksLikeHtml ? 'an HTML page' : 'non-JSON content'} (HTTP ${res.status}${contentType ? `, ${contentType}` : ''}). Please wait a moment for the server to finish restarting and reload.`
+    );
+  }
+
+  return parsed as T;
 }
 
 export const api = {
@@ -289,4 +326,10 @@ export const api = {
     }),
 
   getWhatsAppStatus: () => requestJson<WhatsAppStatusInfo>('/api/whatsapp/status'),
+
+  getElevenLabsStatus: () => requestJson<ElevenLabsStatusInfo>('/api/elevenlabs/status'),
+  createElevenLabsSession: () =>
+    requestJson<ElevenLabsSessionInfo>('/api/elevenlabs/session', {
+      method: 'POST',
+    }),
 };

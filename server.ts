@@ -48,6 +48,11 @@ import {
   verifyWebhookChallenge,
   verifyWebhookSignature,
 } from './server/whatsapp.ts';
+import {
+  ElevenLabsConfigError,
+  createElevenLabsSignedSession,
+  getElevenLabsStatus,
+} from './server/elevenlabs.ts';
 import type { ActionTargetSection, AppLanguage } from './src/types.ts';
 
 interface RequestWithRawBody extends Request {
@@ -77,6 +82,11 @@ async function startServer(): Promise<void> {
       },
     })
   );
+
+  app.use('/api', (_req: Request, res: Response, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
 
   // --- Profile & Language ---
   app.get('/api/profile', (_req: Request, res: Response) => {
@@ -179,7 +189,7 @@ async function startServer(): Promise<void> {
       const message = err instanceof Error ? err.message : 'Unable to process request.';
       const isUnavailable =
         /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit/i.test(message);
-      res.status(isUnavailable ? 503 : 500).json({ error: message });
+      res.status(isUnavailable ? 424 : 500).json({ error: message });
     }
   });
 
@@ -250,7 +260,7 @@ async function startServer(): Promise<void> {
       const message = err instanceof Error ? err.message : 'Unable to update message.';
       const isUnavailable =
         /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit/i.test(message);
-      res.status(isUnavailable ? 503 : 500).json({ error: message });
+      res.status(isUnavailable ? 424 : 500).json({ error: message });
     }
   });
 
@@ -298,7 +308,7 @@ async function startServer(): Promise<void> {
       const message = err instanceof Error ? err.message : 'Unable to transcribe audio.';
       const isUnavailable =
         /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|429|rate limit/i.test(message);
-      res.status(isUnavailable ? 503 : 500).json({ error: message });
+      res.status(isUnavailable ? 424 : 500).json({ error: message });
     }
   });
 
@@ -797,6 +807,42 @@ async function startServer(): Promise<void> {
     }
     await handleIncomingWhatsAppPayload(req.body);
     res.status(200).json({ status: 'received' });
+  });
+
+  // --- ElevenLabs Conversational AI ---
+  app.get('/api/elevenlabs/status', (_req: Request, res: Response) => {
+    res.json(getElevenLabsStatus());
+  });
+
+  app.post('/api/elevenlabs/session', async (_req: Request, res: Response) => {
+    try {
+      const session = await createElevenLabsSignedSession();
+      res.json(session);
+    } catch (err: unknown) {
+      if (err instanceof ElevenLabsConfigError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          missingFields: err.missingFields,
+        });
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'Unable to start ElevenLabs session.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    res.status(status).json({ error: message });
   });
 
   // --- Vite Dev Middleware / Production Static Serving ---

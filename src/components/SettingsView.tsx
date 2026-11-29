@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Check, Globe, MessageSquare, User } from 'lucide-react';
+import { AudioLines, Bell, Check, Globe, MessageSquare, User } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   APP_LANGUAGES,
   type AppLanguage,
+  type ElevenLabsStatusInfo,
   type NotificationStatusInfo,
   type UserProfile,
   type WhatsAppStatusInfo,
@@ -53,6 +54,7 @@ export function SettingsView({
 
   const [notifStatus, setNotifStatus] = useState<NotificationStatusInfo | null>(null);
   const [waStatus, setWaStatus] = useState<WhatsAppStatusInfo | null>(null);
+  const [elevenLabsStatus, setElevenLabsStatus] = useState<ElevenLabsStatusInfo | null>(null);
 
   useEffect(() => {
     setName(profile?.name || '');
@@ -64,6 +66,7 @@ export function SettingsView({
   useEffect(() => {
     void api.getNotificationStatus().then(setNotifStatus).catch(() => {});
     void api.getWhatsAppStatus().then(setWaStatus).catch(() => {});
+    void api.getElevenLabsStatus().then(setElevenLabsStatus).catch(() => {});
   }, [pushSubscribed]);
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
@@ -286,6 +289,47 @@ export function SettingsView({
             </div>
           </div>
         )}
+      </div>
+
+      {/* ElevenLabs Conversational AI Status */}
+      <div className="bg-[#303030] border border-[#383838] rounded-2xl p-6 space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
+            <AudioLines className="w-4 h-4 text-[#2F6BFF]" />
+            ElevenLabs Conversational AI
+          </div>
+          <span
+            className={`text-[12.5px] ${
+              elevenLabsStatus?.configured ? 'text-emerald-400' : 'text-[#b4b4b4]'
+            }`}
+          >
+            {elevenLabsStatus?.configured ? 'Ready' : 'Needs Configuration'}
+          </span>
+        </div>
+
+        <div className="text-[13.5px] text-[#b4b4b4] space-y-2">
+          <div>
+            Active Voice ID:{' '}
+            <code className="text-white bg-[#212121] px-2 py-0.5 rounded border border-[#383838]">
+              {elevenLabsStatus?.voiceId || 'P1bg08DkjqiVEzOn76yG'}
+            </code>
+          </div>
+          <div>
+            Backend Session Endpoint:{' '}
+            <code className="text-white bg-[#212121] px-2 py-0.5 rounded border border-[#383838]">
+              /api/elevenlabs/session
+            </code>
+          </div>
+          {elevenLabsStatus && !elevenLabsStatus.configured && (
+            <div>
+              Missing server environment variables:{' '}
+              <span className="text-white">{elevenLabsStatus.missingFields.join(', ')}</span>
+            </div>
+          )}
+          <p className="text-[13px] text-[#b4b4b4]">
+            Powers the left &ldquo;Speak with Agent&rdquo; two-way voice conversation mode using short-lived backend-signed WebSocket sessions. Your API key stays exclusively on the server.
+          </p>
+        </div>
       </div>
     </div>
   );

@@ -70,7 +70,8 @@ export function Sidebar({
     id: WorkspaceSection,
     label: string,
     Icon: React.ComponentType<{ className?: string }>,
-    isCompact: boolean
+    isCompact: boolean,
+    neutralActive = false
   ) => {
     const isActive = activeSection === id;
     return (
@@ -83,21 +84,29 @@ export function Sidebar({
           isCompact ? 'justify-center h-10 px-0' : 'px-3 py-2'
         } ${
           isActive
-            ? 'bg-[#121212] text-white'
-            : 'text-[#b4b4b4] hover:text-white hover:bg-[#0d0d0d]'
+            ? neutralActive
+              ? 'bg-[#121212] text-white border border-[#1f1f1f]'
+              : 'bg-[#121212] text-white'
+            : neutralActive
+              ? 'text-[#b4b4b4] hover:text-white hover:bg-[#0d0d0d] border border-transparent'
+              : 'text-[#b4b4b4] hover:text-white hover:bg-[#0d0d0d]'
         }`}
       >
         <div className="relative shrink-0">
           <Icon
             className={`w-[17px] h-[17px] stroke-[1.65] transition-colors ${
-              isActive ? 'text-[#2F6BFF]' : 'text-current group-hover:text-white'
+              isActive
+                ? neutralActive
+                  ? 'text-white'
+                  : 'text-[#2F6BFF]'
+                : 'text-current group-hover:text-white'
             }`}
           />
         </div>
         {!isCompact && (
           <span className="flex-1 text-left text-[13.5px] font-medium truncate">{label}</span>
         )}
-        {isActive && (
+        {isActive && !neutralActive && (
           <span
             aria-hidden="true"
             className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-[#2F6BFF]"
@@ -124,17 +133,17 @@ export function Sidebar({
           isCompact ? 'is-collapsed' : ''
         } ${mobileOpen ? 'is-open' : ''}`}
       >
-        {/* Frozen Header: SuniO Logo + Morphing Toggle */}
+        {/* Frozen Header: Sunio Logo + Morphing Toggle */}
         <div
-          className={`shrink-0 flex items-center h-12 pb-3 mb-3 border-b border-[#1f1f1f] ${
-            isCompact ? 'justify-center px-0' : 'justify-between px-1'
+          className={`shrink-0 flex items-center min-h-12 pb-3 mb-3 border-b border-[#1f1f1f] ${
+            isCompact ? 'justify-center px-0' : 'justify-between pl-2.5 pr-1'
           }`}
         >
           <button
             type="button"
             onClick={() => handleNavClick('home')}
-            className="cursor-pointer focus:outline-none"
-            aria-label="SuniO Home"
+            className="cursor-pointer focus:outline-none flex items-center"
+            aria-label="Sunio Home"
           >
             <SunioLogo compact={isCompact} />
           </button>
@@ -165,11 +174,17 @@ export function Sidebar({
               isCompact ? 'justify-center h-10 px-0' : 'px-3 py-2.5'
             } ${
               activeSection === 'conversation' && activeConversationId === null
-                ? 'border-[#2F6BFF]/70 bg-[#2F6BFF]/15 text-white'
-                : 'border-[#1f1f1f] bg-[#0a0a0a] hover:border-[#2F6BFF]/60 hover:bg-[#141414] text-white'
+                ? 'border-[#1f1f1f] bg-[#121212] text-white'
+                : 'border-[#1f1f1f] bg-[#0a0a0a] hover:border-[#2a2a2a] hover:bg-[#141414] text-white'
             }`}
           >
-            <MessageSquarePlus className="w-4 h-4 text-[#2F6BFF] shrink-0 stroke-[1.75]" />
+            <MessageSquarePlus
+              className={`w-4 h-4 shrink-0 stroke-[1.75] ${
+                activeSection === 'conversation' && activeConversationId === null
+                  ? 'text-white'
+                  : 'text-[#b4b4b4]'
+              }`}
+            />
             {!isCompact && (
               <span className="text-[13.5px] font-medium text-white truncate">
                 New Conversation
@@ -177,7 +192,7 @@ export function Sidebar({
             )}
           </button>
 
-          {renderNavButton('home', 'Home', Home, isCompact)}
+          {renderNavButton('home', 'Home', Home, isCompact, true)}
         </div>
 
         {/* Scrollable Middle Area: Workspace Options + Visible Recent Conversations Panel */}

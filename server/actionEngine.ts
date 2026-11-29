@@ -479,6 +479,40 @@ function executeOperationsInTx(params: {
         const canonicalItem =
           op.canonicalItem ??
           (op.item.trim() === 'Unspecified' ? '' : op.item.trim().toLowerCase());
+        const recentCutoff = new Date(nowDate.getTime() - 15000).toISOString();
+        const duplicateExpense = db
+          .prepare(
+            `SELECT id, item, amount, currency, category, date FROM expenses
+             WHERE message_id != ?
+               AND LOWER(TRIM(item)) = LOWER(TRIM(?))
+               AND ABS(amount - ?) < 0.01
+               AND date = ?
+               AND created_at >= ?
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(params.assistantMessageId, op.item.trim(), Number(op.amount), date, recentCutoff) as
+          | { id: number; item: string; amount: number; currency: string; category: string; date: string }
+          | undefined;
+
+        if (duplicateExpense) {
+          checkAndRecordIdempotency(idx, 'expenses', duplicateExpense.id);
+          executed.push({
+            id: `act-${params.assistantMessageId}-${idx}`,
+            actionType: 'expense_add',
+            targetSection: 'expenses',
+            recordId: duplicateExpense.id,
+            summary: `${duplicateExpense.item} (${duplicateExpense.currency} ${Number(duplicateExpense.amount).toFixed(2)})`,
+            editableFields: {
+              item: duplicateExpense.item,
+              amount: Number(duplicateExpense.amount),
+              currency: duplicateExpense.currency,
+              category: duplicateExpense.category,
+              date: duplicateExpense.date,
+            },
+          });
+          continue;
+        }
+
         const info = db
           .prepare(
             `INSERT INTO expenses (conversation_id, message_id, item, canonical_item, amount, amount_paise, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
@@ -617,6 +651,7 @@ function executeOperationsInTx(params: {
           .get(cleanTitle, dueIso) as { id: number; title: string; due_at: string } | undefined;
 
         if (duplicate) {
+          checkAndRecordIdempotency(idx, 'reminders', duplicate.id);
           executed.push({
             id: `act-${params.assistantMessageId}-${idx}`,
             actionType: 'reminder_add',
@@ -646,6 +681,7 @@ function executeOperationsInTx(params: {
               now
             );
           const recordId = Number(info.lastInsertRowid);
+          checkAndRecordIdempotency(idx, 'reminders', recordId);
           scheduledReminders.push({ id: recordId, dueAt: dueIso });
           const summary = cleanTitle;
           db.prepare(
@@ -752,6 +788,42 @@ function executeOperationsInTx(params: {
           : null;
         const category = op.category?.trim() || 'Groceries';
         const canonicalItem = op.canonicalItem || op.item.trim().toLowerCase();
+        const existingGrocery = db
+          .prepare(
+            `SELECT id, item, quantity, needed_date, category FROM groceries
+             WHERE completed = 0 AND LOWER(TRIM(item)) = LOWER(TRIM(?))
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(op.item.trim()) as
+          | { id: number; item: string; quantity: string; needed_date: string | null; category: string }
+          | undefined;
+
+        if (existingGrocery) {
+          const nextQty = qty || existingGrocery.quantity;
+          const nextNeeded = neededDate || existingGrocery.needed_date;
+          if (nextQty !== existingGrocery.quantity || nextNeeded !== existingGrocery.needed_date) {
+            db.prepare(
+              `UPDATE groceries SET quantity = ?, needed_date = ?, updated_at = ? WHERE id = ?`
+            ).run(nextQty, nextNeeded, now, existingGrocery.id);
+          }
+          checkAndRecordIdempotency(idx, 'grocery', existingGrocery.id);
+          const summary = nextQty ? `${existingGrocery.item} (${nextQty})` : existingGrocery.item;
+          executed.push({
+            id: `act-${params.assistantMessageId}-${idx}`,
+            actionType: 'grocery_add',
+            targetSection: 'grocery',
+            recordId: existingGrocery.id,
+            summary,
+            editableFields: {
+              item: existingGrocery.item,
+              quantity: nextQty,
+              needed_date: nextNeeded || undefined,
+              category: existingGrocery.category || category,
+            },
+          });
+          continue;
+        }
+
         const info = db
           .prepare(
             `INSERT INTO groceries (conversation_id, message_id, item, canonical_item, quantity, quantity_value, unit, needed_date, category, completed, created_at, updated_at)
@@ -877,6 +949,39 @@ function executeOperationsInTx(params: {
         const currency = (op.currency || params.defaultCurrency || 'INR').toUpperCase();
         const date = op.date?.trim() || today;
         const amountPaise = op.amountPaise ?? Math.round(Number(op.amount) * 100);
+        const recentCutoff = new Date(nowDate.getTime() - 15000).toISOString();
+        const duplicateLent = db
+          .prepare(
+            `SELECT id, person, amount, currency, date FROM money_lent
+             WHERE message_id != ?
+               AND LOWER(TRIM(person)) = LOWER(TRIM(?))
+               AND ABS(amount - ?) < 0.01
+               AND date = ?
+               AND created_at >= ?
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(params.assistantMessageId, op.person.trim(), Number(op.amount), date, recentCutoff) as
+          | { id: number; person: string; amount: number; currency: string; date: string }
+          | undefined;
+
+        if (duplicateLent) {
+          checkAndRecordIdempotency(idx, 'money_lent', duplicateLent.id);
+          executed.push({
+            id: `act-${params.assistantMessageId}-${idx}`,
+            actionType: 'money_lent_add',
+            targetSection: 'money_lent',
+            recordId: duplicateLent.id,
+            summary: `${duplicateLent.person} (${duplicateLent.currency} ${Number(duplicateLent.amount).toFixed(2)})`,
+            editableFields: {
+              person: duplicateLent.person,
+              amount: Number(duplicateLent.amount),
+              currency: duplicateLent.currency,
+              date: duplicateLent.date,
+            },
+          });
+          continue;
+        }
+
         const info = db
           .prepare(
             `INSERT INTO money_lent (conversation_id, message_id, person, amount, amount_paise, currency, date, status, note, created_at, updated_at)
@@ -1011,14 +1116,45 @@ function executeOperationsInTx(params: {
         }
       } else if (op.type === 'thought_add' && op.content) {
         const topic = op.topic?.trim() || 'General';
+        const cleanContent = op.content.trim();
+        const recentCutoff = new Date(nowDate.getTime() - 15000).toISOString();
+        const duplicateThought = db
+          .prepare(
+            `SELECT id, content, topic FROM thoughts
+             WHERE message_id != ?
+               AND LOWER(TRIM(content)) = LOWER(TRIM(?))
+               AND created_at >= ?
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(params.assistantMessageId, cleanContent, recentCutoff) as
+          | { id: number; content: string; topic: string }
+          | undefined;
+
+        if (duplicateThought) {
+          checkAndRecordIdempotency(idx, 'thoughts', duplicateThought.id);
+          executed.push({
+            id: `act-${params.assistantMessageId}-${idx}`,
+            actionType: 'thought_add',
+            targetSection: 'thoughts',
+            recordId: duplicateThought.id,
+            summary: duplicateThought.content,
+            editableFields: {
+              content: duplicateThought.content,
+              topic: duplicateThought.topic,
+            },
+          });
+          continue;
+        }
+
         const info = db
           .prepare(
             `INSERT INTO thoughts (conversation_id, message_id, content, topic, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)`
           )
-          .run(params.conversationId, params.assistantMessageId, op.content.trim(), topic, now, now);
+          .run(params.conversationId, params.assistantMessageId, cleanContent, topic, now, now);
         const recordId = Number(info.lastInsertRowid);
-        const summary = op.content.trim();
+        checkAndRecordIdempotency(idx, 'thoughts', recordId);
+        const summary = cleanContent;
         db.prepare(
           `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
            VALUES (?, 'thought_add', 'thoughts', ?, ?, ?)`
@@ -1031,7 +1167,7 @@ function executeOperationsInTx(params: {
           recordId,
           summary,
           editableFields: {
-            content: op.content.trim(),
+            content: cleanContent,
             topic,
           },
         });
@@ -2054,42 +2190,80 @@ export async function processAssistantCommand(params: {
     const workspaceSnapshot = buildWorkspaceSnapshot(defaultCurrency);
     modelUsed = getConfiguredIntentModel();
 
-    const geminiResult = await understandConversationWithGemini({
-      text: effectiveText,
-      audioBase64: passAudioToParser ? params.audioBase64 : undefined,
-      audioMimeType: passAudioToParser ? params.audioMimeType : undefined,
-      source: params.source,
-      conversationId,
-      language: activeLanguage,
-      currency: defaultCurrency,
-      recentContext,
-      workspaceSnapshot,
-      knowledgeContext,
-      timezone: activeTimezone,
-      timezoneOffsetMinutes: activeOffsetMin,
-    });
-    intentParsingMs = geminiResult.intentParsingMs;
-    modelUsed = geminiResult.modelUsed;
-    parsed = {
-      transcript: geminiResult.transcript,
-      reasoning: geminiResult.reasoning,
-      needsClarification: geminiResult.needsClarification,
-      clarificationQuestion: geminiResult.clarificationQuestion,
-      replyText: geminiResult.replyText,
-      conversationTitle: geminiResult.conversationTitle,
-      operations: geminiResult.operations,
-      v2Output: geminiResult.v2Output,
-      structuredActions: geminiResult.structuredActions,
-      modelUsed: geminiResult.modelUsed,
-      intentParsingMs: geminiResult.intentParsingMs,
-    };
+    try {
+      const geminiResult = await understandConversationWithGemini({
+        text: effectiveText,
+        audioBase64: passAudioToParser ? params.audioBase64 : undefined,
+        audioMimeType: passAudioToParser ? params.audioMimeType : undefined,
+        source: params.source,
+        conversationId,
+        language: activeLanguage,
+        currency: defaultCurrency,
+        recentContext,
+        workspaceSnapshot,
+        knowledgeContext,
+        timezone: activeTimezone,
+        timezoneOffsetMinutes: activeOffsetMin,
+      });
+      intentParsingMs = geminiResult.intentParsingMs;
+      modelUsed = geminiResult.modelUsed;
+      parsed = {
+        transcript: geminiResult.transcript,
+        reasoning: geminiResult.reasoning,
+        needsClarification: geminiResult.needsClarification,
+        clarificationQuestion: geminiResult.clarificationQuestion,
+        replyText: geminiResult.replyText,
+        conversationTitle: geminiResult.conversationTitle,
+        operations: geminiResult.operations,
+        v2Output: geminiResult.v2Output,
+        structuredActions: geminiResult.structuredActions,
+        modelUsed: geminiResult.modelUsed,
+        intentParsingMs: geminiResult.intentParsingMs,
+      };
 
-    processSteps.push({
-      content:
-        parsed.reasoning ||
-        `Understood ${parsed.v2Output.actions.length} structured action(s)`,
-      status: 'completed',
-    });
+      processSteps.push({
+        content:
+          parsed.reasoning ||
+          `Understood ${parsed.v2Output.actions.length} structured action(s)`,
+        status: 'completed',
+      });
+    } catch (geminiErr: unknown) {
+      const msg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+      const isTransient = /\b(?:503|429|502|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|retry shortly/i.test(
+        msg
+      );
+      if (isTransient && fastDeterministicMatch) {
+        console.warn('[Gemini Transient Fallback] Using deterministic parser due to:', msg);
+        intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+        modelUsed = 'deterministic-fallback';
+        processSteps.push({
+          content: `Segmented ${fastDeterministicMatch.v2Output.actions.length} action(s) (${fastDeterministicMatch.ruleLabel})`,
+          status: 'completed',
+        });
+        parsed = {
+          transcript: fastDeterministicMatch.transcript,
+          reasoning: fastDeterministicMatch.reasoning,
+          needsClarification: fastDeterministicMatch.needsClarification,
+          clarificationQuestion: fastDeterministicMatch.clarificationQuestion,
+          replyText:
+            accumulatedCalcOverride?.equation || fastDeterministicMatch.replyText,
+          conversationTitle: fastDeterministicMatch.conversationTitle,
+          operations: fastDeterministicMatch.operations,
+          v2Output: fastDeterministicMatch.v2Output,
+        };
+      } else if (isTransient && offlineFallbackMatch) {
+        console.warn('[Gemini Transient Fallback] Using offline KB fallback due to:', msg);
+        intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+        modelUsed = 'offline-kb-fallback';
+        processSteps.push({
+          content: `Matched offline rule (${offlineFallbackMatch.ruleLabel})`,
+          status: 'completed',
+        });
+        parsed = offlineFallbackMatch.parsed;
+      } else {
+        throw geminiErr;
+      }
+    }
   } else if (fastDeterministicMatch) {
     intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
     processSteps.push({

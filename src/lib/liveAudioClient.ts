@@ -4,6 +4,34 @@ import type {
   LiveTalkStatus,
 } from '../types';
 
+export function downsampleFloat32To16k(
+  input: Float32Array,
+  inputSampleRate: number
+): Float32Array {
+  const targetRate = 16000;
+  if (!inputSampleRate || inputSampleRate === targetRate || inputSampleRate < targetRate) {
+    return input;
+  }
+  const ratio = inputSampleRate / targetRate;
+  const newLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.min(input.length, Math.round((offsetResult + 1) * ratio));
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+      accum += input[i];
+      count++;
+    }
+    result[offsetResult] = count > 0 ? accum / count : 0;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
 export function encodePcm16ToBase64(float32: Float32Array): string {
   const int16 = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i++) {
@@ -106,8 +134,16 @@ export class LiveTalkSessionClient {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-    this.inputCtx = new AudioCtx({ sampleRate: 16000 });
-    this.outputCtx = new AudioCtx({ sampleRate: 24000 });
+    try {
+      this.inputCtx = new AudioCtx({ sampleRate: 16000 });
+    } catch {
+      this.inputCtx = new AudioCtx();
+    }
+    try {
+      this.outputCtx = new AudioCtx({ sampleRate: 24000 });
+    } catch {
+      this.outputCtx = new AudioCtx();
+    }
     this.gainNode = this.outputCtx.createGain();
     this.gainNode.gain.value = this.voiceMuted ? 0 : 1;
     this.gainNode.connect(this.outputCtx.destination);
@@ -222,7 +258,8 @@ export class LiveTalkSessionClient {
         this.stopAllPlayback();
       }
 
-      const base64Pcm = encodePcm16ToBase64(input);
+      const pcm16k = downsampleFloat32To16k(input, this.inputCtx?.sampleRate || 16000);
+      const base64Pcm = encodePcm16ToBase64(pcm16k);
       this.ws.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
     };
 
@@ -454,7 +491,14 @@ export class LiveTranscribeFallbackClient {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
 
-      this.ctx = new AudioCtx({ sampleRate: 16000 });
+      try {
+        this.ctx = new AudioCtx({ sampleRate: 16000 });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
       this.sourceNode = this.ctx.createMediaStreamSource(opts.stream);
       this.processor = this.ctx.createScriptProcessor(4096, 1, 1);
       const silentGain = this.ctx.createGain();
@@ -463,7 +507,8 @@ export class LiveTranscribeFallbackClient {
       this.processor.onaudioprocess = (e) => {
         if (this.disposed || ws.readyState !== WebSocket.OPEN) return;
         const input = e.inputBuffer.getChannelData(0);
-        ws.send(JSON.stringify({ type: 'audio', data: encodePcm16ToBase64(input) }));
+        const pcm16k = downsampleFloat32To16k(input, this.ctx?.sampleRate || 16000);
+        ws.send(JSON.stringify({ type: 'audio', data: encodePcm16ToBase64(pcm16k) }));
       };
 
       this.sourceNode.connect(this.processor);

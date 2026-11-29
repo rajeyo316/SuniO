@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from './lib/api';
+import Aurora from './components/Aurora';
 import { ExpensesView } from './components/ExpensesView';
 import { GroceryView } from './components/GroceryView';
 import { HelloLoader } from './components/HelloLoader';
@@ -370,9 +371,10 @@ export default function App() {
         <button
           type="button"
           onClick={() => handleSelectSection('home')}
-          className="cursor-pointer"
+          className="cursor-pointer flex items-center"
+          aria-label="Sunio Home"
         >
-          <SunioLogo />
+          <SunioLogo compact />
         </button>
         <MorphSidebarToggle
           collapsed={!mobileMenuOpen}
@@ -505,6 +507,31 @@ export default function App() {
             pushSubscribed={pushSubscribed}
             onEnableWebPush={enableWebPush}
           />
+        )}
+
+        {activeSection !== 'settings' && (
+          <div
+            aria-hidden="true"
+            className={`aurora-workspace-layer ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}
+          >
+            <Aurora
+              colorStops={['#1e40af', '#296cff', '#5A4CF5', '#38bdf8']}
+              amplitude={0.85}
+              blend={0.55}
+              height={0.48}
+              speed={0.7}
+              glow={0.55}
+              scale={1.05}
+              brightness={0.9}
+              layers={2}
+              direction="top"
+              opacity={0.45}
+              mouseInteraction
+              intro
+              lightMode={false}
+              dpr={1.25}
+            />
+          </div>
         )}
       </main>
     </div>

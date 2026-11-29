@@ -258,6 +258,27 @@ export interface WhatsAppStatusInfo {
   }>;
 }
 
+export interface ElevenLabsStatusInfo {
+  configured: boolean;
+  apiKeyConfigured: boolean;
+  agentIdConfigured: boolean;
+  voiceId: string;
+  missingFields: string[];
+}
+
+export interface ElevenLabsSessionInfo {
+  signedUrl: string;
+  voiceId: string;
+  expiresInSeconds: number;
+}
+
+export interface ElevenLabsMessageItem {
+  id: string;
+  role: 'user' | 'agent';
+  text: string;
+  createdAt: string;
+}
+
 export interface ProcessCommandResponse {
   conversationId: number;
   userMessageId: number;

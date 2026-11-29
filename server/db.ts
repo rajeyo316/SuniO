@@ -21,24 +21,53 @@ import fs from 'fs';
 
 const defaultSunioDb = path.resolve(process.cwd(), 'sunio.db');
 const oldAreyoDb = path.resolve(process.cwd(), 'areyo.db');
-const resolvedDbPath = process.env.SUNIO_DB_PATH?.trim() || process.env.AREYO_DB_PATH?.trim() || defaultSunioDb;
+const configuredDbPath = process.env.SUNIO_DB_PATH?.trim() || process.env.AREYO_DB_PATH?.trim();
+const resolvedDbPath = configuredDbPath
+  ? path.resolve(process.cwd(), configuredDbPath)
+  : defaultSunioDb;
 
-if (!process.env.SUNIO_DB_PATH && !process.env.AREYO_DB_PATH) {
-  if (!fs.existsSync(defaultSunioDb) && fs.existsSync(oldAreyoDb)) {
-    try {
-      fs.copyFileSync(oldAreyoDb, defaultSunioDb);
-      if (fs.existsSync(oldAreyoDb + '-shm')) fs.copyFileSync(oldAreyoDb + '-shm', defaultSunioDb + '-shm');
-      if (fs.existsSync(oldAreyoDb + '-wal')) fs.copyFileSync(oldAreyoDb + '-wal', defaultSunioDb + '-wal');
-      console.log('[SuniO DB] Migrated legacy areyo.db to sunio.db safely.');
-    } catch (e) {
-      console.warn('[SuniO DB] Legacy DB migration notice:', e);
+function ensureDbDirectoryAndSeed(targetPath: string): void {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  if (!fs.existsSync(targetPath)) {
+    const seedSource =
+      targetPath !== defaultSunioDb && fs.existsSync(defaultSunioDb)
+        ? defaultSunioDb
+        : fs.existsSync(oldAreyoDb)
+          ? oldAreyoDb
+          : null;
+    if (seedSource) {
+      try {
+        fs.copyFileSync(seedSource, targetPath);
+        if (fs.existsSync(seedSource + '-shm')) fs.copyFileSync(seedSource + '-shm', targetPath + '-shm');
+        if (fs.existsSync(seedSource + '-wal')) fs.copyFileSync(seedSource + '-wal', targetPath + '-wal');
+        console.log(`[SuniO DB] Initialized ${targetPath} from ${path.basename(seedSource)}.`);
+      } catch (e) {
+        console.warn('[SuniO DB] DB seed copy notice:', e);
+      }
     }
   }
 }
 
-const DB_PATH = resolvedDbPath;
+function openDatabaseSafely(targetPath: string): Database.Database {
+  try {
+    ensureDbDirectoryAndSeed(targetPath);
+    return new Database(targetPath);
+  } catch (err) {
+    console.warn(`[SuniO DB] Failed to open DB at ${targetPath}, falling back to default:`, err);
+    try {
+      ensureDbDirectoryAndSeed(defaultSunioDb);
+      return new Database(defaultSunioDb);
+    } catch (fallbackErr) {
+      console.warn('[SuniO DB] Falling back to in-memory SQLite DB:', fallbackErr);
+      return new Database(':memory:');
+    }
+  }
+}
 
-export const db = new Database(DB_PATH);
+export const db = openDatabaseSafely(resolvedDbPath);
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 

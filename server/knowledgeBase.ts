@@ -5,27 +5,58 @@ import type { AppLanguage } from '../src/types.ts';
 
 const defaultSunioKb = path.resolve(process.cwd(), 'sunio_intent_knowledge_v2.db');
 const oldAreyoKb = path.resolve(process.cwd(), 'areyo_intent_knowledge_v2.db');
-const resolvedKbPath =
+const configuredKbPath =
   process.env.SUNIO_KNOWLEDGE_DB_PATH?.trim() ||
-  process.env.AREYO_KNOWLEDGE_DB_PATH?.trim() ||
-  defaultSunioKb;
+  process.env.AREYO_KNOWLEDGE_DB_PATH?.trim();
+const resolvedKbPath = configuredKbPath
+  ? path.resolve(process.cwd(), configuredKbPath)
+  : defaultSunioKb;
 
-if (!process.env.SUNIO_KNOWLEDGE_DB_PATH && !process.env.AREYO_KNOWLEDGE_DB_PATH) {
-  if (!fs.existsSync(defaultSunioKb) && fs.existsSync(oldAreyoKb)) {
-    try {
-      fs.copyFileSync(oldAreyoKb, defaultSunioKb);
-      if (fs.existsSync(oldAreyoKb + '-shm')) fs.copyFileSync(oldAreyoKb + '-shm', defaultSunioKb + '-shm');
-      if (fs.existsSync(oldAreyoKb + '-wal')) fs.copyFileSync(oldAreyoKb + '-wal', defaultSunioKb + '-wal');
-      console.log('[SuniO KB] Migrated legacy areyo_intent_knowledge_v2.db safely.');
-    } catch (e) {
-      console.warn('[SuniO KB] Legacy KB migration notice:', e);
+function ensureKbDirectoryAndSeed(targetPath: string): void {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  if (!fs.existsSync(targetPath)) {
+    const seedSource =
+      targetPath !== defaultSunioKb && fs.existsSync(defaultSunioKb)
+        ? defaultSunioKb
+        : fs.existsSync(oldAreyoKb)
+          ? oldAreyoKb
+          : null;
+    if (seedSource) {
+      try {
+        fs.copyFileSync(seedSource, targetPath);
+        if (fs.existsSync(seedSource + '-shm')) fs.copyFileSync(seedSource + '-shm', targetPath + '-shm');
+        if (fs.existsSync(seedSource + '-wal')) fs.copyFileSync(seedSource + '-wal', targetPath + '-wal');
+        console.log(`[SuniO KB] Initialized ${targetPath} from ${path.basename(seedSource)}.`);
+      } catch (e) {
+        console.warn('[SuniO KB] KB seed copy notice:', e);
+      }
     }
   }
 }
 
-const KB_PATH = resolvedKbPath;
+function openKnowledgeDatabaseSafely(targetPath: string): { db: Database.Database; path: string } {
+  try {
+    ensureKbDirectoryAndSeed(targetPath);
+    return { db: new Database(targetPath), path: targetPath };
+  } catch (err) {
+    console.warn(`[SuniO KB] Failed to open KB at ${targetPath}, falling back to default:`, err);
+    try {
+      ensureKbDirectoryAndSeed(defaultSunioKb);
+      return { db: new Database(defaultSunioKb), path: defaultSunioKb };
+    } catch (fallbackErr) {
+      console.warn('[SuniO KB] Falling back to in-memory SQLite KB:', fallbackErr);
+      return { db: new Database(':memory:'), path: ':memory:' };
+    }
+  }
+}
 
-export const knowledgeDb = new Database(KB_PATH);
+const openedKb = openKnowledgeDatabaseSafely(resolvedKbPath);
+const KB_PATH = openedKb.path;
+
+export const knowledgeDb = openedKb.db;
 knowledgeDb.pragma('journal_mode = WAL');
 
 let cachedV2SystemPrompt: string | null = null;

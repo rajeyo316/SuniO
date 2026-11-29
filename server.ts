@@ -2,14 +2,17 @@ import 'dotenv/config';
 import http from 'http';
 import express from 'express';
 import type { Request, Response } from 'express';
+import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import {
   db,
+  getBackgroundJob,
   getConversationMessages,
   getProfile,
   initDatabase,
   listActivity,
+  listBackgroundJobs,
   listConversations,
   listExpenses,
   listGroceries,
@@ -19,6 +22,7 @@ import {
   listThoughts,
   markAllInboxEventsRead,
   markInboxEventRead,
+  searchConversations,
   updateMessageFeedback,
   updateProfile,
 } from './server/db.ts';
@@ -37,7 +41,11 @@ import {
   deleteProcessedDocumentsForConversation,
   sanitizeUserFacingText,
 } from './server/documentSecurity.ts';
-import { invalidateWorkspaceContextCache } from './server/conversationIntelligence.ts';
+import {
+  getConfiguredIntentModel,
+  hasConfiguredGeminiApiKey,
+  invalidateWorkspaceContextCache,
+} from './server/conversationIntelligence.ts';
 import { getKnowledgeBaseStats, initKnowledgeBase } from './server/knowledgeBase.ts';
 import {
   clearLearningMemoryForUser,
@@ -72,6 +80,8 @@ import {
   getElevenLabsStatus,
   prewarmElevenLabsSession,
 } from './server/elevenlabs.ts';
+import { enqueueDocumentAnalysisJob, startBackgroundJobWorker } from './server/jobWorker.ts';
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TURN } from './server/documentSecurity.ts';
 import type {
   ActionTargetSection,
   AppLanguage,
@@ -92,10 +102,19 @@ const VALID_LANGUAGES: AppLanguage[] = [
   'Kannada',
 ];
 
+const documentUploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_ATTACHMENT_BYTES,
+    files: MAX_ATTACHMENTS_PER_TURN,
+  },
+});
+
 async function startServer(): Promise<void> {
   initDatabase();
   initKnowledgeBase();
   startReminderScheduler();
+  startBackgroundJobWorker();
   prewarmElevenLabsSession();
 
   const app = express();
@@ -134,8 +153,9 @@ async function startServer(): Promise<void> {
   });
 
   // --- Conversations ---
-  app.get('/api/conversations', (_req: Request, res: Response) => {
-    res.json(listConversations());
+  app.get('/api/conversations', (req: Request, res: Response) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    res.json(query ? searchConversations(query) : listConversations());
   });
 
   app.get('/api/conversations/:id', (req: Request, res: Response) => {
@@ -1230,16 +1250,154 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // --- AI Readiness Status (boolean only; secret remains strictly server-side) ---
+  app.get('/api/ai/status', (_req: Request, res: Response) => {
+    res.json({
+      configured: hasConfiguredGeminiApiKey(),
+      secretName: 'GEMINI_API_KEY',
+      model: getConfiguredIntentModel(),
+    });
+  });
+
+  // --- Durable Background Document & File Jobs ---
+  app.get('/api/uploads/config', (_req: Request, res: Response) => {
+    res.json({
+      maxFileSizeBytes: MAX_ATTACHMENT_BYTES,
+      maxFiles: MAX_ATTACHMENTS_PER_TURN,
+      allowedExtensions: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
+      allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    });
+  });
+
+  app.post('/api/jobs/documents', (req: Request, res: Response) => {
+    const secFetchSite = (req.header('sec-fetch-site') || '').trim().toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      res.status(403).json({ error: 'Cross-site upload requests are not permitted.' });
+      return;
+    }
+
+    documentUploadMiddleware.array('files', MAX_ATTACHMENTS_PER_TURN)(req, res, (uploadErr) => {
+      if (uploadErr) {
+        if (uploadErr instanceof multer.MulterError) {
+          if (uploadErr.code === 'LIMIT_FILE_SIZE') {
+            const limitMb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+            res.status(400).json({ error: `Each uploaded file must be ${limitMb} MB or smaller.` });
+            return;
+          }
+          if (uploadErr.code === 'LIMIT_FILE_COUNT') {
+            res.status(400).json({
+              error: `Please upload up to ${MAX_ATTACHMENTS_PER_TURN} images or PDFs at a time.`,
+            });
+            return;
+          }
+        }
+        const msg = uploadErr instanceof Error ? uploadErr.message : 'File upload failed.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+
+      try {
+        const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
+        if (uploadedFiles.length === 0) {
+          res.status(400).json({ error: 'Please upload at least one PDF or image file.' });
+          return;
+        }
+        if (!hasConfiguredGeminiApiKey()) {
+          res.status(503).json({
+            error:
+              'Document understanding is unavailable because GEMINI_API_KEY is missing in Settings > Secrets.',
+            code: 'GEMINI_API_KEY_MISSING',
+            secretName: 'GEMINI_API_KEY',
+          });
+          return;
+        }
+
+        const body = (req.body || {}) as {
+          text?: string;
+          source?: 'voice' | 'text';
+          conversationId?: string;
+          language?: AppLanguage;
+          timezone?: string;
+          timezoneOffsetMinutes?: string;
+          idempotencyKey?: string;
+        };
+
+        if (body.language && !VALID_LANGUAGES.includes(body.language)) {
+          res.status(400).json({ error: 'Unsupported language.' });
+          return;
+        }
+
+        const convIdParsed =
+          typeof body.conversationId === 'string' && /^\d+$/.test(body.conversationId.trim())
+            ? Number(body.conversationId.trim())
+            : null;
+        const offsetParsed =
+          typeof body.timezoneOffsetMinutes === 'string' && /^-?\d+$/.test(body.timezoneOffsetMinutes.trim())
+            ? Number(body.timezoneOffsetMinutes.trim())
+            : undefined;
+
+        const { job, idempotentHit } = enqueueDocumentAnalysisJob({
+          files: uploadedFiles.map((f) => ({
+            originalname: f.originalname,
+            mimetype: f.mimetype,
+            buffer: f.buffer,
+          })),
+          promptText: typeof body.text === 'string' ? body.text : undefined,
+          source: body.source === 'voice' ? 'voice' : 'text',
+          conversationId: convIdParsed,
+          language: body.language,
+          timezone: typeof body.timezone === 'string' ? body.timezone.trim() : undefined,
+          timezoneOffsetMinutes: offsetParsed,
+          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
+        });
+
+        res.status(idempotentHit ? 200 : 202).json({
+          ok: true,
+          idempotentHit,
+          job,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to process uploaded files.';
+        res.status(400).json({ error: sanitizeUserFacingText(msg) });
+      }
+    });
+  });
+
+  app.get('/api/jobs', (req: Request, res: Response) => {
+    const activeUserKey = resolveActiveUserKey();
+    const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 40;
+    const jobs = listBackgroundJobs(Number.isFinite(rawLimit) ? rawLimit : 40, activeUserKey);
+    res.json({ jobs });
+  });
+
+  app.get('/api/jobs/:id', (req: Request, res: Response) => {
+    const activeUserKey = resolveActiveUserKey();
+    const job = getBackgroundJob(String(req.params.id || '').trim(), activeUserKey);
+    if (!job) {
+      res.status(404).json({ error: 'Background job not found.' });
+      return;
+    }
+    res.json({ job });
+  });
+
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
-    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    const rawType = (err as { type?: unknown })?.type;
     const status =
-      typeof (err as { status?: unknown })?.status === 'number'
+      rawType === 'entity.too.large'
+        ? 413
+        : typeof (err as { status?: unknown })?.status === 'number'
         ? (err as { status: number }).status
         : 500;
+    const message =
+      status === 413
+        ? 'Uploaded payload is too large. Please keep files within the size limit.'
+        : err instanceof Error
+        ? err.message
+        : 'Unexpected server error.';
     res.status(status).json({ error: message });
   });
 

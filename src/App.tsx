@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Paperclip } from 'lucide-react';
 import { api } from './lib/api';
+import {
+  DEFAULT_UPLOAD_LIMITS,
+  validateClientFilesForUpload,
+} from './lib/fileUploadValidation';
 import Aurora from './components/Aurora';
 import { ExpensesView } from './components/ExpensesView';
 import { GroceryView } from './components/GroceryView';
@@ -12,10 +17,11 @@ import { RemindersView } from './components/RemindersView';
 import { SettingsView } from './components/SettingsView';
 import { ThoughtsView } from './components/ThoughtsView';
 import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
-import { Toaster } from '@/components/ui/toast';
+import { toast, Toaster } from '@/components/ui/toast';
 import { AppSidebar } from '@/components/app-sidebar';
 import type {
   AppLanguage,
+  BackgroundJobRecord,
   Conversation,
   ConversationMessage,
   ExpenseRecord,
@@ -27,6 +33,37 @@ import type {
   UserProfile,
   WorkspaceSection,
 } from './types';
+
+const NOTIFIED_JOBS_STORAGE_KEY = 'sunio_notified_jobs_v1';
+
+function readNotifiedJobIds(): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(NOTIFIED_JOBS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw) as unknown;
+    return Array.isArray(arr) ? new Set(arr.filter((v): v is string => typeof v === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeNotifiedJobIds(ids: Set<string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const trimmed = [...ids].slice(-60);
+    window.localStorage.setItem(NOTIFIED_JOBS_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function mergeJobsList(prev: BackgroundJobRecord[], incoming: BackgroundJobRecord[]): BackgroundJobRecord[] {
+  const map = new Map<string, BackgroundJobRecord>();
+  for (const j of prev) map.set(j.id, j);
+  for (const j of incoming) map.set(j.id, j);
+  return [...map.values()].sort((a, b) => (a.created_at < b.created_at ? 1 : -1)).slice(0, 40);
+}
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -49,6 +86,7 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
   const [activeMessages, setActiveMessages] = useState<ConversationMessage[]>([]);
+  const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJobRecord[]>([]);
 
   const [expensesData, setExpensesData] = useState<{
     items: ExpenseRecord[];
@@ -76,6 +114,37 @@ export default function App() {
       : 'unsupported'
   );
   const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [uploadLimits, setUploadLimits] = useState<{ maxFileSizeBytes: number; maxFiles: number }>(
+    DEFAULT_UPLOAD_LIMITS
+  );
+  const [isGlobalDraggingFiles, setIsGlobalDraggingFiles] = useState(false);
+  const [pendingDroppedBatch, setPendingDroppedBatch] = useState<{
+    id: string;
+    files: File[];
+  } | null>(null);
+  const globalDragCounterRef = useRef(0);
+
+  const activeConversationIdRef = useRef<number | null>(activeConversationId);
+  const activeSectionRef = useRef<WorkspaceSection>(activeSection);
+  const notifiedJobsRef = useRef<Set<string>>(readNotifiedJobIds());
+  const notificationPermissionRef = useRef(notificationPermission);
+  const pushSubscribedRef = useRef(pushSubscribed);
+
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  useEffect(() => {
+    activeSectionRef.current = activeSection;
+  }, [activeSection]);
+
+  useEffect(() => {
+    notificationPermissionRef.current = notificationPermission;
+  }, [notificationPermission]);
+
+  useEffect(() => {
+    pushSubscribedRef.current = pushSubscribed;
+  }, [pushSubscribed]);
 
   const refreshAllData = useCallback(async () => {
     const [prof, convs, exp, rem, groc, lent, th, inbox] = await Promise.all([
@@ -99,11 +168,261 @@ export default function App() {
     setInboxData(inbox);
   }, []);
 
+  const handleSelectConversation = useCallback(async (id: number) => {
+    setActiveConversationId(id);
+    setActiveSection('conversation');
+    setHighlightId(null);
+    const res = await api.getConversation(id);
+    setActiveMessages(res.messages);
+  }, []);
+
+  const handleSelectSection = useCallback(
+    (section: WorkspaceSection, targetHighlightId?: number) => {
+      if (section === 'conversation' && targetHighlightId) {
+        void handleSelectConversation(targetHighlightId);
+        return;
+      }
+      setActiveSection(section);
+      setHighlightId(targetHighlightId ?? null);
+    },
+    [handleSelectConversation]
+  );
+
+  const processObservedJobs = useCallback(
+    async (incomingJobs: BackgroundJobRecord[], isInitialHydration = false) => {
+      if (incomingJobs.length === 0) return;
+      setBackgroundJobs((prev) => mergeJobsList(prev, incomingJobs));
+
+      let shouldRefreshConv = false;
+      let shouldRefreshInbox = false;
+      const convsToRefresh = new Set<number>();
+
+      for (const job of incomingJobs) {
+        const isTerminal = job.status === 'completed' || job.status === 'failed';
+        if (!isTerminal) continue;
+
+        const alreadyNotified = notifiedJobsRef.current.has(job.id);
+        if (isInitialHydration) {
+          // On initial reload, avoid replaying old notifications, but still notify jobs completed in the last 3 minutes if never notified
+          const completedAgeMs = job.completed_at
+            ? Date.now() - Date.parse(job.completed_at)
+            : Number.POSITIVE_INFINITY;
+          if (alreadyNotified || !Number.isFinite(completedAgeMs) || completedAgeMs > 3 * 60 * 1000) {
+            notifiedJobsRef.current.add(job.id);
+            continue;
+          }
+        }
+
+        if (alreadyNotified) continue;
+        notifiedJobsRef.current.add(job.id);
+        writeNotifiedJobIds(notifiedJobsRef.current);
+
+        shouldRefreshConv = true;
+        shouldRefreshInbox = true;
+        if (job.conversation_id) {
+          convsToRefresh.add(job.conversation_id);
+        }
+
+        const fileNames = job.files.map((f) => f.name).join(', ') || 'Document';
+        const isFailed = job.status === 'failed';
+        const toastTitle = isFailed
+          ? `Could not finish ${fileNames}`
+          : job.pending_count > 0
+          ? `Ready to review (${job.pending_count})`
+          : `Finished reading ${fileNames}`;
+        const toastDesc = isFailed
+          ? job.error || job.result_summary || 'Document analysis failed.'
+          : job.pending_count > 0
+          ? `${fileNames} — tap Open to Confirm & Save.`
+          : job.result_summary || `${fileNames} finished processing.`;
+
+        const toastId = toast.add({
+          category: 'Documents',
+          title: toastTitle,
+          description: toastDesc,
+          ...(job.conversation_id
+            ? {
+                actionProps: {
+                  children: 'Open',
+                  onClick() {
+                    toast.close(toastId);
+                    handleSelectSection('conversation', job.conversation_id ?? undefined);
+                  },
+                },
+              }
+            : {}),
+        });
+
+        // Browser notification fallback when permission is granted and Web Push isn't subscribed
+        if (
+          notificationPermissionRef.current === 'granted' &&
+          !pushSubscribedRef.current &&
+          typeof document !== 'undefined' &&
+          (document.hidden || activeSectionRef.current !== 'conversation')
+        ) {
+          try {
+            const reg =
+              'serviceWorker' in navigator
+                ? await navigator.serviceWorker.getRegistration('/sw.js')
+                : undefined;
+            if (reg) {
+              await reg.showNotification(toastTitle, {
+                body: toastDesc,
+                tag: `sunio-job-${job.id}`,
+                data: {
+                  section: job.conversation_id ? 'conversation' : 'inbox',
+                  targetId: job.conversation_id ?? null,
+                },
+              });
+            } else {
+              const notif = new Notification(toastTitle, {
+                body: toastDesc,
+                tag: `sunio-job-${job.id}`,
+              });
+              notif.onclick = () => {
+                window.focus();
+                if (job.conversation_id) {
+                  handleSelectSection('conversation', job.conversation_id);
+                }
+              };
+            }
+          } catch {
+            // ignore notification errors
+          }
+        }
+      }
+
+      if (shouldRefreshConv) {
+        void api.listConversations().then(setConversations).catch(() => {});
+      }
+      if (shouldRefreshInbox) {
+        void api.listInbox().then(setInboxData).catch(() => {});
+      }
+      const activeConv = activeConversationIdRef.current;
+      if (activeConv && convsToRefresh.has(activeConv)) {
+        void api
+          .getConversation(activeConv)
+          .then((res) => {
+            if (activeConversationIdRef.current === activeConv) {
+              setActiveMessages(res.messages);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [handleSelectSection]
+  );
+
   useEffect(() => {
     void refreshAllData().catch((err) => {
       console.error('Initial load error:', err);
     });
-  }, [refreshAllData]);
+    void api
+      .listJobs(40)
+      .then((res) => void processObservedJobs(res.jobs, true))
+      .catch(() => {});
+    void api
+      .getUploadConfig()
+      .then((cfg) => {
+        setUploadLimits({
+          maxFileSizeBytes: cfg.maxFileSizeBytes,
+          maxFiles: cfg.maxFiles,
+        });
+      })
+      .catch(() => {});
+  }, [processObservedJobs, refreshAllData]);
+
+  // Global window-level drag-and-drop file interception across all views
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const isFileDrag = (e: DragEvent): boolean =>
+      Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+
+    const resetDragState = () => {
+      globalDragCounterRef.current = 0;
+      setIsGlobalDraggingFiles(false);
+    };
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      globalDragCounterRef.current += 1;
+      setIsGlobalDraggingFiles(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+      if (!isGlobalDraggingFiles) {
+        setIsGlobalDraggingFiles(true);
+      }
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      globalDragCounterRef.current = Math.max(0, globalDragCounterRef.current - 1);
+      if (globalDragCounterRef.current === 0 || (e.clientX === 0 && e.clientY === 0)) {
+        resetDragState();
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      if (!e.dataTransfer?.files?.length && !isFileDrag(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      resetDragState();
+
+      const droppedFiles = Array.from(e.dataTransfer?.files || []);
+      if (droppedFiles.length === 0) return;
+
+      const validation = validateClientFilesForUpload(droppedFiles, uploadLimits);
+      if (validation.validFiles.length === 0) {
+        toast.add({
+          category: 'Documents',
+          title: 'Unsupported or invalid file',
+          description:
+            validation.firstError ||
+            'Please drop JPG, JPEG, PNG, WEBP images or PDF documents.',
+        });
+        if (activeSectionRef.current !== 'conversation') {
+          return;
+        }
+      }
+
+      const batchId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `drop-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      setActiveSection('conversation');
+      setHighlightId(null);
+      setPendingDroppedBatch({
+        id: batchId,
+        files: droppedFiles,
+      });
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    window.addEventListener('dragend', resetDragState);
+    window.addEventListener('blur', resetDragState);
+
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+      window.removeEventListener('dragend', resetDragState);
+      window.removeEventListener('blur', resetDragState);
+    };
+  }, [isGlobalDraggingFiles, uploadLimits]);
 
   // Handle query navigation (?section=reminders&highlight=1) or SW postMessage clicks
   useEffect(() => {
@@ -112,10 +431,8 @@ export default function App() {
     const sec = params.get('section') as WorkspaceSection | null;
     const hl = params.get('highlight');
     if (sec) {
-      setActiveSection(sec);
-      if (hl && Number.isFinite(Number(hl))) {
-        setHighlightId(Number(hl));
-      }
+      const targetId = hl && Number.isFinite(Number(hl)) ? Number(hl) : undefined;
+      handleSelectSection(sec, targetId);
     }
 
     if ('serviceWorker' in navigator) {
@@ -123,8 +440,7 @@ export default function App() {
       const onMessage = (event: MessageEvent) => {
         const data = event.data as { type?: string; section?: WorkspaceSection; targetId?: number };
         if (data?.type === 'SUNIO_NAVIGATE' && data.section) {
-          setActiveSection(data.section);
-          setHighlightId(data.targetId ?? null);
+          handleSelectSection(data.section, data.targetId ?? undefined);
         }
       };
       navigator.serviceWorker.addEventListener('message', onMessage);
@@ -133,7 +449,7 @@ export default function App() {
       };
     }
     return undefined;
-  }, []);
+  }, [handleSelectSection]);
 
   const enableWebPush = useCallback(async (): Promise<string | null> => {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
@@ -256,6 +572,22 @@ export default function App() {
     [notificationPermission, pushSubscribed]
   );
 
+  // Backup polling for active background jobs so even if WebSocket reconnects mid-task, status recovers immediately
+  const hasActiveBackgroundJob = backgroundJobs.some(
+    (j) => j.status !== 'completed' && j.status !== 'failed'
+  );
+
+  useEffect(() => {
+    if (!hasActiveBackgroundJob) return;
+    const timer = setInterval(() => {
+      void api
+        .listJobs(20)
+        .then((res) => void processObservedJobs(res.jobs, false))
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [hasActiveBackgroundJob, processObservedJobs]);
+
   useEffect(() => {
     const checkDue = async () => {
       try {
@@ -286,9 +618,14 @@ export default function App() {
           const msg = JSON.parse(ev.data as string) as {
             type?: string;
             reminders?: ReminderRecord[];
+            job?: BackgroundJobRecord;
           };
           if (msg.type === 'reminder_due' && Array.isArray(msg.reminders)) {
             void handleDeliveredDueReminders(msg.reminders);
+          } else if (msg.type === 'job_update' && msg.job) {
+            void processObservedJobs([msg.job], false);
+          } else if (msg.type === 'inbox_update') {
+            void api.listInbox().then(setInboxData).catch(() => {});
           }
         } catch {
           // ignore
@@ -296,16 +633,27 @@ export default function App() {
       };
       ws.onclose = () => {
         if (!disposed) {
-          reconnectTimer = setTimeout(connectEventsWs, 4000);
+          reconnectTimer = setTimeout(connectEventsWs, 3000);
         }
       };
     };
 
     connectEventsWs();
 
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void api
+          .listJobs(20)
+          .then((res) => void processObservedJobs(res.jobs, false))
+          .catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     return () => {
       disposed = true;
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) {
         try {
@@ -315,26 +663,13 @@ export default function App() {
         }
       }
     };
-  }, [handleDeliveredDueReminders]);
-
-  const handleSelectSection = (section: WorkspaceSection, targetHighlightId?: number) => {
-    setActiveSection(section);
-    setHighlightId(targetHighlightId ?? null);
-  };
+  }, [handleDeliveredDueReminders, processObservedJobs]);
 
   const handleNewConversation = () => {
     setActiveConversationId(null);
     setActiveMessages([]);
     setActiveSection('conversation');
     setHighlightId(null);
-  };
-
-  const handleSelectConversation = async (id: number) => {
-    setActiveConversationId(id);
-    setActiveSection('conversation');
-    setHighlightId(null);
-    const res = await api.getConversation(id);
-    setActiveMessages(res.messages);
   };
 
   const handleDeleteConversation = async (id: number) => {
@@ -374,11 +709,25 @@ export default function App() {
     setActiveMessages(convData.messages);
   };
 
+  const handleJobCreated = useCallback(
+    async (job: BackgroundJobRecord) => {
+      setBackgroundJobs((prev) => mergeJobsList(prev, [job]));
+      if (job.conversation_id) {
+        await handleConversationUpdated(job.conversation_id);
+      }
+    },
+    []
+  );
+
   const handleChangeLanguage = async (nextLang: AppLanguage) => {
     setLanguage(nextLang);
     const updated = await api.updateProfile({ language: nextLang });
     setProfile(updated);
   };
+
+  const handleDroppedBatchConsumed = useCallback((batchId: string) => {
+    setPendingDroppedBatch((curr) => (curr && curr.id === batchId ? null : curr));
+  }, []);
 
   const handleSaveProfile = async (payload: {
     name?: string;
@@ -435,116 +784,136 @@ export default function App() {
 
             <div className="absolute inset-0 z-10 overflow-y-auto scroll-fade scrollbar-none">
               {activeSection === 'home' && (
-          <HomeView
-            profile={profile}
-            language={language}
-            expenses={expensesData.items}
-            reminders={reminders}
-            groceries={groceries}
-            moneyLentPendingTotal={moneyLentData.pendingTotal}
-            moneyLentItems={moneyLentData.items}
-            thoughts={thoughts}
-            inboxItems={inboxData.items}
-            inboxUnreadCount={inboxData.unreadCount}
-            onNavigateSection={handleSelectSection}
-          />
-        )}
+                <HomeView
+                  profile={profile}
+                  language={language}
+                  expenses={expensesData.items}
+                  reminders={reminders}
+                  groceries={groceries}
+                  moneyLentPendingTotal={moneyLentData.pendingTotal}
+                  moneyLentItems={moneyLentData.items}
+                  thoughts={thoughts}
+                  inboxItems={inboxData.items}
+                  inboxUnreadCount={inboxData.unreadCount}
+                  onNavigateSection={handleSelectSection}
+                />
+              )}
 
-        {activeSection === 'conversation' && (
-          <HomeAssistant
-            profile={profile}
-            language={language}
-            conversationId={activeConversationId}
-            messages={activeMessages}
-            notificationPermission={notificationPermission}
-            onRequestNotificationPermission={requestNotificationPermission}
-            onConversationUpdated={handleConversationUpdated}
-            onNavigateSection={handleSelectSection}
-            onDataMutated={refreshAllData}
-          />
-        )}
+              {activeSection === 'conversation' && (
+                <HomeAssistant
+                  profile={profile}
+                  language={language}
+                  conversationId={activeConversationId}
+                  messages={activeMessages}
+                  backgroundJobs={backgroundJobs}
+                  onJobCreated={handleJobCreated}
+                  pendingDroppedBatch={pendingDroppedBatch}
+                  onDroppedBatchConsumed={handleDroppedBatchConsumed}
+                  notificationPermission={notificationPermission}
+                  onRequestNotificationPermission={requestNotificationPermission}
+                  onConversationUpdated={handleConversationUpdated}
+                  onNavigateSection={handleSelectSection}
+                  onDataMutated={refreshAllData}
+                />
+              )}
 
-        {activeSection === 'expenses' && (
-          <ExpensesView
-            items={expensesData.items}
-            total={expensesData.total}
-            byCategory={expensesData.byCategory}
-            defaultCurrency={profile?.currency || 'INR'}
-            highlightId={highlightId}
-            onUpdated={setExpensesData}
-          />
-        )}
+              {activeSection === 'expenses' && (
+                <ExpensesView
+                  items={expensesData.items}
+                  total={expensesData.total}
+                  byCategory={expensesData.byCategory}
+                  defaultCurrency={profile?.currency || 'INR'}
+                  highlightId={highlightId}
+                  onUpdated={setExpensesData}
+                />
+              )}
 
-        {activeSection === 'reminders' && (
-          <RemindersView
-            items={reminders}
-            highlightId={highlightId}
-            notificationPermission={notificationPermission}
-            onRequestNotificationPermission={requestNotificationPermission}
-            onUpdated={setReminders}
-          />
-        )}
+              {activeSection === 'reminders' && (
+                <RemindersView
+                  items={reminders}
+                  highlightId={highlightId}
+                  notificationPermission={notificationPermission}
+                  onRequestNotificationPermission={requestNotificationPermission}
+                  onUpdated={setReminders}
+                />
+              )}
 
-        {activeSection === 'grocery' && (
-          <GroceryView
-            items={groceries}
-            highlightId={highlightId}
-            onUpdated={setGroceries}
-          />
-        )}
+              {activeSection === 'grocery' && (
+                <GroceryView
+                  items={groceries}
+                  highlightId={highlightId}
+                  onUpdated={setGroceries}
+                />
+              )}
 
-        {activeSection === 'money_lent' && (
-          <MoneyLentView
-            items={moneyLentData.items}
-            pendingTotal={moneyLentData.pendingTotal}
-            repaidTotal={moneyLentData.repaidTotal}
-            defaultCurrency={profile?.currency || 'INR'}
-            highlightId={highlightId}
-            onUpdated={setMoneyLentData}
-          />
-        )}
+              {activeSection === 'money_lent' && (
+                <MoneyLentView
+                  items={moneyLentData.items}
+                  pendingTotal={moneyLentData.pendingTotal}
+                  repaidTotal={moneyLentData.repaidTotal}
+                  defaultCurrency={profile?.currency || 'INR'}
+                  highlightId={highlightId}
+                  onUpdated={setMoneyLentData}
+                />
+              )}
 
-        {activeSection === 'thoughts' && (
-          <ThoughtsView
-            items={thoughts}
-            highlightId={highlightId}
-            onUpdated={setThoughts}
-          />
-        )}
+              {activeSection === 'thoughts' && (
+                <ThoughtsView
+                  items={thoughts}
+                  highlightId={highlightId}
+                  onUpdated={setThoughts}
+                />
+              )}
 
-        {activeSection === 'inbox' && (
-          <InboxView
-            items={inboxData.items}
-            unreadCount={inboxData.unreadCount}
-            onMarkRead={async (id) => {
-              const next = await api.markInboxRead(id);
-              setInboxData(next);
-            }}
-            onMarkAllRead={async () => {
-              const next = await api.markAllInboxRead();
-              setInboxData(next);
-            }}
-            onNavigateSection={handleSelectSection}
-          />
-        )}
+              {activeSection === 'inbox' && (
+                <InboxView
+                  items={inboxData.items}
+                  unreadCount={inboxData.unreadCount}
+                  onMarkRead={async (id) => {
+                    const next = await api.markInboxRead(id);
+                    setInboxData(next);
+                  }}
+                  onMarkAllRead={async () => {
+                    const next = await api.markAllInboxRead();
+                    setInboxData(next);
+                  }}
+                  onNavigateSection={handleSelectSection}
+                />
+              )}
 
-        {activeSection === 'settings' && (
-          <SettingsView
-            profile={profile}
-            onSaveProfile={handleSaveProfile}
-            onChangeLanguage={handleChangeLanguage}
-            notificationPermission={notificationPermission}
-            onRequestNotificationPermission={requestNotificationPermission}
-            pushSubscribed={pushSubscribed}
-            onEnableWebPush={enableWebPush}
-          />
-        )}
-
+              {activeSection === 'settings' && (
+                <SettingsView
+                  profile={profile}
+                  onSaveProfile={handleSaveProfile}
+                  onChangeLanguage={handleChangeLanguage}
+                  notificationPermission={notificationPermission}
+                  onRequestNotificationPermission={requestNotificationPermission}
+                  pushSubscribed={pushSubscribed}
+                  onEnableWebPush={enableWebPush}
+                />
+              )}
             </div>
           </div>
         </SidebarInset>
       </SidebarProvider>
       <Toaster />
+      {isGlobalDraggingFiles && (
+        <div
+          aria-live="polite"
+          className="fixed inset-4 z-[100] rounded-2xl bg-[#030304]/92 backdrop-blur-md border-2 border-dashed border-[#2F6BFF]/80 flex flex-col items-center justify-center gap-3 pointer-events-none shadow-[0_24px_80px_rgba(0,0,0,0.85)]"
+        >
+          <div className="w-12 h-12 rounded-full bg-[#2F6BFF]/15 border border-[#2F6BFF]/45 flex items-center justify-center text-[#87CEFA]">
+            <Paperclip className="w-5 h-5" />
+          </div>
+          <p className="text-[15px] font-medium text-white">
+            Drop images or PDFs anywhere to analyze
+          </p>
+          <p className="text-[12.5px] text-[#9ea3b0]">
+            Supports JPG, JPEG, PNG, WEBP, and PDF up to{' '}
+            {Math.max(1, Math.round((uploadLimits.maxFileSizeBytes || 10 * 1024 * 1024) / (1024 * 1024)))} MB
+          </p>
+        </div>
+      )}
     </>
   );
 }

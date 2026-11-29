@@ -3,6 +3,7 @@ import type {
   ActivityRecord,
   AppLanguage,
   AssistantAttachmentInput,
+  BackgroundJobRecord,
   Conversation,
   ConversationMessage,
   DocumentProcessingStatus,
@@ -100,6 +101,12 @@ export const api = {
     }),
 
   listConversations: () => requestJson<Conversation[]>('/api/conversations'),
+  searchConversations: (query: string) =>
+    requestJson<Conversation[]>(
+      query.trim()
+        ? `/api/conversations?q=${encodeURIComponent(query.trim())}`
+        : '/api/conversations'
+    ),
   getConversation: (id: number) =>
     requestJson<{ messages: ConversationMessage[] }>(`/api/conversations/${id}`),
   deleteConversation: (id: number) =>
@@ -515,4 +522,165 @@ export const api = {
       '/api/memory',
       { method: 'DELETE' }
     ),
+
+  getUploadConfig: () =>
+    requestJson<{
+      maxFileSizeBytes: number;
+      maxFiles: number;
+      allowedExtensions: string[];
+      allowedMimeTypes: string[];
+    }>('/api/uploads/config'),
+
+  uploadDocumentJob: (
+    payload: {
+      files: File[];
+      text?: string;
+      source?: 'voice' | 'text';
+      conversationId?: number | null;
+      language?: AppLanguage;
+      timezone?: string;
+      timezoneOffsetMinutes?: number;
+      idempotencyKey?: string;
+    },
+    options?: {
+      onUploadProgress?: (percent: number) => void;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ ok: boolean; idempotentHit: boolean; job: BackgroundJobRecord }> => {
+    const formData = new FormData();
+    for (const file of payload.files) {
+      formData.append('files', file, file.name);
+    }
+    if (payload.text?.trim()) {
+      formData.append('text', payload.text.trim());
+    }
+    formData.append('source', payload.source || 'text');
+    if (typeof payload.conversationId === 'number' && Number.isFinite(payload.conversationId)) {
+      formData.append('conversationId', String(payload.conversationId));
+    }
+    if (payload.language) {
+      formData.append('language', payload.language);
+    }
+    const tz =
+      payload.timezone ||
+      (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC');
+    formData.append('timezone', tz);
+    const offset =
+      typeof payload.timezoneOffsetMinutes === 'number'
+        ? payload.timezoneOffsetMinutes
+        : new Date().getTimezoneOffset();
+    formData.append('timezoneOffsetMinutes', String(offset));
+    if (payload.idempotencyKey) {
+      formData.append('idempotencyKey', payload.idempotencyKey);
+    }
+
+    if (typeof XMLHttpRequest !== 'undefined') {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/jobs/documents', true);
+        xhr.timeout = 60_000;
+        xhr.setRequestHeader('Accept', 'application/json');
+
+        const onAbortSignal = () => {
+          xhr.abort();
+        };
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            reject(new Error('Upload cancelled.'));
+            return;
+          }
+          options.signal.addEventListener('abort', onAbortSignal, { once: true });
+        }
+
+        const cleanupAbortListener = () => {
+          if (options?.signal) {
+            options.signal.removeEventListener('abort', onAbortSignal);
+          }
+        };
+
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && event.total > 0) {
+            const pct = Math.min(99, Math.max(5, Math.round((event.loaded / event.total) * 100)));
+            options?.onUploadProgress?.(pct);
+          }
+        };
+        xhr.upload.onload = () => {
+          options?.onUploadProgress?.(100);
+        };
+        xhr.onload = () => {
+          cleanupAbortListener();
+          const contentType = (xhr.getResponseHeader('content-type') || '').toLowerCase();
+          const raw = (xhr.responseText || '').trim();
+          const looksLikeHtml =
+            contentType.includes('text/html') ||
+            raw.startsWith('<!doctype') ||
+            raw.startsWith('<!DOCTYPE') ||
+            raw.startsWith('<html');
+
+          let parsed: unknown = null;
+          if (raw && !looksLikeHtml) {
+            try {
+              parsed = JSON.parse(raw) as unknown;
+            } catch {
+              parsed = null;
+            }
+          }
+          if (xhr.status >= 200 && xhr.status < 300 && parsed && typeof parsed === 'object') {
+            resolve(parsed as { ok: boolean; idempotentHit: boolean; job: BackgroundJobRecord });
+            return;
+          }
+          const serverErr =
+            parsed &&
+            typeof parsed === 'object' &&
+            'error' in parsed &&
+            typeof (parsed as { error?: unknown }).error === 'string'
+              ? (parsed as { error: string }).error
+              : xhr.status === 413
+              ? 'Uploaded file exceeds the server size limit.'
+              : looksLikeHtml
+              ? `Upload endpoint returned an unexpected HTML page (HTTP ${xhr.status}). Please retry.`
+              : `Upload failed (${xhr.status})`;
+          reject(new Error(serverErr));
+        };
+        xhr.onerror = () => {
+          cleanupAbortListener();
+          reject(new Error('Network error while uploading files. Please check your connection and try again.'));
+        };
+        xhr.ontimeout = () => {
+          cleanupAbortListener();
+          reject(new Error('Upload timed out. Please try again with a smaller file or stable connection.'));
+        };
+        xhr.onabort = () => {
+          cleanupAbortListener();
+          reject(new Error('Upload cancelled.'));
+        };
+        // Never set Content-Type manually so browser injects exact multipart/form-data boundary
+        xhr.send(formData);
+      });
+    }
+
+    return fetch('/api/jobs/documents', {
+      method: 'POST',
+      body: formData,
+      signal: options?.signal,
+    }).then(async (res) => {
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        throw new Error(`Upload endpoint returned unexpected HTML (HTTP ${res.status}).`);
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        idempotentHit?: boolean;
+        job?: BackgroundJobRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error || `Upload failed (${res.status})`);
+      }
+      return { ok: true, idempotentHit: Boolean(data.idempotentHit), job: data.job };
+    });
+  },
+
+  listJobs: (limit = 40) => requestJson<{ jobs: BackgroundJobRecord[] }>(`/api/jobs?limit=${limit}`),
+  getJob: (id: string) => requestJson<{ job: BackgroundJobRecord }>(`/api/jobs/${encodeURIComponent(id)}`),
 };

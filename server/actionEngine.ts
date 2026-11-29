@@ -7,6 +7,7 @@ import {
 import {
   getConfiguredIntentModel,
   getRelevantContextFromDb,
+  hasConfiguredGeminiApiKey,
   invalidateWorkspaceContextCache,
   transcribeAudioWithGemini,
   understandConversationWithGemini,
@@ -51,6 +52,7 @@ import type {
   ActionTargetSection,
   AppLanguage,
   AssistantAttachmentInput,
+  BackgroundJobStatus,
   DocumentProcessingStatus,
   ExecutedActionRecord,
   PendingConfirmResultItem,
@@ -558,20 +560,31 @@ function executeOperationsInTx(params: {
           typeof op.unitQuantity === 'number' && Number.isFinite(op.unitQuantity) && op.unitQuantity > 0
             ? op.unitQuantity
             : null;
-        const unitStr = op.unit?.trim() || '';
+        const unitStr = typeof op.unit === 'string' ? op.unit.trim() : '';
         const unitPricePaise =
-          op.priceMode !== 'total' &&
-          (typeof op.unitPricePaise === 'number' && op.unitPricePaise > 0
-            ? Math.round(op.unitPricePaise)
-            : typeof op.unitPrice === 'number' && Number.isFinite(op.unitPrice) && op.unitPrice > 0
-            ? Math.round(op.unitPrice * 100)
-            : null);
-        const unitPriceVal = unitPricePaise ? Number((unitPricePaise / 100).toFixed(2)) : null;
+          op.priceMode !== 'total'
+            ? typeof op.unitPricePaise === 'number' &&
+              Number.isFinite(op.unitPricePaise) &&
+              op.unitPricePaise > 0
+              ? Math.round(op.unitPricePaise)
+              : typeof op.unitPrice === 'number' &&
+                Number.isFinite(op.unitPrice) &&
+                op.unitPrice > 0
+              ? Math.round(op.unitPrice * 100)
+              : null
+            : null;
+        const unitPriceVal =
+          unitPricePaise !== null ? Number((unitPricePaise / 100).toFixed(2)) : null;
         const priceMode: PriceMode = op.priceMode ?? (unitPricePaise ? 'unit' : 'total');
+        const fallbackAmountPaise = Number.isFinite(Number(op.amount))
+          ? Math.round(Number(op.amount) * 100)
+          : 0;
         const amountPaise =
           priceMode === 'unit' && unitPricePaise && unitQty
             ? Math.round(unitQty * unitPricePaise)
-            : op.amountPaise ?? Math.round(Number(op.amount) * 100);
+            : typeof op.amountPaise === 'number' && Number.isFinite(op.amountPaise)
+            ? Math.round(op.amountPaise)
+            : fallbackAmountPaise;
         const amountVal = Number((amountPaise / 100).toFixed(2));
         const canonicalItem =
           op.canonicalItem ??
@@ -631,15 +644,15 @@ function executeOperationsInTx(params: {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
-            params.conversationId,
-            params.assistantMessageId,
+            params.conversationId ?? null,
+            params.assistantMessageId ?? null,
             op.item.trim(),
-            canonicalItem,
+            canonicalItem || '',
             amountVal,
             amountPaise,
             unitPriceVal,
             unitPricePaise,
-            priceMode,
+            priceMode || 'total',
             currency,
             category,
             unitQty,
@@ -835,14 +848,14 @@ function executeOperationsInTx(params: {
                VALUES (?, ?, ?, ?, ?, ?, ?, 'upcoming', ?, ?, ?)`
             )
             .run(
-              params.conversationId,
-              params.assistantMessageId,
+              params.conversationId ?? null,
+              params.assistantMessageId ?? null,
               cleanTitle,
               dueIso,
               isAllDayInt,
-              params.timezone,
-              params.timezoneOffsetMinutes,
-              params.source,
+              params.timezone || 'UTC',
+              Number.isFinite(params.timezoneOffsetMinutes) ? params.timezoneOffsetMinutes : 0,
+              params.source || 'text',
               now,
               now
             );
@@ -1002,14 +1015,16 @@ function executeOperationsInTx(params: {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
           )
           .run(
-            params.conversationId,
-            params.assistantMessageId,
+            params.conversationId ?? null,
+            params.assistantMessageId ?? null,
             op.item.trim(),
-            canonicalItem,
+            canonicalItem || '',
             qty,
-            typeof op.quantityValue === 'number' ? op.quantityValue : null,
-            op.unit || '',
-            neededDate,
+            typeof op.quantityValue === 'number' && Number.isFinite(op.quantityValue)
+              ? op.quantityValue
+              : null,
+            typeof op.unit === 'string' ? op.unit.trim() : '',
+            neededDate ?? null,
             category,
             now,
             now
@@ -1169,11 +1184,11 @@ function executeOperationsInTx(params: {
              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
           )
           .run(
-            params.conversationId,
-            params.assistantMessageId,
+            params.conversationId ?? null,
+            params.assistantMessageId ?? null,
             op.person.trim(),
             Number(op.amount),
-            amountPaise,
+            Number.isFinite(amountPaise) ? amountPaise : Math.round(Number(op.amount) * 100),
             currency,
             date,
             op.notes?.trim() || '',
@@ -1333,7 +1348,14 @@ function executeOperationsInTx(params: {
             `INSERT INTO thoughts (conversation_id, message_id, content, topic, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)`
           )
-          .run(params.conversationId, params.assistantMessageId, cleanContent, topic, now, now);
+          .run(
+            params.conversationId ?? null,
+            params.assistantMessageId ?? null,
+            cleanContent,
+            topic,
+            now,
+            now
+          );
         const recordId = Number(info.lastInsertRowid);
         checkAndRecordIdempotency(idx, 'thoughts', recordId);
         const summary = cleanContent;
@@ -2387,6 +2409,10 @@ export async function processAssistantCommand(params: {
   audioBase64?: string;
   audioMimeType?: string;
   attachments?: AssistantAttachmentInput[];
+  validatedAttachmentsOverride?: ValidatedAttachment[];
+  existingConversationId?: number | null;
+  existingUserMessageId?: number | null;
+  onStageChange?: (stage: { status: BackgroundJobStatus; label: string; progress: number }) => void;
   source: ActionSource;
   conversationId?: number | null;
   language?: AppLanguage;
@@ -2431,15 +2457,24 @@ export async function processAssistantCommand(params: {
   let effectiveText = params.text?.trim() || '';
   const rawAttachments = Array.isArray(params.attachments) ? params.attachments : [];
   let validatedAttachments: ValidatedAttachment[] = [];
-  if (rawAttachments.length > 0) {
+  if (params.validatedAttachmentsOverride && params.validatedAttachmentsOverride.length > 0) {
+    validatedAttachments = params.validatedAttachmentsOverride;
+  } else if (rawAttachments.length > 0) {
     validatedAttachments = validateAndInspectAttachments(rawAttachments);
   }
   const hasAttachments = validatedAttachments.length > 0;
+  if (hasAttachments) {
+    params.onStageChange?.({
+      status: 'reading',
+      label: `Reading ${validatedAttachments.map((a) => a.name).join(', ')}…`,
+      progress: 32,
+    });
+  }
   let passAudioToParser = false;
   let transcriptionMs = 0;
   let intentParsingMs = 0;
   let modelUsed = 'deterministic';
-  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const hasGeminiKey = hasConfiguredGeminiApiKey();
   const activeUserKey = resolveActiveUserKey();
 
   if (effectiveText) {
@@ -2450,7 +2485,7 @@ export async function processAssistantCommand(params: {
   } else if (params.audioBase64 && params.audioMimeType) {
     if (!hasGeminiKey) {
       throw new Error(
-        'Voice transcription service is temporarily unavailable because the workspace AI key is not configured.'
+        'Voice transcription service is unavailable because GEMINI_API_KEY is missing in Settings > Secrets.'
       );
     }
     const txResult = await transcribeAudioWithGemini({
@@ -2469,7 +2504,7 @@ export async function processAssistantCommand(params: {
     });
   }
 
-  let conversationId = params.conversationId || null;
+  let conversationId = params.existingConversationId ?? params.conversationId ?? null;
 
   let attachmentsToAnalyze: ValidatedAttachment[] = validatedAttachments;
   const duplicateHits: Array<{
@@ -2513,13 +2548,16 @@ export async function processAssistantCommand(params: {
       }
 
       const attachmentTag = `[Attached: ${validatedAttachments.map((a) => a.name).join(', ')}]`;
-      const dupMsg = db
-        .prepare(
-          `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, document_status, created_at)
-           VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', 'completed', ?)`
-        )
-        .run(conversationId, params.source, attachmentTag, activeLanguage, now);
-      const userMessageId = Number(dupMsg.lastInsertRowid);
+      let userMessageId = params.existingUserMessageId ?? 0;
+      if (!userMessageId) {
+        const dupMsg = db
+          .prepare(
+            `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, document_status, created_at)
+             VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', 'completed', ?)`
+          )
+          .run(conversationId, params.source, attachmentTag, activeLanguage, now);
+        userMessageId = Number(dupMsg.lastInsertRowid);
+      }
 
       const summaryParts = duplicateHits.map((d) =>
         d.record.actions.length > 0
@@ -2575,7 +2613,7 @@ export async function processAssistantCommand(params: {
 
     if (attachmentsToAnalyze.length > 0 && !hasGeminiKey) {
       throw new Error(
-        'Document understanding is unavailable right now because the workspace AI key is missing in Settings > Secrets.'
+        'Document understanding is unavailable because GEMINI_API_KEY is missing in Settings > Secrets.'
       );
     }
 
@@ -3064,6 +3102,13 @@ export async function processAssistantCommand(params: {
     const snap = getWorkspaceSnapshotWithCache(defaultCurrency);
     snapshotCacheHit = snap.cacheHit;
     modelUsed = getConfiguredIntentModel();
+    if (hasAttachments) {
+      params.onStageChange?.({
+        status: 'understanding',
+        label: 'Understanding document layout, dates, amounts & categories…',
+        progress: 58,
+      });
+    }
 
     try {
       const geminiResult = await understandConversationWithGemini({
@@ -3243,6 +3288,13 @@ export async function processAssistantCommand(params: {
   }
 
   const persistStartedAt = Date.now();
+  if (hasAttachments) {
+    params.onStageChange?.({
+      status: 'processing',
+      label: 'Preparing categorized action preview…',
+      progress: 85,
+    });
+  }
   const safeOperations = sanitizeOperations(parsed.operations, localTodayYmd);
   const prebuiltReviewItems = Array.isArray(parsed.reviewItems) ? parsed.reviewItems : [];
   const pendingDrafts = operationsToPendingDrafts({
@@ -3300,13 +3352,16 @@ export async function processAssistantCommand(params: {
       .join('\n') || parsed.transcript || '';
   const deterministicCalc = preCalc || parseLiveUtteranceDeterministically(finalUserTranscript);
 
-  const userMsgInfo = db
-    .prepare(
-      `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, created_at)
-       VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', ?)`
-    )
-    .run(conversationId, params.source, finalUserTranscript, activeLanguage, now);
-  const userMessageId = Number(userMsgInfo.lastInsertRowid);
+  let userMessageId = params.existingUserMessageId ?? 0;
+  if (!userMessageId) {
+    const userMsgInfo = db
+      .prepare(
+        `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, created_at)
+         VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', ?)`
+      )
+      .run(conversationId, params.source, finalUserTranscript, activeLanguage, now);
+    userMessageId = Number(userMsgInfo.lastInsertRowid);
+  }
 
   const assistantMsgInfo = db
     .prepare(
@@ -4499,9 +4554,10 @@ export function confirmReviewedDocumentActions(params: {
       .get(`confirm:${cleanIdempotencyKey}`) as { response_json: string } | undefined;
     if (existingIdem) {
       try {
-        return JSON.parse(existingIdem.response_json) as ReturnType<
+        const cached = JSON.parse(existingIdem.response_json) as ReturnType<
           typeof confirmReviewedDocumentActions
         >;
+        return { ...cached, alreadyConfirmed: true };
       } catch {
         // Ignore malformed cache entry
       }

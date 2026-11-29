@@ -1,11 +1,20 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { db } from './db.ts';
 import type { AssistantAttachmentInput, ExecutedActionRecord } from '../src/types.ts';
 
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB per file
-export const MAX_ATTACHMENTS_PER_TURN = 5;
+const CONFIGURED_MAX_UPLOAD_MB = Math.max(
+  1,
+  Math.min(50, Number(process.env.SUNIO_MAX_UPLOAD_MB) || 10)
+);
+export const MAX_ATTACHMENT_BYTES = CONFIGURED_MAX_UPLOAD_MB * 1024 * 1024; // Configurable (default 10 MB per file)
+export const MAX_ATTACHMENTS_PER_TURN = Math.max(
+  1,
+  Math.min(10, Math.round(Number(process.env.SUNIO_MAX_UPLOAD_FILES) || 5))
+);
+export const UPLOADS_ROOT_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 
 const ALLOWED_EXT_TO_MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
@@ -43,7 +52,6 @@ export function sanitizeFilename(rawName?: string): string {
 export function sanitizeUserFacingText(raw: string): string {
   if (!raw) return '';
   return raw
-    .replace(/\bGEMINI_API_KEY\b/gi, 'AI service key')
     .replace(/\bSUNIO_INTENT_MODEL\b/gi, 'AI service configuration')
     .replace(/\bgemini-[a-z0-9._-]+\b/gi, 'the intelligence engine')
     .replace(/\bGemini\b/gi, 'Sunio AI')
@@ -112,8 +120,8 @@ function detectMagicMime(buf: Buffer): {
     if (!hasPdfStructure) {
       return { mimeType: null, error: 'This PDF file appears corrupted and could not be read.' };
     }
-    // Detect password-protected / encrypted PDFs
-    if (/\/Encrypt\b/.test(pdfAscii)) {
+    // Detect password-protected / encrypted PDFs (match dictionary reference /Encrypt N M R, inline /Encrypt <<, or /Filter /Standard)
+    if (/\/Encrypt(?:\s+\d+\s+\d+\s+R|\s*<<)|\/Filter\s*\/Standard\b/.test(pdfAscii)) {
       return {
         mimeType: null,
         error:
@@ -139,6 +147,27 @@ function decodePdfLiteralString(raw: string): string {
     .replace(/\\\\/g, '\\');
 }
 
+function decodePdfHexString(hexRaw: string): string {
+  const clean = hexRaw.replace(/\s+/g, '');
+  if (clean.length < 2 || !/^[0-9a-fA-F]+$/.test(clean)) return '';
+  const padded = clean.length % 2 === 0 ? clean : `${clean}0`;
+  const bytes = Buffer.from(padded, 'hex');
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    // UTF-16BE
+    let out = '';
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      const code = (bytes[i] << 8) | bytes[i + 1];
+      if (code >= 0x20 && code !== 0xfffd) {
+        out += String.fromCharCode(code);
+      } else if (code === 0x0a || code === 0x0d || code === 0x09) {
+        out += ' ';
+      }
+    }
+    return out;
+  }
+  return bytes.toString('latin1');
+}
+
 function extractTextOperatorsFromStream(chunk: string): string[] {
   const parts: string[] = [];
   const tjMatches = chunk.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g);
@@ -146,11 +175,20 @@ function extractTextOperatorsFromStream(chunk: string): string[] {
     const val = decodePdfLiteralString(m[1]).trim();
     if (val && /[\p{L}\p{N}]/u.test(val)) parts.push(val);
   }
+  const tjHexMatches = chunk.matchAll(/<([0-9a-fA-F\s]{2,4000})>\s*Tj/g);
+  for (const m of tjHexMatches) {
+    const val = decodePdfHexString(m[1]).trim();
+    if (val && /[\p{L}\p{N}]/u.test(val)) parts.push(val);
+  }
   const tjArrMatches = chunk.matchAll(/\[((?:[^[\]]|\n)*?)\]\s*TJ/g);
   for (const m of tjArrMatches) {
     const inner: string[] = [];
-    for (const s of m[1].matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)) {
-      inner.push(decodePdfLiteralString(s[1]));
+    for (const token of m[1].matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9a-fA-F\s]{2,4000})>/g)) {
+      if (token[1] !== undefined) {
+        inner.push(decodePdfLiteralString(token[1]));
+      } else if (token[2] !== undefined) {
+        inner.push(decodePdfHexString(token[2]));
+      }
     }
     const joined = inner.join('').trim();
     if (joined && /[\p{L}\p{N}]/u.test(joined)) parts.push(joined);
@@ -167,16 +205,16 @@ export function extractPdfTextFallback(buf: Buffer): string {
     const collected: string[] = [];
     const rawLatin = buf.toString('latin1');
 
-    // 1) Uncompressed text blocks
-    for (const block of rawLatin.matchAll(/BT([\s\S]{1,12000}?)ET/g)) {
+    // 1) Uncompressed text blocks across multi-page streams
+    for (const block of rawLatin.matchAll(/BT([\s\S]{1,24000}?)ET/g)) {
       collected.push(...extractTextOperatorsFromStream(block[1]));
-      if (collected.length > 300) break;
+      if (collected.length > 900) break;
     }
 
-    // 2) FlateDecode streams (safely bounded to avoid zip bombs)
+    // 2) FlateDecode streams across multi-page PDFs (bounded against zip bombs)
     let streamCount = 0;
     let searchPos = 0;
-    while (streamCount < 24 && collected.length < 400) {
+    while (streamCount < 80 && collected.length < 1200) {
       const streamStart = buf.indexOf('stream', searchPos);
       if (streamStart === -1) break;
       let dataStart = streamStart + 6;
@@ -189,20 +227,20 @@ export function extractPdfTextFallback(buf: Buffer): string {
       streamCount += 1;
 
       const compressedLen = endIdx - dataStart;
-      if (compressedLen <= 0 || compressedLen > 2 * 1024 * 1024) continue;
+      if (compressedLen <= 0 || compressedLen > 4 * 1024 * 1024) continue;
 
-      const dictWindow = buf.subarray(Math.max(0, streamStart - 300), streamStart).toString('latin1');
+      const dictWindow = buf.subarray(Math.max(0, streamStart - 400), streamStart).toString('latin1');
       if (!/\/FlateDecode\b/.test(dictWindow)) continue;
 
       try {
         const inflated = zlib.inflateSync(buf.subarray(dataStart, endIdx), {
-          maxOutputLength: 2 * 1024 * 1024,
+          maxOutputLength: 4 * 1024 * 1024,
         });
         const textChunk = inflated.toString('latin1');
         if (textChunk.includes('BT') && textChunk.includes('ET')) {
-          for (const block of textChunk.matchAll(/BT([\s\S]{1,16000}?)ET/g)) {
+          for (const block of textChunk.matchAll(/BT([\s\S]{1,24000}?)ET/g)) {
             collected.push(...extractTextOperatorsFromStream(block[1]));
-            if (collected.length >= 400) break;
+            if (collected.length >= 1200) break;
           }
         }
       } catch {
@@ -214,11 +252,136 @@ export function extractPdfTextFallback(buf: Buffer): string {
       .map((s) => s.replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .join('\n')
-      .slice(0, 6000);
+      .slice(0, 16000);
 
     return joined;
   } catch {
     return '';
+  }
+}
+
+export function inspectFileBuffer(params: {
+  rawName?: string;
+  declaredMime?: string;
+  buf: Buffer;
+  compactBase64?: string;
+}): ValidatedAttachment {
+  const cleanName = sanitizeFilename(params.rawName);
+  const declaredMime = typeof params.declaredMime === 'string' ? params.declaredMime.trim().toLowerCase() : '';
+  const ext = path.extname(cleanName).toLowerCase();
+  const buf = params.buf;
+
+  if (!buf || buf.length === 0) {
+    throw new Error(`File "${cleanName}" is empty (0 bytes).`);
+  }
+  if (buf.length > MAX_ATTACHMENT_BYTES) {
+    const limitMb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+    throw new Error(`File "${cleanName}" exceeds the ${limitMb} MB upload limit.`);
+  }
+
+  const magic = detectMagicMime(buf);
+  if (!magic.mimeType) {
+    throw new Error(`"${cleanName}": ${magic.error || 'Unsupported or corrupted file.'}`);
+  }
+
+  if (declaredMime && ALLOWED_MIMES.has(declaredMime)) {
+    const normalizedDeclared = declaredMime === 'image/jpg' ? 'image/jpeg' : declaredMime;
+    if (normalizedDeclared !== magic.mimeType) {
+      throw new Error(
+        `File "${cleanName}" content does not match its declared file type (${declaredMime}).`
+      );
+    }
+  }
+
+  if (ext) {
+    const expectedFromExt = ALLOWED_EXT_TO_MIME[ext];
+    if (!expectedFromExt) {
+      throw new Error(
+        `Unsupported file extension "${ext}" for "${cleanName}". Only JPG, JPEG, PNG, WEBP, and PDF files are allowed.`
+      );
+    }
+    if (expectedFromExt !== magic.mimeType) {
+      throw new Error(
+        `File "${cleanName}" does not match its ${ext} extension and may be disguised or corrupted.`
+      );
+    }
+  }
+
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const extractedTextFallback =
+    magic.mimeType === 'application/pdf' ? extractPdfTextFallback(buf) : undefined;
+
+  return {
+    name: cleanName,
+    mimeType: magic.mimeType,
+    dataBase64: params.compactBase64 || buf.toString('base64'),
+    sizeBytes: buf.length,
+    sha256,
+    extractedTextFallback: extractedTextFallback || undefined,
+  };
+}
+
+export function validateUploadedMultipartFiles(
+  files: Array<{ originalname?: string; mimetype?: string; buffer: Buffer }>
+): Array<ValidatedAttachment & { buffer: Buffer }> {
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error('Please attach at least one PDF or image file.');
+  }
+  if (files.length > MAX_ATTACHMENTS_PER_TURN) {
+    throw new Error(`Please attach up to ${MAX_ATTACHMENTS_PER_TURN} images or PDFs at a time.`);
+  }
+
+  return files.map((file) => {
+    const inspected = inspectFileBuffer({
+      rawName: file.originalname,
+      declaredMime: file.mimetype,
+      buf: file.buffer,
+    });
+    return {
+      ...inspected,
+      buffer: file.buffer,
+    };
+  });
+}
+
+function ensureConfinedUploadPath(relOrName: string): string {
+  fs.mkdirSync(UPLOADS_ROOT_DIR, { recursive: true });
+  const resolved = path.resolve(UPLOADS_ROOT_DIR, relOrName);
+  if (!resolved.startsWith(UPLOADS_ROOT_DIR + path.sep)) {
+    throw new Error('Invalid upload storage path.');
+  }
+  return resolved;
+}
+
+export function writeJobAttachmentToDisk(jobId: string, index: number, name: string, buffer: Buffer): string {
+  const safeJob = sanitizeFilename(jobId);
+  const safeName = sanitizeFilename(name);
+  const relPath = path.join(safeJob, `${index}_${safeName}`);
+  const fullPath = ensureConfinedUploadPath(relPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, buffer);
+  return relPath;
+}
+
+export function readJobAttachmentBuffer(relPath: string): Buffer | null {
+  try {
+    const fullPath = ensureConfinedUploadPath(relPath);
+    if (!fs.existsSync(fullPath)) return null;
+    return fs.readFileSync(fullPath);
+  } catch {
+    return null;
+  }
+}
+
+export function deleteJobAttachmentsOnDisk(jobId: string): void {
+  try {
+    const safeJob = sanitizeFilename(jobId);
+    const jobDir = ensureConfinedUploadPath(safeJob);
+    if (fs.existsSync(jobDir)) {
+      fs.rmSync(jobDir, { recursive: true, force: true });
+    }
+  } catch {
+    // ignore cleanup failures
   }
 }
 
@@ -237,7 +400,6 @@ export function validateAndInspectAttachments(
   for (const att of rawAttachments) {
     const cleanName = sanitizeFilename(att?.name);
     const declaredMime = typeof att?.mimeType === 'string' ? att.mimeType.trim().toLowerCase() : '';
-    const ext = path.extname(cleanName).toLowerCase();
 
     let rawBase64 = typeof att?.dataBase64 === 'string' ? att.dataBase64.trim() : '';
     const dataUrlPrefix = rawBase64.match(/^data:[^;]+;base64,/i);
@@ -255,53 +417,14 @@ export function validateAndInspectAttachments(
     }
 
     const buf = Buffer.from(compactBase64, 'base64');
-    if (buf.length === 0) {
-      throw new Error(`File "${cleanName}" is empty (0 bytes).`);
-    }
-    if (buf.length > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`File "${cleanName}" exceeds the 10 MB upload limit.`);
-    }
-
-    const magic = detectMagicMime(buf);
-    if (!magic.mimeType) {
-      throw new Error(`"${cleanName}": ${magic.error || 'Unsupported or corrupted file.'}`);
-    }
-
-    if (declaredMime && ALLOWED_MIMES.has(declaredMime)) {
-      const normalizedDeclared = declaredMime === 'image/jpg' ? 'image/jpeg' : declaredMime;
-      if (normalizedDeclared !== magic.mimeType) {
-        throw new Error(
-          `File "${cleanName}" content does not match its declared file type (${declaredMime}).`
-        );
-      }
-    }
-
-    if (ext) {
-      const expectedFromExt = ALLOWED_EXT_TO_MIME[ext];
-      if (!expectedFromExt) {
-        throw new Error(
-          `Unsupported file extension "${ext}" for "${cleanName}". Only JPG, JPEG, PNG, WEBP, and PDF files are allowed.`
-        );
-      }
-      if (expectedFromExt !== magic.mimeType) {
-        throw new Error(
-          `File "${cleanName}" does not match its ${ext} extension and may be disguised or corrupted.`
-        );
-      }
-    }
-
-    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-    const extractedTextFallback =
-      magic.mimeType === 'application/pdf' ? extractPdfTextFallback(buf) : undefined;
-
-    validated.push({
-      name: cleanName,
-      mimeType: magic.mimeType,
-      dataBase64: compactBase64,
-      sizeBytes: buf.length,
-      sha256,
-      extractedTextFallback: extractedTextFallback || undefined,
-    });
+    validated.push(
+      inspectFileBuffer({
+        rawName: cleanName,
+        declaredMime,
+        buf,
+        compactBase64,
+      })
+    );
   }
 
   return validated;
@@ -355,45 +478,27 @@ export function findActiveDuplicateDocument(
     actions = [];
   }
 
-  if (row.status === 'failed' || row.status === 'discarded') {
-    db.prepare(`DELETE FROM processed_documents WHERE id = ?`).run(row.id);
+  if (row.status !== 'completed' || actions.length === 0) {
+    // Only deduplicate documents that were confirmed and currently have live saved DB records.
+    // Unconfirmed ('needs_review') or discarded/empty documents can be freshly analyzed if re-uploaded.
+    if (row.status === 'failed' || row.status === 'discarded') {
+      db.prepare(`DELETE FROM processed_documents WHERE id = ?`).run(row.id);
+    }
     return null;
   }
 
-  // If the document previously produced saved records, verify at least one still exists.
-  // If user deleted all records created by that document, allow clean re-processing.
-  if (actions.length > 0) {
-    const activeActions = actions.filter(recordStillExistsInDb);
-    if (activeActions.length === 0) {
-      db.prepare(`DELETE FROM processed_documents WHERE id = ?`).run(row.id);
-      return null;
-    }
-    return {
-      fileName: row.file_name,
-      fileHash: row.file_hash,
-      status: row.status,
-      createdAt: row.created_at,
-      actions: activeActions,
-    };
+  // Verify at least one saved record still exists in the database.
+  const activeActions = actions.filter(recordStillExistsInDb);
+  if (activeActions.length === 0) {
+    db.prepare(`DELETE FROM processed_documents WHERE id = ?`).run(row.id);
+    return null;
   }
-
-  // If it was a non-actionable or needs_review document, check whether its conversation still exists
-  if (row.conversation_id) {
-    const convExists = db
-      .prepare(`SELECT id FROM conversations WHERE id = ?`)
-      .get(row.conversation_id) as { id: number } | undefined;
-    if (!convExists) {
-      db.prepare(`DELETE FROM processed_documents WHERE id = ?`).run(row.id);
-      return null;
-    }
-  }
-
   return {
     fileName: row.file_name,
     fileHash: row.file_hash,
     status: row.status,
     createdAt: row.created_at,
-    actions: [],
+    actions: activeActions,
   };
 }
 

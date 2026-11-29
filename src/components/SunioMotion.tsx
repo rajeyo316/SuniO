@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import { getGsap, prefersReducedMotion, runSplitLineReveal } from '../lib/gsap';
 
-export const SUNIO_PRIMARY_LOGO_SRC = '/assets/aistudio/Sunio_primary_logo_png_28a1fbe9.png?v=2';
+export const SUNIO_PRIMARY_LOGO_SRC = '/assets/aistudio/Sunio_loader_logo_transparent.png';
 export const SUNIO_SYMBOL_LOGO_SRC = '/assets/aistudio/Sunio_symbol_logo_png_71d6129f.png';
 
 export function SunioLogo({
@@ -18,10 +18,12 @@ export function SunioLogo({
         <img
           src={SUNIO_SYMBOL_LOGO_SRC}
           alt="Sunio"
-          width={36}
-          height={21}
+          width={42}
+          height={25}
+          loading="eager"
           decoding="async"
-          className="h-[22px] w-auto max-w-[36px] object-contain shrink-0 pointer-events-none"
+          draggable={false}
+          className="h-[25px] w-auto max-w-none object-contain shrink-0 pointer-events-none select-none mix-blend-screen"
         />
       </div>
     );
@@ -32,10 +34,12 @@ export function SunioLogo({
       <img
         src={SUNIO_PRIMARY_LOGO_SRC}
         alt="Sunio"
-        width={100}
-        height={28}
+        width={86}
+        height={25}
+        loading="eager"
         decoding="async"
-        className="h-[28px] w-auto max-w-[116px] object-contain object-left shrink-0 pointer-events-none"
+        draggable={false}
+        className="h-[25px] w-auto max-w-[104px] -translate-y-[0.5px] object-contain object-left shrink-0 pointer-events-none select-none"
       />
     </div>
   );

@@ -19,6 +19,7 @@ import {
 } from './actionEngine.ts';
 import {
   SUNIO_TOOL_DECLARATIONS,
+  getConfiguredGeminiApiKey,
   getRelevantContextFromDb,
   logAndFormatGeminiError,
 } from './conversationIntelligence.ts';
@@ -38,7 +39,7 @@ const LIVE_TRANSCRIBE_MODEL = (
 ).trim();
 
 function createLiveAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getConfiguredGeminiApiKey();
   if (!apiKey) {
     throw new Error(
       'GEMINI_API_KEY is missing. Add GEMINI_API_KEY in AI Studio Settings > Secrets to use Live Talk.'
@@ -714,18 +715,23 @@ async function handleLiveTranscribeConnection(ws: WebSocket, reqUrl: URL): Promi
   });
 }
 
+const eventClients = new Set<WebSocket>();
+
+export function broadcastEventToClients(payload: Record<string, unknown>): void {
+  const serialized = JSON.stringify(payload);
+  for (const client of eventClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(serialized);
+    }
+  }
+}
+
 export function attachWebSocketHandlers(httpServer: HttpServer): void {
   const wss = new WebSocketServer({ noServer: true });
-  const eventClients = new Set<WebSocket>();
 
   onDueReminderBroadcast((reminders) => {
     if (reminders.length === 0) return;
-    const payload = JSON.stringify({ type: 'reminder_due', reminders });
-    for (const client of eventClients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
-    }
+    broadcastEventToClients({ type: 'reminder_due', reminders });
   });
 
   httpServer.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {

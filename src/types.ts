@@ -71,6 +71,7 @@ export interface Conversation {
   created_at: string;
   updated_at: string;
   message_count?: number;
+  matched_snippet?: string | null;
 }
 
 export interface ExecutedActionRecord {
@@ -269,12 +270,56 @@ export interface InboxEventRecord {
   title: string;
   message: string;
   category: string;
-  related_section: ActionTargetSection | null;
+  related_section: ActionTargetSection | 'conversation' | null;
   related_id: number | null;
   delivery_status: string;
   is_read: number;
   created_at: string;
   read_at: string | null;
+}
+
+export type BackgroundJobStatus =
+  | 'queued'
+  | 'uploading'
+  | 'reading'
+  | 'understanding'
+  | 'processing'
+  | 'completed'
+  | 'failed';
+
+export interface BackgroundJobFileMeta {
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+  sizeBytes: number;
+  sha256: string;
+  diskPath?: string;
+}
+
+export interface BackgroundJobRecord {
+  id: string;
+  idempotency_key: string;
+  job_type: 'document_analysis';
+  status: BackgroundJobStatus;
+  stage_label: string;
+  progress: number;
+  user_key: string;
+  conversation_id: number | null;
+  user_message_id: number | null;
+  assistant_message_id: number | null;
+  source: ActionSource;
+  language: AppLanguage;
+  timezone: string;
+  timezone_offset_minutes: number;
+  prompt_text: string;
+  files: BackgroundJobFileMeta[];
+  result_summary: string;
+  document_status: DocumentProcessingStatus | null;
+  pending_count: number;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  completed_at: string | null;
 }
 
 export interface ActivityRecord {

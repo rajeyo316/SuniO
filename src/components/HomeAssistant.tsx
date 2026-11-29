@@ -21,18 +21,8 @@ import {
   ThumbsUpIcon,
   Trash2,
   X,
-  XIcon,
 } from 'lucide-react';
 import { TextReveal } from '@/components/ui/text-reveal';
-import {
-  Attachment,
-  AttachmentAction,
-  AttachmentActions,
-  AttachmentContent,
-  AttachmentMedia,
-  AttachmentSubtitle,
-  AttachmentTitle,
-} from '@/components/ui/attachment';
 import {
   Dialog,
   DialogClose,
@@ -57,6 +47,12 @@ import {
   MessageFooter,
 } from '@/components/ui/message';
 import { api } from '../lib/api';
+import {
+  getUploadTypeLabel,
+  inferAttachmentMimeType,
+  SUPPORTED_UPLOAD_MIME_TYPES,
+} from '../lib/fileUploadValidation';
+import { playBubblePopSoundOnce } from '../lib/soundEffects';
 import { formatCurrencyLabel, formatCurrencySymbol } from '../lib/utils';
 import { LiveTranscribeFallbackClient } from '../lib/liveAudioClient';
 import {
@@ -69,9 +65,8 @@ import {
 import type {
   ActionTargetSection,
   AppLanguage,
-  AssistantAttachmentInput,
+  BackgroundJobRecord,
   ConversationMessage,
-  DocumentProcessingStatus,
   ElevenLabsMessageItem,
   ExecutedActionRecord,
   MessageFeedback,
@@ -90,15 +85,6 @@ import ThoughtLine from './ThoughtLine';
 import VoicePill, { type VoicePillStopReason } from './VoicePill';
 import { MagneticButton, SplitHeading } from './SunioMotion';
 
-type ComposerAttachmentFile = {
-  id: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  dataBase64: string;
-  previewUrl?: string;
-};
-
 function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
@@ -106,44 +92,18 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-const SUPPORTED_UPLOAD_MIME_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'application/pdf',
-]);
-
-function inferAttachmentMimeType(file: File): string {
-  const direct = (file.type || '').trim().toLowerCase();
-  if (direct === 'image/jpg') return 'image/jpeg';
-  if (SUPPORTED_UPLOAD_MIME_TYPES.has(direct)) return direct;
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith('.pdf')) return 'application/pdf';
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  return direct;
-}
-
-function readFileAsBase64DataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      if (!result || commaIdx === -1) {
-        reject(new Error(`Unable to read "${file.name}".`));
-        return;
-      }
-      resolve({
-        dataUrl: result,
-        base64: result.slice(commaIdx + 1),
-      });
-    };
-    reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
-    reader.readAsDataURL(file);
-  });
-}
+type UploadCardItem = {
+  id: string;
+  name: string;
+  fileTypeLabel: string;
+  isPdf: boolean;
+  sizeBytes: number;
+  previewUrl?: string;
+  status: 'uploading' | 'uploaded' | 'failed';
+  progress: number;
+  error?: string;
+  jobId?: string;
+};
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -268,6 +228,10 @@ interface HomeAssistantProps {
   language: AppLanguage;
   conversationId: number | null;
   messages: ConversationMessage[];
+  backgroundJobs?: BackgroundJobRecord[];
+  onJobCreated?: (job: BackgroundJobRecord) => Promise<void>;
+  pendingDroppedBatch?: { id: string; files: File[] } | null;
+  onDroppedBatchConsumed?: (batchId: string) => void;
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotificationPermission: () => Promise<void>;
   onConversationUpdated: (
@@ -289,6 +253,10 @@ function HomeAssistantStage({
   language,
   conversationId,
   messages,
+  backgroundJobs = [],
+  onJobCreated,
+  pendingDroppedBatch = null,
+  onDroppedBatchConsumed,
   notificationPermission,
   onRequestNotificationPermission,
   onConversationUpdated,
@@ -298,16 +266,28 @@ function HomeAssistantStage({
   onSetAgentMicMuted,
 }: HomeAssistantStageProps) {
   const [orbState, setOrbState] = useState<OrbState>('idle');
+  const orbStateRef = useRef<OrbState>('idle');
   const [audioLevel, setAudioLevel] = useState(0);
   const [vadPhase, setVadPhase] = useState<'ready' | 'speaking' | 'paused'>('ready');
   const [liveTranscript, setLiveTranscript] = useState('');
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
-  const [attachedFiles, setAttachedFiles] = useState<ComposerAttachmentFile[]>([]);
-  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const dragCounterRef = useRef(0);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [docStageIdx, setDocStageIdx] = useState(0);
+  const [uploadingFileNames, setUploadingFileNames] = useState<string[]>([]);
+  const [uploadCards, setUploadCards] = useState<UploadCardItem[]>([]);
+  const [uploadLimits, setUploadLimits] = useState<{ maxFileSizeBytes: number; maxFiles: number }>({
+    maxFileSizeBytes: 10 * 1024 * 1024,
+    maxFiles: 5,
+  });
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const replacingCardIdRef = useRef<string | null>(null);
+  const lastConsumedDropIdRef = useRef<string | null>(null);
+  const uploadCardsRef = useRef<UploadCardItem[]>([]);
+  const [, setDocStageIdx] = useState(0);
+  const isOrbStartingRef = useRef(false);
+  const dictatePendingPopRef = useRef(false);
+  const dictateCancelledDuringPopRef = useRef(false);
+  const dictatePopGenRef = useRef(0);
   const [reviewDraftsByMsgId, setReviewDraftsByMsgId] = useState<
     Record<number, Array<ReviewActionDraft & { selected: boolean }>>
   >({});
@@ -404,6 +384,39 @@ function HomeAssistantStage({
   const latestCurrencyRef = useRef(profile?.currency || 'INR');
   const latestNotifPermRef = useRef(notificationPermission);
   const conversationApiRef = useRef<ReturnType<typeof useConversation> | null>(null);
+
+  useEffect(() => {
+    orbStateRef.current = orbState;
+  }, [orbState]);
+
+  useEffect(() => {
+    uploadCardsRef.current = uploadCards;
+  }, [uploadCards]);
+
+  useEffect(() => {
+    let active = true;
+    void api
+      .getUploadConfig()
+      .then((cfg) => {
+        if (!active) return;
+        if (cfg.maxFileSizeBytes > 0 && cfg.maxFiles > 0) {
+          setUploadLimits({
+            maxFileSizeBytes: cfg.maxFileSizeBytes,
+            maxFiles: cfg.maxFiles,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      uploadAbortRef.current?.abort();
+      for (const card of uploadCardsRef.current) {
+        if (card.previewUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(card.previewUrl);
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     latestLanguageRef.current = language;
@@ -1162,31 +1175,62 @@ function HomeAssistantStage({
     }
   }, [messages, orbState]);
 
+  const activeConversationJob = useMemo(() => {
+    const running = backgroundJobs.filter(
+      (j) => j.status !== 'completed' && j.status !== 'failed'
+    );
+    if (running.length === 0) return null;
+    if (conversationId !== null) {
+      return running.find((j) => j.conversation_id === conversationId) ?? null;
+    }
+    return running[0] ?? null;
+  }, [backgroundJobs, conversationId]);
+
+  const otherActiveJobs = useMemo(
+    () =>
+      backgroundJobs.filter(
+        (j) =>
+          j.status !== 'completed' &&
+          j.status !== 'failed' &&
+          j.id !== activeConversationJob?.id
+      ),
+    [activeConversationJob?.id, backgroundJobs]
+  );
+
+  const documentProgressSteps = useMemo(() => {
+    const isUploading = uploadProgress !== null && uploadProgress < 100;
+    const uploadLabel = isUploading
+      ? `Uploading document bytes (${uploadProgress}%)`
+      : 'Uploading document bytes';
+    const jobStatus = activeConversationJob?.status;
+    const stages = [
+      uploadLabel,
+      'Reading pages and tables',
+      'Understanding content & categories',
+      'Preparing confirmation preview',
+    ];
+    let activeIdx = 0;
+    if (isUploading) {
+      activeIdx = 0;
+    } else if (jobStatus === 'queued' || jobStatus === 'reading') {
+      activeIdx = 1;
+    } else if (jobStatus === 'understanding') {
+      activeIdx = 2;
+    } else if (jobStatus === 'processing') {
+      activeIdx = 3;
+    } else {
+      activeIdx = 1;
+    }
+    return stages.map((content, idx) => ({
+      content,
+      status: idx < activeIdx ? 'completed' : idx === activeIdx ? 'in_progress' : 'pending',
+    }));
+  }, [activeConversationJob?.status, uploadProgress]);
+
   const liveProcessSteps: ProcessTraceStep[] = useMemo(() => {
     const raw = (pendingUserTurn?.text || '').trim();
     const preview = raw.length > 46 ? `${raw.slice(0, 43)}...` : raw;
     const parsedPreview = parseLiveUtteranceDeterministically(raw);
-
-    if (pendingUserTurn?.attachmentNames && pendingUserTurn.attachmentNames.length > 0) {
-      const stages = [
-        uploadProgress !== null && uploadProgress < 100
-          ? `Uploading (${uploadProgress}%)`
-          : 'Uploading',
-        'Reading document',
-        'Understanding content',
-        'Organizing information',
-        'Preparing preview',
-      ];
-      const activeIdx =
-        uploadProgress !== null && uploadProgress < 100
-          ? 0
-          : Math.min(4, Math.max(1, docStageIdx));
-      return stages.map((content, idx) => ({
-        content,
-        status:
-          idx < activeIdx ? 'completed' : idx === activeIdx ? 'in_progress' : 'pending',
-      }));
-    }
 
     const steps: string[] = [];
 
@@ -1247,13 +1291,10 @@ function HomeAssistantStage({
     }));
   }, [
     currency,
-    docStageIdx,
-    pendingUserTurn?.attachmentNames,
     pendingUserTurn?.hasAudio,
     pendingUserTurn?.source,
     pendingUserTurn?.text,
     thinkingStepIdx,
-    uploadProgress,
   ]);
 
   const submitToAssistant = useCallback(
@@ -1261,15 +1302,10 @@ function HomeAssistantStage({
       text?: string;
       audioBase64?: string;
       audioMimeType?: string;
-      attachments?: AssistantAttachmentInput[];
       source: 'voice' | 'text';
     }) => {
-      const attachmentNames = (opts.attachments || []).map((a) => a.name);
-      const attachmentLabel =
-        attachmentNames.length > 0 ? `[Attached: ${attachmentNames.join(', ')}]` : '';
       const displayText =
-        [opts.text?.trim(), attachmentLabel].filter(Boolean).join('\n') ||
-        (opts.audioBase64 ? 'Transcribing voice message...' : '');
+        opts.text?.trim() || (opts.audioBase64 ? 'Transcribing voice message...' : '');
 
       setTypedInput('');
       setLiveTranscript('');
@@ -1277,44 +1313,28 @@ function HomeAssistantStage({
       setEditingCalcStepId(null);
       setIsEditingTranscript(false);
       setErrorMessage(null);
-      setDocStageIdx(0);
-      setUploadProgress(attachmentNames.length > 0 ? 5 : null);
       setPendingUserTurn({
         text: displayText,
         source: opts.source,
         hasAudio: Boolean(opts.audioBase64),
-        attachmentNames: attachmentNames.length > 0 ? attachmentNames : undefined,
       });
       setOrbState('understanding');
 
       try {
-        const res = await api.processCommand(
-          {
-            text: opts.text,
-            audioBase64: opts.audioBase64,
-            audioMimeType: opts.audioMimeType,
-            attachments: opts.attachments,
-            source: opts.source,
-            conversationId,
-            language,
-            timezone:
-              typeof Intl !== 'undefined'
-                ? Intl.DateTimeFormat().resolvedOptions().timeZone
-                : 'UTC',
-            timezoneOffsetMinutes: new Date().getTimezoneOffset(),
-            idempotencyKey: makeIdempotencyKey(),
-          },
-          {
-            onUploadProgress: (pct) => {
-              setUploadProgress(pct);
-              if (pct >= 100) {
-                setDocStageIdx((curr) => Math.max(curr, 1));
-              }
-            },
-          }
-        );
-
-        setUploadProgress(null);
+        const res = await api.processCommand({
+          text: opts.text,
+          audioBase64: opts.audioBase64,
+          audioMimeType: opts.audioMimeType,
+          source: opts.source,
+          conversationId,
+          language,
+          timezone:
+            typeof Intl !== 'undefined'
+              ? Intl.DateTimeFormat().resolvedOptions().timeZone
+              : 'UTC',
+          timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+          idempotencyKey: makeIdempotencyKey(),
+        });
 
         const nowIso = new Date().toISOString();
         const userMsg: ConversationMessage = {
@@ -2011,9 +2031,13 @@ function HomeAssistantStage({
       handleStopAgentSession();
       return;
     }
+    if (isOrbStartingRef.current) {
+      return;
+    }
+    isOrbStartingRef.current = true;
 
     // Ensure Tap to Speak hardware/context is completely torn down first
-    if (orbState === 'listening' || isListeningActiveRef.current) {
+    if (orbStateRef.current === 'listening' || isListeningActiveRef.current) {
       await stopListening('cancel');
     } else {
       cleanupAudioHardware();
@@ -2036,6 +2060,13 @@ function HomeAssistantStage({
     setAgentPanelOpen(true);
 
     try {
+      // Play the exact AI bubble pop sound ONCE before microphone capture opens
+      await playBubblePopSoundOnce();
+
+      if (agentSessionGenRef.current !== gen) {
+        return;
+      }
+
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         throw new Error('Microphone access is not supported in this browser.');
       }
@@ -2096,6 +2127,8 @@ function HomeAssistantStage({
           ? err.message
           : 'Unable to connect to ElevenLabs Conversational AI.';
       setAgentError(message);
+    } finally {
+      isOrbStartingRef.current = false;
     }
   }, [
     cleanupAudioHardware,
@@ -2104,7 +2137,6 @@ function HomeAssistantStage({
     handleStopAgentSession,
     isAgentActive,
     onSetAgentMicMuted,
-    orbState,
     setDuckingState,
     stopListening,
   ]);
@@ -2112,24 +2144,61 @@ function HomeAssistantStage({
   const handleVoicePillStart = useCallback(() => {
     setAgentPanelOpen(false);
     setAgentError(null);
-    if (isAgentActive) {
-      void handleStopAgentSession().finally(() => {
-        if (orbState !== 'listening' && orbState !== 'understanding') {
-          void startListening();
-        }
-      });
+
+    if (orbStateRef.current === 'listening' || orbStateRef.current === 'understanding') {
       return;
     }
 
-    if (orbState !== 'listening' && orbState !== 'understanding') {
+    const popGen = ++dictatePopGenRef.current;
+    dictatePendingPopRef.current = true;
+    dictateCancelledDuringPopRef.current = false;
+
+    const beginAfterPop = async () => {
+      try {
+        if (isAgentActive) {
+          await handleStopAgentSession();
+        }
+        // Play the exact AI bubble pop sound ONCE before microphone capture begins
+        await playBubblePopSoundOnce();
+      } finally {
+        if (dictatePopGenRef.current === popGen) {
+          dictatePendingPopRef.current = false;
+        }
+      }
+
+      if (
+        dictatePopGenRef.current !== popGen ||
+        dictateCancelledDuringPopRef.current ||
+        orbStateRef.current === 'listening' ||
+        orbStateRef.current === 'understanding'
+      ) {
+        return;
+      }
       void startListening();
-    }
-  }, [handleStopAgentSession, isAgentActive, orbState, startListening]);
+    };
+
+    void beginAfterPop();
+  }, [handleStopAgentSession, isAgentActive, startListening]);
 
   const handleVoicePillStop = useCallback(
     ({ reason }: { reason: VoicePillStopReason; duration: number }) => {
-      if (reason === 'disabled' || reason === 'unmount') return;
-      if (orbState !== 'listening' && !isListeningActiveRef.current) return;
+      if (reason === 'disabled' || reason === 'unmount') {
+        if (dictatePendingPopRef.current) {
+          dictateCancelledDuringPopRef.current = true;
+          dictatePopGenRef.current += 1;
+          dictatePendingPopRef.current = false;
+        }
+        return;
+      }
+
+      if (dictatePendingPopRef.current) {
+        dictateCancelledDuringPopRef.current = true;
+        dictatePopGenRef.current += 1;
+        dictatePendingPopRef.current = false;
+        return;
+      }
+
+      if (orbStateRef.current !== 'listening' && !isListeningActiveRef.current) return;
 
       if (reason === 'cancel' || reason === 'escape' || reason === 'blur' || reason === 'mic-denied') {
         void stopListening('cancel');
@@ -2137,7 +2206,7 @@ function HomeAssistantStage({
         void stopListening('submit');
       }
     },
-    [orbState, stopListening]
+    [stopListening]
   );
 
   const handleOrbClick = () => {
@@ -2145,129 +2214,272 @@ function HomeAssistantStage({
       setUserAgentMicMuted((prev) => !prev);
       return;
     }
-    if (isAgentConnecting) return;
+    if (isAgentConnecting || isOrbStartingRef.current) return;
 
     void handleStartAgentSession();
   };
 
   const canSendComposer =
-    (typedInput.trim().length > 0 || attachedFiles.length > 0) &&
-    orbState !== 'understanding';
+    typedInput.trim().length > 0 &&
+    orbState !== 'understanding' &&
+    uploadProgress === null;
+
+  const removeUploadCard = useCallback((cardId: string) => {
+    setUploadCards((prev) => {
+      const target = prev.find((c) => c.id === cardId);
+      if (target?.status === 'uploading') {
+        uploadAbortRef.current?.abort();
+      }
+      if (target?.previewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((c) => c.id !== cardId);
+    });
+  }, []);
+
+  const replaceUploadCard = useCallback((cardId: string) => {
+    const target = uploadCardsRef.current.find((c) => c.id === cardId);
+    if (target?.status === 'uploading') {
+      uploadAbortRef.current?.abort();
+    }
+    replacingCardIdRef.current = cardId;
+    composerFileInputRef.current?.click();
+  }, []);
 
   const processSelectedFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
       if (files.length === 0) return;
 
-      const remainingSlots = Math.max(0, 5 - attachedFiles.length);
-      if (remainingSlots <= 0) {
-        setErrorMessage('You can attach up to 5 images or PDFs per message.');
+      const replaceId = replacingCardIdRef.current;
+      replacingCardIdRef.current = null;
+
+      if (uploadProgress !== null) {
+        setErrorMessage('A document upload is currently in progress. Please wait or cancel it first.');
         return;
       }
 
-      const toProcess = files.slice(0, remainingSlots);
-      const loaded: ComposerAttachmentFile[] = [];
+      const maxFiles = uploadLimits.maxFiles || 5;
+      const maxBytes = uploadLimits.maxFileSizeBytes || 10 * 1024 * 1024;
+      const maxMbLabel = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+
+      const toProcess = files.slice(0, maxFiles);
+      const validFiles: File[] = [];
+      const validCardIds: string[] = [];
+      const newCards: UploadCardItem[] = [];
+      let rejectedMessage: string | null =
+        files.length > maxFiles ? `You can upload up to ${maxFiles} images or PDFs at a time.` : null;
 
       for (const file of toProcess) {
         const mimeType = inferAttachmentMimeType(file);
         const isSupported = SUPPORTED_UPLOAD_MIME_TYPES.has(mimeType);
+        const isPdf = mimeType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+        const typeLabel = getUploadTypeLabel(mimeType, file.name);
+        const cardId = makeIdempotencyKey();
+
         if (!isSupported) {
-          setErrorMessage(
-            `Unsupported file "${file.name}". Please upload JPG, JPEG, PNG, WEBP, or PDF files.`
-          );
+          const msg = `Unsupported file "${file.name}". Please upload JPG, JPEG, PNG, WEBP, or PDF files.`;
+          rejectedMessage = rejectedMessage || msg;
+          newCards.push({
+            id: cardId,
+            name: file.name,
+            fileTypeLabel: typeLabel,
+            isPdf,
+            sizeBytes: file.size,
+            status: 'failed',
+            progress: 0,
+            error: msg,
+          });
           continue;
         }
         if (file.size <= 0) {
-          setErrorMessage(`"${file.name}" is empty.`);
-          continue;
-        }
-        if (file.size > 10 * 1024 * 1024) {
-          setErrorMessage(`"${file.name}" exceeds the 10 MB limit.`);
-          continue;
-        }
-        try {
-          const { dataUrl, base64 } = await readFileAsBase64DataUrl(file);
-          loaded.push({
-            id: makeIdempotencyKey(),
+          const msg = `"${file.name}" is empty (0 bytes).`;
+          rejectedMessage = rejectedMessage || msg;
+          newCards.push({
+            id: cardId,
             name: file.name,
-            mimeType,
-            size: file.size,
-            dataBase64: base64,
-            previewUrl: mimeType.startsWith('image/') ? dataUrl : undefined,
+            fileTypeLabel: typeLabel,
+            isPdf,
+            sizeBytes: file.size,
+            status: 'failed',
+            progress: 0,
+            error: msg,
           });
-        } catch (err: unknown) {
-          setErrorMessage(err instanceof Error ? err.message : `Failed to read "${file.name}".`);
+          continue;
         }
+        if (file.size > maxBytes) {
+          const msg = `"${file.name}" exceeds the ${maxMbLabel} MB limit.`;
+          rejectedMessage = rejectedMessage || msg;
+          newCards.push({
+            id: cardId,
+            name: file.name,
+            fileTypeLabel: typeLabel,
+            isPdf,
+            sizeBytes: file.size,
+            status: 'failed',
+            progress: 0,
+            error: msg,
+          });
+          continue;
+        }
+
+        const previewUrl =
+          mimeType.startsWith('image/') && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(file)
+            : undefined;
+        validFiles.push(file);
+        validCardIds.push(cardId);
+        newCards.push({
+          id: cardId,
+          name: file.name,
+          fileTypeLabel: typeLabel,
+          isPdf,
+          sizeBytes: file.size,
+          previewUrl,
+          status: 'uploading',
+          progress: 5,
+        });
       }
 
-      if (loaded.length > 0) {
-        setErrorMessage(null);
-        setAttachedFiles((current) => [...current, ...loaded]);
+      // If replacing a card, revoke its old preview URL and swap cleanly
+      setUploadCards((prev) => {
+        const filtered = replaceId
+          ? prev.filter((c) => {
+              if (c.id === replaceId && c.previewUrl?.startsWith('blob:')) {
+                URL.revokeObjectURL(c.previewUrl);
+              }
+              return c.id !== replaceId;
+            })
+          : prev.filter((c) => c.status === 'uploading');
+        return [...filtered, ...newCards];
+      });
+
+      if (validFiles.length === 0) {
+        if (rejectedMessage) {
+          setErrorMessage(rejectedMessage);
+        }
+        return;
+      }
+
+      const promptText = typedInput.trim();
+      setTypedInput('');
+      setLiveTranscript('');
+      setCustomCalcSteps(null);
+      setEditingCalcStepId(null);
+      setIsEditingTranscript(false);
+      if (isAgentActive) {
+        void handleStopAgentSession();
+      }
+      setAgentPanelOpen(false);
+      setAgentError(null);
+      setErrorMessage(rejectedMessage);
+      setUploadingFileNames(validFiles.map((f) => f.name));
+      setUploadProgress(5);
+
+      const abortController = new AbortController();
+      uploadAbortRef.current = abortController;
+      const validIdSet = new Set(validCardIds);
+
+      try {
+        const res = await api.uploadDocumentJob(
+          {
+            files: validFiles,
+            text: promptText || undefined,
+            source: 'text',
+            conversationId,
+            language,
+            idempotencyKey: makeIdempotencyKey(),
+          },
+          {
+            signal: abortController.signal,
+            onUploadProgress: (pct) => {
+              setUploadProgress(pct);
+              setUploadCards((prev) =>
+                prev.map((c) => (validIdSet.has(c.id) ? { ...c, progress: pct } : c))
+              );
+            },
+          }
+        );
+
+        uploadAbortRef.current = null;
+        setUploadProgress(null);
+        setUploadingFileNames([]);
+        setUploadCards((prev) =>
+          prev.map((c) =>
+            validIdSet.has(c.id)
+              ? { ...c, status: 'uploaded', progress: 100, jobId: res.job.id, error: undefined }
+              : c
+          )
+        );
+        if (onJobCreated) {
+          await onJobCreated(res.job);
+        }
+      } catch (err: unknown) {
+        uploadAbortRef.current = null;
+        setUploadProgress(null);
+        setUploadingFileNames([]);
+        const errMsg =
+          err instanceof Error ? err.message : 'Unable to upload file for analysis.';
+        if (errMsg === 'Upload cancelled.') {
+          setUploadCards((prev) =>
+            prev.filter((c) => {
+              if (validIdSet.has(c.id) && c.previewUrl?.startsWith('blob:')) {
+                URL.revokeObjectURL(c.previewUrl);
+              }
+              return !validIdSet.has(c.id);
+            })
+          );
+          return;
+        }
+        setUploadCards((prev) =>
+          prev.map((c) =>
+            validIdSet.has(c.id) ? { ...c, status: 'failed', error: errMsg } : c
+          )
+        );
+        setErrorMessage(errMsg);
       }
     },
-    [attachedFiles.length]
+    [
+      conversationId,
+      handleStopAgentSession,
+      isAgentActive,
+      language,
+      onJobCreated,
+      typedInput,
+      uploadLimits.maxFileSizeBytes,
+      uploadLimits.maxFiles,
+      uploadProgress,
+    ]
   );
+
+  useEffect(() => {
+    if (!pendingDroppedBatch || pendingDroppedBatch.files.length === 0) return;
+    if (lastConsumedDropIdRef.current === pendingDroppedBatch.id) return;
+    lastConsumedDropIdRef.current = pendingDroppedBatch.id;
+    onDroppedBatchConsumed?.(pendingDroppedBatch.id);
+    void processSelectedFiles(pendingDroppedBatch.files);
+  }, [onDroppedBatchConsumed, pendingDroppedBatch, processSelectedFiles]);
 
   const handleComposerAttach = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const selected = event.target.files;
     if (!selected || selected.length === 0) return;
-    await processSelectedFiles(selected);
+    // Copy FileList before clearing input.value so live FileList isn't cleared prior to reading
+    const pickedFiles = Array.from(selected);
     event.target.value = '';
-  };
-
-  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer?.types?.includes('Files')) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current += 1;
-    setIsDraggingFiles(true);
-  };
-
-  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer?.types?.includes('Files')) return;
-    e.preventDefault();
-    e.stopPropagation();
-  };
-
-  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer?.types?.includes('Files')) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
-    if (dragCounterRef.current === 0) {
-      setIsDraggingFiles(false);
-    }
-  };
-
-  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer?.files?.length) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current = 0;
-    setIsDraggingFiles(false);
-    if (orbState === 'understanding') return;
-    void processSelectedFiles(e.dataTransfer.files);
+    await processSelectedFiles(pickedFiles);
   };
 
   const handleTextSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const cleaned = typedInput.trim();
-    if ((!cleaned && attachedFiles.length === 0) || orbState === 'understanding') return;
-    const attachmentsPayload: AssistantAttachmentInput[] = attachedFiles.map((f) => ({
-      name: f.name,
-      mimeType: f.mimeType,
-      size: f.size,
-      dataBase64: f.dataBase64,
-    }));
+    if (!cleaned || orbState === 'understanding' || uploadProgress !== null) return;
     if (isAgentActive) {
-      handleStopAgentSession();
+      void handleStopAgentSession();
     }
     setAgentPanelOpen(false);
     setAgentError(null);
-    setAttachedFiles([]);
     void submitToAssistant({
-      text: cleaned || undefined,
-      attachments: attachmentsPayload.length > 0 ? attachmentsPayload : undefined,
+      text: cleaned,
       source: 'text',
     });
   };
@@ -3146,7 +3358,7 @@ function HomeAssistantStage({
                 className="h-8 gap-1.5 rounded-lg border-white/20 bg-white/[0.06] text-white hover:bg-white/[0.14] hover:border-white/30 px-3.5 text-[12.5px] font-medium"
               >
                 <Check className="w-3.5 h-3.5" />
-                {isConfirming ? 'Saving…' : 'Confirm'}
+                {isConfirming ? 'Saving…' : 'Confirm & Save'}
               </Button>
             </>
           )}
@@ -3236,7 +3448,11 @@ function HomeAssistantStage({
     );
   };
 
-  const hasConversationHistory = messages.length > 0 || pendingUserTurn !== null;
+  const hasConversationHistory =
+    messages.length > 0 ||
+    pendingUserTurn !== null ||
+    uploadProgress !== null ||
+    activeConversationJob !== null;
   const hasAgentView =
     isAgentActive || (agentPanelOpen && (agentMessages.length > 0 || Boolean(agentError)));
   const isOrbDocked =
@@ -3252,28 +3468,8 @@ function HomeAssistantStage({
 
   return (
     <div
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDropFiles}
       className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-transparent"
     >
-      {isDraggingFiles && (
-        <div
-          aria-live="polite"
-          className="absolute inset-3 z-50 rounded-2xl bg-[#030304]/92 backdrop-blur-md border-2 border-dashed border-[#2F6BFF]/75 flex flex-col items-center justify-center gap-3 pointer-events-none"
-        >
-          <div className="w-12 h-12 rounded-full bg-[#2F6BFF]/15 border border-[#2F6BFF]/40 flex items-center justify-center text-[#87CEFA]">
-            <PaperclipIcon className="w-5 h-5" />
-          </div>
-          <p className="text-[15px] font-medium text-white">
-            Drop images or PDFs to analyze &amp; save
-          </p>
-          <p className="text-[12.5px] text-[#686c76]">
-            Supports JPG, JPEG, PNG, WEBP, and PDF up to 10 MB
-          </p>
-        </div>
-      )}
       {/* Top atmospheric blue-violet subtle light */}
       <div
         aria-hidden="true"
@@ -3781,6 +3977,22 @@ function HomeAssistantStage({
                       );
                     })}
 
+                    {/* Immediate Optimistic Uploading User Message (before server returns 202) */}
+                    {uploadProgress !== null && uploadingFileNames.length > 0 && !pendingUserTurn && (
+                      <div className="flex flex-col items-end">
+                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#030304] backdrop-blur-md text-white border border-[#121215]">
+                          <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
+                            <span>You</span>
+                            <span>·</span>
+                            <span>document</span>
+                          </div>
+                          <p className="leading-[1.6] whitespace-pre-wrap">
+                            {`[Attached: ${uploadingFileNames.join(', ')}]`}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Immediate Optimistic User Message */}
                     {pendingUserTurn && (
                       <div className="flex flex-col items-end">
@@ -3808,35 +4020,71 @@ function HomeAssistantStage({
                       </div>
                     )}
 
-                    {/* Live ThoughtLine & Real Upload Progress While Thinking */}
+                    {/* Reconnectable Background Document Analysis Progress */}
+                    {(uploadProgress !== null || activeConversationJob !== null) && (
+                      <div className="w-full rounded-2xl bg-[#030304]/90 border border-[#1a2234] px-4 py-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <FileTextIcon className="w-4 h-4 text-[#87CEFA] shrink-0" />
+                            <span className="text-[13px] font-medium text-white truncate">
+                              {activeConversationJob
+                                ? activeConversationJob.files
+                                    .map((f) => `${f.name} (${formatFileSize(f.sizeBytes)})`)
+                                    .join(', ')
+                                : uploadingFileNames.join(', ')}
+                            </span>
+                          </div>
+                          <span className="text-[11px] uppercase tracking-[0.08em] text-[#87CEFA] tabular-nums shrink-0">
+                            {uploadProgress !== null && uploadProgress < 100
+                              ? `Uploading · ${uploadProgress}%`
+                              : activeConversationJob
+                              ? `${activeConversationJob.status} · ${activeConversationJob.progress}%`
+                              : 'Starting analysis…'}
+                          </span>
+                        </div>
+
+                        <div className="h-[3px] w-full rounded-full bg-[#121215] overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#87CEFA] transition-[width] duration-300"
+                            style={{
+                              width: `${
+                                uploadProgress !== null
+                                  ? uploadProgress
+                                  : Math.max(12, activeConversationJob?.progress ?? 12)
+                              }%`,
+                            }}
+                          />
+                        </div>
+
+                        <ThoughtLine
+                          working={true}
+                          steps={documentProgressSteps.map((s) => s.content)}
+                          label={
+                            uploadProgress !== null && uploadProgress < 100
+                              ? `Uploading (${uploadProgress}%)…`
+                              : activeConversationJob?.stage_label || 'Reading document…'
+                          }
+                          doneLabel="Processed in"
+                          glyph="sparkle"
+                          fontSize={14}
+                          breathPeriod={1.6}
+                          breathDepth={0.45}
+                          settleDuration={350}
+                          settleBlur={2}
+                          collapsible
+                          collapseOnSettle={false}
+                          showTimer
+                        />
+                      </div>
+                    )}
+
+                    {/* Live ThoughtLine While Understanding Text or Voice Commands */}
                     {orbState === 'understanding' && (
                       <div className="w-full px-1 space-y-2">
-                        {uploadProgress !== null && (
-                          <div className="max-w-[320px] space-y-1">
-                            <div className="flex items-center justify-between text-[11px] text-[#87CEFA] tabular-nums">
-                              <span>
-                                {uploadProgress < 100
-                                  ? 'Uploading file(s)…'
-                                  : 'Upload complete · analyzing'}
-                              </span>
-                              <span>{uploadProgress}%</span>
-                            </div>
-                            <div className="h-[3px] w-full rounded-full bg-[#121215] overflow-hidden">
-                              <div
-                                className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#87CEFA] transition-[width] duration-150"
-                                style={{ width: `${uploadProgress}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
                         <ThoughtLine
                           working={true}
                           steps={liveProcessSteps.map((s) => s.content)}
-                          label={
-                            pendingUserTurn?.attachmentNames?.length
-                              ? 'Reading document…'
-                              : 'Thinking…'
-                          }
+                          label="Thinking…"
                           doneLabel="Thought for"
                           glyph="sparkle"
                           fontSize={15}
@@ -3981,52 +4229,177 @@ function HomeAssistantStage({
             onRemoveStep={handleRemoveCalcStep}
           />
 
+          {otherActiveJobs.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#04060a]/90 border border-white/[0.08] px-3 py-1.5 text-[12px] text-[#9ea3b0]">
+              <span className="inline-flex items-center gap-2 truncate">
+                <LoaderCircleIcon className="w-3.5 h-3.5 text-[#87CEFA] animate-spin shrink-0" />
+                <span className="truncate">
+                  {otherActiveJobs[0].files.map((f) => f.name).join(', ') || 'Document'} ·{' '}
+                  {otherActiveJobs[0].stage_label} ({otherActiveJobs[0].progress}%)
+                </span>
+              </span>
+              {otherActiveJobs[0].conversation_id && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onNavigateSection('conversation', otherActiveJobs[0].conversation_id ?? undefined)
+                  }
+                  className="text-[#87CEFA] hover:underline shrink-0 cursor-pointer"
+                >
+                  Open
+                </button>
+              )}
+            </div>
+          )}
+
+          <input
+            ref={composerFileInputRef}
+            type="file"
+            accept="application/pdf,.pdf,image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            multiple
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={(e) => void handleComposerAttach(e)}
+          />
           <form ref={composerFormRef} onSubmit={handleTextSubmit}>
-            <input
-              ref={composerFileInputRef}
-              type="file"
-              accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
-              multiple
-              className="sr-only"
-              tabIndex={-1}
-              onChange={(e) => void handleComposerAttach(e)}
-            />
             <InputGroup>
-              {attachedFiles.length > 0 && (
-                <InputGroupAddon align="block-start" className="flex-wrap">
-                  {attachedFiles.map((file) => (
-                    <Attachment key={file.id} size="sm">
-                      <AttachmentMedia>
-                        {file.previewUrl ? (
-                          <img
-                            src={file.previewUrl}
-                            alt={file.name}
-                            className="w-5 h-5 rounded object-cover"
-                          />
-                        ) : (
-                          <FileTextIcon />
-                        )}
-                      </AttachmentMedia>
-                      <AttachmentContent>
-                        <AttachmentTitle>{file.name}</AttachmentTitle>
-                        <AttachmentSubtitle>{formatFileSize(file.size)}</AttachmentSubtitle>
-                      </AttachmentContent>
-                      <AttachmentActions>
-                        <AttachmentAction
-                          aria-label={`Remove ${file.name}`}
-                          onClick={() =>
-                            setAttachedFiles((current) =>
-                              current.filter((item) => item.id !== file.id)
-                            )
-                          }
-                        >
-                          <XIcon />
-                        </AttachmentAction>
-                      </AttachmentActions>
-                    </Attachment>
-                  ))}
+              {uploadCards.length > 0 && (
+                <InputGroupAddon align="block-start" className="flex-wrap gap-2">
+                  {uploadCards.map((card) => {
+                    const linkedJob = card.jobId
+                      ? backgroundJobs.find((j) => j.id === card.jobId)
+                      : undefined;
+                    const effectiveFailed =
+                      card.status === 'failed' || linkedJob?.status === 'failed';
+                    const effectiveError = card.error || linkedJob?.error;
+                    const isUploadingCard = card.status === 'uploading';
+                    const isJobRunning =
+                      Boolean(linkedJob) &&
+                      linkedJob?.status !== 'completed' &&
+                      linkedJob?.status !== 'failed';
+                    const isComplete = linkedJob?.status === 'completed';
+
+                    return (
+                      <div
+                        key={card.id}
+                        className={`flex items-center gap-2.5 rounded-xl border px-2.5 py-2 max-w-full sm:max-w-[340px] ${
+                          effectiveFailed
+                            ? 'bg-red-500/[0.07] border-red-500/35'
+                            : isComplete
+                            ? 'bg-emerald-500/[0.06] border-emerald-500/30'
+                            : 'bg-[#07080c] border-white/[0.12]'
+                        }`}
+                      >
+                        <div className="w-9 h-9 rounded-lg bg-[#0c0e14] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
+                          {card.previewUrl ? (
+                            <img
+                              src={card.previewUrl}
+                              alt={card.name}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center justify-center leading-none">
+                              <FileTextIcon
+                                className={`w-4 h-4 ${
+                                  card.isPdf ? 'text-[#87CEFA]' : 'text-[#9ea3b0]'
+                                }`}
+                              />
+                              <span className="text-[8px] font-semibold tracking-wider text-[#87CEFA] mt-0.5">
+                                {card.fileTypeLabel}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[12.5px] font-medium text-white truncate">
+                              {card.name}
+                            </span>
+                            <span className="text-[10.5px] uppercase tracking-wider text-[#686c76] shrink-0">
+                              {card.fileTypeLabel}
+                              {card.sizeBytes > 0 ? ` · ${formatFileSize(card.sizeBytes)}` : ''}
+                            </span>
+                          </div>
+
+                          {(isUploadingCard || isJobRunning) && (
+                            <div className="space-y-1">
+                              <div className="h-[2.5px] w-full rounded-full bg-white/[0.08] overflow-hidden">
+                                <div
+                                  className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#87CEFA] transition-[width] duration-200"
+                                  style={{
+                                    width: `${
+                                      isUploadingCard
+                                        ? card.progress
+                                        : Math.max(15, linkedJob?.progress ?? 20)
+                                    }%`,
+                                  }}
+                                />
+                              </div>
+                              <p className="text-[11px] text-[#87CEFA] truncate tabular-nums">
+                                {isUploadingCard
+                                  ? `Uploading ${card.progress}%`
+                                  : `Uploaded · ${linkedJob?.stage_label || 'Analyzing…'} (${linkedJob?.progress ?? 0}%)`}
+                              </p>
+                            </div>
+                          )}
+
+                          {!isUploadingCard && !isJobRunning && !effectiveFailed && (
+                            <p className="text-[11px] text-emerald-300 flex items-center gap-1 truncate">
+                              <Check className="w-3 h-3 shrink-0" />
+                              <span className="truncate">
+                                {isComplete
+                                  ? linkedJob && linkedJob.pending_count > 0
+                                    ? `Uploaded · ${linkedJob.pending_count} ready to Confirm & Save`
+                                    : 'Uploaded · Analysis complete'
+                                  : 'Uploaded · Starting analysis'}
+                              </span>
+                            </p>
+                          )}
+
+                          {effectiveFailed && (
+                            <p className="text-[11px] text-red-300 flex items-center gap-1 truncate" title={effectiveError || undefined}>
+                              <CircleAlertIcon className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{effectiveError || 'Upload failed'}</span>
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              replaceUploadCard(card.id);
+                            }}
+                            aria-label={`Replace ${card.name}`}
+                            title="Replace file"
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[#9ea3b0] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                          >
+                            <RefreshCcwIcon className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              removeUploadCard(card.id);
+                            }}
+                            aria-label={`Remove ${card.name}`}
+                            title={isUploadingCard ? 'Cancel upload' : 'Remove'}
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[#9ea3b0] hover:text-red-300 hover:bg-red-500/15 transition-colors cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </InputGroupAddon>
               )}
+
               <div className="relative w-full">
                 <InputGroupTextarea
                   value={typedInput}
@@ -4051,12 +4424,18 @@ function HomeAssistantStage({
               </div>
               <InputGroupAddon align="block-end">
                 <InputGroupButton
+                  type="button"
                   size="icon-sm"
                   variant="outline"
                   className="rounded-full"
                   aria-label="Attach image or PDF"
-                  disabled={orbState === 'understanding'}
-                  onClick={() => composerFileInputRef.current?.click()}
+                  disabled={uploadProgress !== null}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    replacingCardIdRef.current = null;
+                    composerFileInputRef.current?.click();
+                  }}
                 >
                   <PaperclipIcon />
                 </InputGroupButton>

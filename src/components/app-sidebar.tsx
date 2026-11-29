@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   ChevronsUpDown,
@@ -9,10 +9,12 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Receipt,
+  Search,
   Settings,
   ShoppingBasket,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -40,6 +42,7 @@ import {
   SidebarTrigger,
   useSidebar,
 } from '@/components/ui/sidebar';
+import { api } from '../lib/api';
 import type { Conversation, UserProfile, WorkspaceSection } from '../types';
 import { SunioLogo } from './SunioMotion';
 
@@ -89,6 +92,121 @@ export function AppSidebar({
   const { state, isMobile, setOpen, setOpenMobile } = useSidebar();
   const isCollapsed = state === 'collapsed' && !isMobile;
 
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [remoteSearchResults, setRemoteSearchResults] = useState<Conversation[] | null>(null);
+  const [isSearchingRemote, setIsSearchingRemote] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isCollapsed && isSearchOpen) {
+      setIsSearchOpen(false);
+      setSearchQuery('');
+      setRemoteSearchResults(null);
+    }
+  }, [isCollapsed, isSearchOpen]);
+
+  useEffect(() => {
+    if (!isSearchOpen || isCollapsed) return;
+    const raf = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isSearchOpen, isCollapsed]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        if (isMobile) {
+          setOpenMobile(true);
+          setIsSearchOpen(true);
+          return;
+        }
+        if (isCollapsed) {
+          setOpen(true);
+        }
+        setIsSearchOpen(true);
+        window.requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+        });
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isCollapsed, isMobile, setOpen, setOpenMobile]);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!isSearchOpen || !trimmed) {
+      setRemoteSearchResults(null);
+      setIsSearchingRemote(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearchingRemote(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchConversations(trimmed)
+        .then((rows) => {
+          if (!cancelled) {
+            setRemoteSearchResults(rows);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteSearchResults(null);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setIsSearchingRemote(false);
+          }
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isSearchOpen, searchQuery]);
+
+  const localFilteredConversations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter((conv) => conv.title.toLowerCase().includes(q));
+  }, [conversations, searchQuery]);
+
+  const displayedSearchResults = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q) return [];
+    if (remoteSearchResults) {
+      const seen = new Set(remoteSearchResults.map((c) => c.id));
+      const extras = localFilteredConversations.filter((c) => !seen.has(c.id));
+      return [...remoteSearchResults, ...extras];
+    }
+    return localFilteredConversations;
+  }, [searchQuery, remoteSearchResults, localFilteredConversations]);
+
+  const handleToggleSearch = () => {
+    if (isSearchOpen) {
+      setIsSearchOpen(false);
+      setSearchQuery('');
+      setRemoteSearchResults(null);
+    } else {
+      setIsSearchOpen(true);
+    }
+  };
+
+  const handleSelectSearchResult = (id: number) => {
+    onSelectConversation(id);
+    setIsSearchOpen(false);
+    setSearchQuery('');
+    setRemoteSearchResults(null);
+    if (isMobile) setOpenMobile(false);
+  };
+
   const handleNavClick = (section: WorkspaceSection) => {
     onSelectSection(section);
     if (isMobile) setOpenMobile(false);
@@ -104,14 +222,14 @@ export function AppSidebar({
 
   return (
     <Sidebar collapsible="icon">
-      {/* Header: Sunio Primary Logo + white Sidebar Toggle (collapsed shows symbol only, hover smoothly reveals white toggle) */}
+      {/* Header: Sunio Primary Logo + Search & Sidebar Toggle (collapsed shows symbol only, hover smoothly reveals white toggle) */}
       <SidebarHeader
         className={`!flex-row items-center border-b border-[#121215] h-14 min-h-14 !py-0 ${
-          isCollapsed ? 'justify-center !px-2' : 'justify-between gap-2 !pl-[23px] !pr-3'
+          isCollapsed ? 'justify-center !px-2' : 'justify-between gap-2 !pl-[23px] !pr-2.5'
         }`}
       >
         {isCollapsed ? (
-          <div className="group/symbol relative flex h-10 w-10 items-center justify-center rounded-xl">
+          <div className="group/symbol relative flex h-10 w-12 items-center justify-center rounded-xl">
             <button
               type="button"
               onClick={handleNewChat}
@@ -128,15 +246,112 @@ export function AppSidebar({
             <button
               type="button"
               onClick={handleNewChat}
-              className="cursor-pointer focus:outline-none flex items-center justify-start min-w-0 py-1"
+              className="cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6BFF]/60 rounded-md h-9 flex items-center justify-start min-w-0 transition-opacity duration-150 hover:opacity-85"
               aria-label="Sunio New Conversation"
             >
               <SunioLogo compact={false} />
             </button>
-            <SidebarTrigger className="hidden md:inline-flex shrink-0" />
+            <div className="flex items-center gap-1 shrink-0 mr-8 md:mr-0">
+              <button
+                type="button"
+                onClick={handleToggleSearch}
+                aria-label="Search chats"
+                aria-expanded={isSearchOpen}
+                title="Search chats (⌘K)"
+                className={`inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6BFF]/60 ${
+                  isSearchOpen
+                    ? 'bg-white/[0.12] text-white border-white/[0.22]'
+                    : 'text-[#a1a5b0] hover:text-white hover:bg-white/[0.1] border-transparent hover:border-white/[0.16]'
+                }`}
+              >
+                <Search className="w-[15.5px] h-[15.5px] stroke-[1.85]" />
+              </button>
+              <SidebarTrigger className="hidden md:inline-flex shrink-0" />
+            </div>
           </>
         )}
       </SidebarHeader>
+
+      {isSearchOpen && !isCollapsed && (
+        <div className="border-b border-[#121215] bg-[#020203] px-2.5 py-2 shrink-0">
+          <div className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-2.5 w-3.5 h-3.5 text-[#686c76]" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  if (searchQuery) {
+                    setSearchQuery('');
+                    setRemoteSearchResults(null);
+                  } else {
+                    setIsSearchOpen(false);
+                  }
+                }
+              }}
+              placeholder="Search chats..."
+              aria-label="Search chats"
+              className="h-8 w-full rounded-lg border border-[#1a1a20] bg-[#060608] pl-8 pr-7 text-[12.5px] text-white placeholder:text-[#686c76] focus:border-[#2F6BFF]/70 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (searchQuery) {
+                  setSearchQuery('');
+                  setRemoteSearchResults(null);
+                  searchInputRef.current?.focus();
+                } else {
+                  setIsSearchOpen(false);
+                }
+              }}
+              aria-label={searchQuery ? 'Clear search' : 'Close search'}
+              className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded text-[#686c76] hover:text-white hover:bg-white/[0.08] cursor-pointer"
+            >
+              <X className="w-3 h-3 stroke-[1.9]" />
+            </button>
+          </div>
+
+          {searchQuery.trim().length > 0 && (
+            <div className="mt-2 max-h-56 overflow-y-auto scrollbar-none space-y-0.5">
+              {displayedSearchResults.length === 0 ? (
+                <p className="px-2 py-2 text-[12px] text-[#686c76]">
+                  {isSearchingRemote ? 'Searching chats...' : `No chats found for "${searchQuery.trim()}"`}
+                </p>
+              ) : (
+                displayedSearchResults.map((conv) => {
+                  const isSelected =
+                    activeSection === 'conversation' && activeConversationId === conv.id;
+                  return (
+                    <button
+                      key={`search-${conv.id}`}
+                      type="button"
+                      onClick={() => handleSelectSearchResult(conv.id)}
+                      className={`w-full flex flex-col items-start gap-0.5 rounded-lg px-2.5 py-1.5 text-left transition-colors cursor-pointer border ${
+                        isSelected
+                          ? 'bg-[#08080c] text-white border-[#1f222c]'
+                          : 'text-[#c2c6d0] hover:bg-[#070709] hover:text-white border-transparent'
+                      }`}
+                    >
+                      <div className="flex w-full items-center gap-2 min-w-0">
+                        <MessageSquare className="w-3.5 h-3.5 shrink-0 text-[#686c76]" />
+                        <span className="truncate text-[12.5px] font-medium">{conv.title}</span>
+                      </div>
+                      {conv.matched_snippet && (
+                        <span className="pl-[22px] w-full truncate text-[11px] text-[#686c76]">
+                          {conv.matched_snippet}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <SidebarContent>
         {/* Top Actions Group: New Conversation & Home */}
@@ -224,6 +439,7 @@ export function AppSidebar({
                       tooltip={item.label}
                       isActive={isActive}
                       onClick={() => handleNavClick(item.id)}
+                      className="border border-transparent"
                     >
                       <Icon
                         className={`w-[17px] h-[17px] shrink-0 stroke-[1.65] transition-colors ${
@@ -251,7 +467,6 @@ export function AppSidebar({
             <div className="rounded-xl border border-[#121215] bg-[#040405] p-2">
               <SidebarGroupLabel className="px-1.5 pb-2 border-b border-[#121215] h-auto">
                 <span>Recent Conversations</span>
-                <span className="tabular-nums text-[#686c76]">{conversations.length}</span>
               </SidebarGroupLabel>
 
               <SidebarGroupContent className="mt-1.5">

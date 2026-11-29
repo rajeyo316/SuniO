@@ -550,3 +550,68 @@ export function startReminderScheduler(): NodeJS.Timeout {
     });
   }, 15000);
 }
+
+export async function notifyBackgroundJobOutcome(params: {
+  jobId: string;
+  status: 'completed' | 'failed';
+  title: string;
+  body: string;
+  conversationId: number | null;
+}): Promise<{ inboxEventId: number; deliveredViaPush: boolean }> {
+  const subscriptions = db
+    .prepare(`SELECT id, endpoint, keys_json FROM push_subscriptions`)
+    .all() as Array<{ id: number; endpoint: string; keys_json: string }>;
+
+  const vapidReady = ensureVapidKeys();
+  let deliveredViaPush = false;
+  let pushError: string | null = null;
+
+  if (vapidReady && subscriptions.length > 0) {
+    const payload = JSON.stringify({
+      title: params.title,
+      body: params.body,
+      section: params.conversationId ? 'conversation' : 'inbox',
+      targetId: params.conversationId,
+      tag: `sunio-job-${params.jobId}`,
+    });
+
+    for (const sub of subscriptions) {
+      try {
+        const keys = JSON.parse(sub.keys_json) as { p256dh: string; auth: string };
+        await webpush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys,
+          },
+          payload
+        );
+        deliveredViaPush = true;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Push delivery failed';
+        pushError = message;
+        const statusCode = (err as { statusCode?: number }).statusCode;
+        if (statusCode === 404 || statusCode === 410 || /VapidPkHashMismatch/i.test(message)) {
+          db.prepare(`DELETE FROM push_subscriptions WHERE id = ?`).run(sub.id);
+        }
+      }
+    }
+  }
+
+  const deliveryStatus = deliveredViaPush
+    ? 'delivered_push'
+    : params.status === 'failed' && pushError
+    ? 'failed'
+    : 'delivered_in_app';
+
+  const inboxEventId = createInboxEvent({
+    eventType: 'system_notice',
+    title: params.title,
+    message: params.body,
+    category: 'Documents',
+    relatedSection: params.conversationId ? 'conversation' : null,
+    relatedId: params.conversationId,
+    deliveryStatus,
+  });
+
+  return { inboxEventId, deliveredViaPush };
+}

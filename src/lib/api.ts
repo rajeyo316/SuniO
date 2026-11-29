@@ -7,6 +7,7 @@ import type {
   ExpenseRecord,
   GroceryRecord,
   InboxEventRecord,
+  LearningMemoryEntry,
   MessageFeedback,
   MoneyLentRecord,
   NotificationStatusInfo,
@@ -332,4 +333,17 @@ export const api = {
     requestJson<ElevenLabsSessionInfo>('/api/elevenlabs/session', {
       method: 'POST',
     }),
+
+  listLearningMemory: () =>
+    requestJson<{ userKey: string; items: LearningMemoryEntry[] }>('/api/memory'),
+  deleteLearningMemoryEntry: (id: number) =>
+    requestJson<{ ok: boolean; userKey: string; items: LearningMemoryEntry[] }>(
+      `/api/memory/${id}`,
+      { method: 'DELETE' }
+    ),
+  clearLearningMemory: () =>
+    requestJson<{ ok: boolean; userKey: string; clearedCount: number; items: LearningMemoryEntry[] }>(
+      '/api/memory',
+      { method: 'DELETE' }
+    ),
 };

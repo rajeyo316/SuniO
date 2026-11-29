@@ -20,8 +20,7 @@ import type {
 import fs from 'fs';
 
 const defaultSunioDb = path.resolve(process.cwd(), 'sunio.db');
-const oldAreyoDb = path.resolve(process.cwd(), 'areyo.db');
-const configuredDbPath = process.env.SUNIO_DB_PATH?.trim() || process.env.AREYO_DB_PATH?.trim();
+const configuredDbPath = process.env.SUNIO_DB_PATH?.trim();
 const resolvedDbPath = configuredDbPath
   ? path.resolve(process.cwd(), configuredDbPath)
   : defaultSunioDb;
@@ -35,9 +34,7 @@ function ensureDbDirectoryAndSeed(targetPath: string): void {
     const seedSource =
       targetPath !== defaultSunioDb && fs.existsSync(defaultSunioDb)
         ? defaultSunioDb
-        : fs.existsSync(oldAreyoDb)
-          ? oldAreyoDb
-          : null;
+        : null;
     if (seedSource) {
       try {
         fs.copyFileSync(seedSource, targetPath);
@@ -287,6 +284,45 @@ export function initDatabase(): void {
       record_id INTEGER NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS learning_memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_key TEXT NOT NULL DEFAULT 'default',
+      original_phrase TEXT NOT NULL,
+      normalized_phrase TEXT NOT NULL,
+      normalized_meaning TEXT NOT NULL,
+      detected_intent TEXT NOT NULL,
+      extracted_entities_json TEXT NOT NULL DEFAULT '{}',
+      user_shorthand TEXT NOT NULL DEFAULT '',
+      language_preference TEXT NOT NULL DEFAULT 'English',
+      confirmed_action TEXT NOT NULL DEFAULT '',
+      target_section TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT '',
+      is_user_correction INTEGER NOT NULL DEFAULT 0,
+      is_confirmed INTEGER NOT NULL DEFAULT 1,
+      confidence_score REAL NOT NULL DEFAULT 0.9,
+      usage_count INTEGER NOT NULL DEFAULT 1,
+      last_used_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_key, normalized_phrase, target_section, detected_intent)
+    );
+
+    CREATE TABLE IF NOT EXISTS intelligence_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      turn_id TEXT NOT NULL,
+      user_key TEXT NOT NULL DEFAULT 'default',
+      source TEXT NOT NULL,
+      transcript TEXT NOT NULL,
+      detected_intents_json TEXT NOT NULL DEFAULT '[]',
+      extracted_entities_json TEXT NOT NULL DEFAULT '[]',
+      validation_errors_json TEXT NOT NULL DEFAULT '[]',
+      execution_results_json TEXT NOT NULL DEFAULT '[]',
+      memory_hits_count INTEGER NOT NULL DEFAULT 0,
+      model_used TEXT NOT NULL DEFAULT 'deterministic',
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
   `);
 
   const messageCols = db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>;
@@ -366,6 +402,10 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_groceries_completed_id ON groceries(completed, id DESC);
     CREATE INDEX IF NOT EXISTS idx_money_lent_status_id ON money_lent(status, id DESC);
     CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id, id);
+    CREATE INDEX IF NOT EXISTS idx_learning_memory_user_rank
+      ON learning_memory(user_key, is_confirmed, is_user_correction DESC, confidence_score DESC, usage_count DESC);
+    CREATE INDEX IF NOT EXISTS idx_intelligence_logs_user_created
+      ON intelligence_logs(user_key, created_at DESC);
   `);
 
   const now = new Date().toISOString();

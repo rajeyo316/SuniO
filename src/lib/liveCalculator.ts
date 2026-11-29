@@ -45,7 +45,7 @@ const LENT_KEYWORDS_RE = /\b(lent|lend|udhaar|udhar|borrowed|diya|diye|owes|loan
 const EXPENSE_SPEND_HINT_RE =
   /(?:₹|rs\.?|rupaye|rupees?|bucks?|spent|spend|paid|pay|kharch|bought|liya|liye|ka\b|ki\b|ke\b)/i;
 const REMINDER_OR_NON_EXPENSE_RE =
-  /\b(remind|reminder|yaad|alarm|schedule|meeting|appointment|kal|tomorrow|minutes?|mins?|hours?|hrs?|baje|am|pm)\b/i;
+  /\b(remind|reminder|yaad|alarm|schedule|meeting|appointment|kal|tomorrow|minutes?|mins?|hours?|hrs?|baje|am|pm|phone|mobile|number|call|contact|dial|birthday|date|otp|pin|code|address|flat|room|floor|sector|block|gate|house|apt|apartment|suite|plot|password|passcode|pincode|zip|seat|platform|train|flight)\b/i;
 
 function toPaise(val: number): number {
   if (!Number.isFinite(val)) return 0;
@@ -134,12 +134,25 @@ function replaceStandaloneNumberWords(input: string): string {
 
 function stripNonCalcNumbers(input: string): string {
   return replaceStandaloneNumberWords(input)
-    // Phone numbers (8+ consecutive digits or +91 formatted)
+    // Formatted or grouped phone numbers: +91 98765-43210, 98765-43210, 98765 43210, (987) 654-3210
+    .replace(/(?:\+\d{1,3}[\s.-]?)?\(?\d{3,5}\)?[\s.-]\d{3,5}(?:[\s.-]\d{3,5})?\b/g, (full) => {
+      const digitsOnly = full.replace(/\D/g, '');
+      return digitsOnly.length >= 8 ? ' ' : full;
+    })
+    // Phone numbers (8-15 consecutive digits, optional country code)
     .replace(/(?:\+\d{1,3}[\s-]?)?\b\d{8,15}\b/g, ' ')
-    // Clock times like "8 baje", "10:30 am", "5 pm"
-    .replace(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)\b/gi, ' ')
+    // Explicitly labeled phone / contact / PIN / address / identifier numbers
+    .replace(/\b(?:phone|mobile|mob|contact|call|dial|whatsapp|number|no\.?|otp|pin)\s*(?:is|hai|:|-)?\s*\+?\d[\d\s-]{4,16}\b/gi, ' ')
+    .replace(/\b(?:flat|room|floor|sector|block|gate|house|apt|apartment|suite|plot|seat|platform|bus|train|flight|order|password|passcode|pincode|zip|code|pin|id)\s*(?:no\.?|number|is|hai|#|:|-)?\s*[A-Z0-9-]*\d+[A-Z0-9-]*\b/gi, ' ')
+    // Full dates: YYYY-MM-DD, YYYY/MM/DD, DD-MM-YYYY, DD/MM/YYYY, DD-MM-YY, DD/MM/YY
+    .replace(/\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b/g, ' ')
+    // Context-qualified short dates like "date 29/11", "on 12-05", "tarikh 15/08"
+    .replace(/\b(?:date|on|from|till|until|tarikh|tareekh|birthday|bday|due|meeting|exam)\s+(?:is\s+)?\d{1,2}[-/]\d{1,2}\b/gi, ' ')
+    // Clock times like "8 baje", "10:30 am", "5 pm", "14:30"
+    .replace(/\b\d{1,2}:\d{2}(?:\s*(?:am|pm))?\b/gi, ' ')
+    .replace(/\b\d{1,2}\s*(?:am|pm|baje)\b/gi, ' ')
     // Durations & ordinals like "10 minutes", "25th"
-    .replace(/\b\d+\s*(?:minutes?|mins?|hours?|hrs?|days?|weeks?)\b/gi, ' ')
+    .replace(/\b\d+\s*(?:minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?)\b/gi, ' ')
     .replace(/\b\d+(?:st|nd|rd|th)\b/gi, ' ');
 }
 
@@ -149,17 +162,17 @@ function normalizeMathOperators(input: string): string {
     .replace(/[−–—]/g, '-')
     .replace(/[×✕]/g, '*')
     .replace(/÷/g, '/')
-    .replace(/(?:plus|add|jodo|jod\s*do|जोड़ो|জোড়া|যোগ|కూడు|కలుపు|ಕೂಡಿಸು|ಸೇರಿಸು)/gi, ' + ')
-    .replace(/(?:minus|subtract|ghatao|kam\s*kar(?:\s*do)?|घटाओ|कम\s*करो|বিয়োগ|বাদ\s*দাও|తీసివేయి|తగ్గించు|ಕಳೆ)/gi, ' - ')
-    .replace(/(?:multiplied\s+by|multiply(?:\s+by|\s+kar(?:\s+do)?)?|into|guna|times|गुना|গুণ|గుణించు|ಗುಣಿಸು)/gi, ' * ')
-    .replace(/(?:divided\s+by|divide(?:\s+by|\s+kar(?:\s+do)?)?|bhaag(?:\s+do)?|भाग|ভাগ|భాగించు|ಭಾಗಿಸು)/gi, ' / ')
+    .replace(/\b(?:plus|add|jodo|jod\s*do)\b|(?:जोड़ो|জোড়া|যোগ|కూడు|కలుపు|ಕೂಡಿಸು|ಸೇರಿಸು)/gi, ' + ')
+    .replace(/\b(?:minus|subtract|ghatao|kam\s*kar(?:\s*do)?)\b|(?:घटाओ|कम\s*करो|বিয়োগ|বাদ\s*দাও|తీసివేయి|తగ్గించు|ಕಳೆ)/gi, ' - ')
+    .replace(/\b(?:multiplied\s+by|multiply(?:\s+by|\s+kar(?:\s+do)?)?|into|guna|times)\b|(?:गुना|গুণ|గుణించు|ಗುಣಿಸು)/gi, ' * ')
+    .replace(/\b(?:divided\s+by|divide(?:\s+by|\s+kar(?:\s+do)?)?|bhaag(?:\s+do)?)\b|(?:भाग|ভাগ|భాగించు|ಭಾಗಿಸು)/gi, ' / ')
     .replace(/(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)/gi, '$1 * $2')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 function hasExplicitMathKeyword(clause: string): boolean {
-  return /(?:plus|add|jodo|jod\s*do|minus|subtract|ghatao|kam\s*kar|into|multiply|guna|times|divide|bhaag|divided\s+by|total\s+kitna|calculate|hisab|जोड़ो|घटाओ|गुना|भाग|যোগ|বিয়োগ|গুণ|ভাগ|కూడు|తీసివేయి|గుణించు|భాగించు|ಕೂಡಿಸು|ಕಳೆ|ಗುಣಿಸು|ಭಾಗಿಸು)|[+\-*/×÷=]/i.test(
+  return /\b(?:plus|add|jodo|jod\s*do|minus|subtract|ghatao|kam\s*kar|into|multiply|guna|times|divide|bhaag|divided\s+by|total\s+kitna|calculate|hisab)\b|(?:जोड़ो|घटाओ|गुना|भाग|যোগ|বিয়োগ|গুণ|ভাগ|కూడు|తీసివేయి|గుణించు|భాగించు|ಕೂಡಿಸು|ಕಳೆ|ಗುಣಿಸು|ಭಾಗಿಸು)|[+\-*/×÷=]/i.test(
     clause
   );
 }
@@ -441,10 +454,36 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
       }
     }
 
-    // 2) Check pure arithmetic expression inside this clause (e.g., "100 plus 50", "60 + 30 * 2")
+    // 2) Percentage expression like "200 + 10%" (must precede plain expression matcher)
     const normalizedMath = normalizeMathOperators(sanitized);
+    const pctMatch = normalizedMath.match(/(\d+(?:\.\d+)?)\s*([+-])\s*(\d+(?:\.\d+)?)\s*%/);
+    if (pctMatch) {
+      const base = Number(pctMatch[1]);
+      const op = pctMatch[2] as '+' | '-';
+      const pct = Number(pctMatch[3]);
+      if (Number.isFinite(base) && Number.isFinite(pct)) {
+        const deltaPaise = Math.round((toPaise(base) * pct) / 100);
+        mathSteps.push({
+          id: `step-${clauseIdx}-base`,
+          operator: '+',
+          amountPaise: toPaise(base),
+          amount: base,
+        });
+        mathSteps.push({
+          id: `step-${clauseIdx}-pct`,
+          operator: op,
+          amountPaise: deltaPaise,
+          amount: deltaPaise / 100,
+          label: `${pct}%`,
+        });
+        recognizedClauses.push(clause);
+        continue;
+      }
+    }
+
+    // 3) Check pure arithmetic expression inside this clause (e.g., "100 plus 50", "60 + 30 * 2")
     const fullExprMatch = normalizedMath.match(
-      /^[^0-9]*?(\d+(?:\.\d+)?(?:\s*[+\-*/]\s*\d+(?:\.\d+)?)+)[^0-9]*$/
+      /^[^0-9%]*?(\d+(?:\.\d+)?(?:\s*[+\-*/]\s*\d+(?:\.\d+)?)+)[^0-9%]*$/
     );
     const hasExpenseOrLentContext =
       LENT_KEYWORDS_RE.test(clause) ||
@@ -490,7 +529,7 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
       }
     }
 
-    // 3) Check follow-up incremental operator on existing math steps (or standalone incremental math like "Isme 20 aur jod do, nahi 10 minus kar do")
+    // 4) Check follow-up incremental operator on existing math steps (or standalone incremental math like "Isme 20 aur jod do, nahi 10 minus kar do")
     if (hasExplicitMathKeyword(clause)) {
       const postOp = extractPostOpFromNaturalClause(clause);
       if (postOp && Number.isFinite(postOp.value)) {
@@ -544,32 +583,6 @@ export function parseLiveUtteranceDeterministically(transcript: string): LiveCal
           recognizedClauses.push(clause);
           continue;
         }
-      }
-    }
-
-    // 4) Percentage expression like "200 + 10%"
-    const pctMatch = normalizedMath.match(/(\d+(?:\.\d+)?)\s*([+-])\s*(\d+(?:\.\d+)?)\s*%/);
-    if (pctMatch) {
-      const base = Number(pctMatch[1]);
-      const op = pctMatch[2] as '+' | '-';
-      const pct = Number(pctMatch[3]);
-      if (Number.isFinite(base) && Number.isFinite(pct)) {
-        const deltaPaise = Math.round((toPaise(base) * pct) / 100);
-        mathSteps.push({
-          id: `step-${clauseIdx}-base`,
-          operator: '+',
-          amountPaise: toPaise(base),
-          amount: base,
-        });
-        mathSteps.push({
-          id: `step-${clauseIdx}-pct`,
-          operator: op,
-          amountPaise: deltaPaise,
-          amount: deltaPaise / 100,
-          label: `${pct}%`,
-        });
-        recognizedClauses.push(clause);
-        continue;
       }
     }
 

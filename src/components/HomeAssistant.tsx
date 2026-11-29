@@ -119,6 +119,51 @@ function makeIdempotencyKey(): string {
   return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+async function requestMicrophoneStreamWithEchoCancellation(): Promise<MediaStream> {
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
+  } catch {
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  }
+}
+
+function normalizeEchoText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const ECHO_STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'for',
+  'hai',
+  'i',
+  'in',
+  'is',
+  'ka',
+  'ke',
+  'ki',
+  'ko',
+  'me',
+  'of',
+  'on',
+  'the',
+  'to',
+  'you',
+]);
+
 const SECTION_LABELS: Record<ActionTargetSection, string> = {
   expenses: 'Expenses',
   reminders: 'Reminders',
@@ -129,6 +174,7 @@ const SECTION_LABELS: Record<ActionTargetSection, string> = {
 
 const SILENCE_AUTO_FINISH_MS = 10000;
 const DOCKED_BOTTOM_CLEARANCE = 58;
+const AGENT_POST_SPEECH_MUTE_TAIL_MS = 380;
 
 function getWordRevealSpeed(text: string): number {
   const words = text.trim() ? text.trim().split(/\s+/).length : 0;
@@ -151,6 +197,11 @@ interface HomeAssistantProps {
   onDataMutated: () => Promise<void>;
 }
 
+interface HomeAssistantStageProps extends HomeAssistantProps {
+  agentMicMuted: boolean;
+  onSetAgentMicMuted: (muted: boolean) => void;
+}
+
 function HomeAssistantStage({
   profile,
   language,
@@ -161,7 +212,9 @@ function HomeAssistantStage({
   onConversationUpdated,
   onNavigateSection,
   onDataMutated,
-}: HomeAssistantProps) {
+  agentMicMuted,
+  onSetAgentMicMuted,
+}: HomeAssistantStageProps) {
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const [audioLevel, setAudioLevel] = useState(0);
   const [vadPhase, setVadPhase] = useState<'ready' | 'speaking' | 'paused'>('ready');
@@ -221,19 +274,260 @@ function HomeAssistantStage({
   const [agentAudioLevel, setAgentAudioLevel] = useState(0);
   const [agentMessages, setAgentMessages] = useState<ElevenLabsMessageItem[]>([]);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+  const [userAgentMicMuted, setUserAgentMicMuted] = useState(false);
+  const [agentSpeakingDucking, setAgentSpeakingDucking] = useState(false);
+  const [agentVoiceLabel, setAgentVoiceLabel] = useState('P1bg08DkjqiVEzOn76yG');
   const agentEndSessionRef = useRef<(() => void) | null>(null);
+  const agentSessionGenRef = useRef(0);
+  const agentSessionUuidRef = useRef('');
+  const agentLinkedConvIdRef = useRef<number | null>(conversationId);
+  const agentSpeakingDuckingRef = useRef(false);
+  const agentDuckingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAgentSpeakingEndAtRef = useRef(0);
+  const recentAgentUtterancesRef = useRef<Array<{ text: string; at: number }>>([]);
+  const processedAgentEventsRef = useRef<Set<string>>(new Set());
+  const agentActionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const isAgentConnectedRef = useRef(false);
+  const agentHasConnectedThisAttemptRef = useRef(false);
+  const agentFallbackWebSocketRef = useRef<{ signedUrl: string; voiceId: string; gen: number } | null>(null);
+  const latestLanguageRef = useRef(language);
+  const latestNotifPermRef = useRef(notificationPermission);
+  const conversationApiRef = useRef<ReturnType<typeof useConversation> | null>(null);
+
+  useEffect(() => {
+    latestLanguageRef.current = language;
+  }, [language]);
+
+  useEffect(() => {
+    latestNotifPermRef.current = notificationPermission;
+  }, [notificationPermission]);
+
+  useEffect(() => {
+    agentLinkedConvIdRef.current = conversationId;
+  }, [conversationId]);
 
   const currency = profile?.currency || 'INR';
 
+  const clearAgentDuckingTimer = useCallback(() => {
+    if (agentDuckingTimerRef.current) {
+      clearTimeout(agentDuckingTimerRef.current);
+      agentDuckingTimerRef.current = null;
+    }
+  }, []);
+
+  const setDuckingState = useCallback(
+    (ducked: boolean) => {
+      agentSpeakingDuckingRef.current = ducked;
+      setAgentSpeakingDucking(ducked);
+    },
+    []
+  );
+
+  const isLikelyAgentEcho = useCallback((rawUserText: string): boolean => {
+    const userNorm = normalizeEchoText(rawUserText);
+    if (!userNorm) return true;
+
+    const now = Date.now();
+    const recentAgent = recentAgentUtterancesRef.current.filter(
+      (entry) => now - entry.at <= 12000
+    );
+    recentAgentUtterancesRef.current = recentAgent;
+
+    const nearAgentPlayback =
+      agentSpeakingDuckingRef.current || now - lastAgentSpeakingEndAtRef.current < 1500;
+
+    for (const entry of recentAgent) {
+      if (!entry.text) continue;
+      if (entry.text === userNorm && now - entry.at <= 6000) {
+        return true;
+      }
+      if (!nearAgentPlayback) continue;
+
+      if (userNorm.length >= 8 && entry.text.includes(userNorm)) {
+        return true;
+      }
+
+      const agentWordSet = new Set(entry.text.split(' ').filter(Boolean));
+      const meaningfulUserWords = userNorm
+        .split(' ')
+        .filter((w) => w.length >= 2 && !ECHO_STOPWORDS.has(w));
+      if (meaningfulUserWords.length >= 2) {
+        let matched = 0;
+        for (const w of meaningfulUserWords) {
+          if (agentWordSet.has(w)) matched += 1;
+        }
+        if (matched / meaningfulUserWords.length >= 0.75) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }, []);
+
+  const processAgentUserTranscript = useCallback(
+    async (opts: { turnMsgId: string; text: string; idempotencyKey: string }) => {
+      const { turnMsgId, text, idempotencyKey } = opts;
+      const activeLang = latestLanguageRef.current;
+
+      try {
+        const res = await api.processCommand({
+          text,
+          source: 'voice',
+          conversationId: agentLinkedConvIdRef.current,
+          language: activeLang,
+          timezone:
+            typeof Intl !== 'undefined'
+              ? Intl.DateTimeFormat().resolvedOptions().timeZone
+              : 'UTC',
+          timezoneOffsetMinutes: new Date().getTimezoneOffset(),
+          idempotencyKey,
+        });
+
+        agentLinkedConvIdRef.current = res.conversationId;
+
+        const nowIso = new Date().toISOString();
+        const userMsg: ConversationMessage = {
+          id: res.userMessageId,
+          conversation_id: res.conversationId,
+          role: 'user',
+          source: 'voice',
+          raw_text: res.transcript || text,
+          transcript_language: activeLang,
+          needs_clarification: false,
+          clarification_question: null,
+          actions: [],
+          created_at: nowIso,
+        };
+        const assistantMsg: ConversationMessage = {
+          id: res.assistantMessageId,
+          conversation_id: res.conversationId,
+          role: 'assistant',
+          source: 'voice',
+          raw_text: res.replyText,
+          transcript_language: activeLang,
+          needs_clarification: res.needsClarification,
+          clarification_question: res.clarificationQuestion,
+          actions: res.actions,
+          trace_steps: res.processSteps,
+          reasoning: res.reasoning,
+          thinking_ms: res.thinkingMs,
+          feedback: null,
+          created_at: nowIso,
+        };
+
+        skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
+        await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+
+        setAgentMessages((prev) =>
+          prev.map((m) =>
+            m.id === turnMsgId
+              ? {
+                  ...m,
+                  processing: false,
+                  actions: res.actions,
+                  needsClarification: res.needsClarification,
+                  clarificationQuestion: res.clarificationQuestion,
+                  assistantMessageId: res.assistantMessageId,
+                }
+              : m
+          )
+        );
+
+        if (res.actions.length > 0) {
+          void onDataMutated().catch(() => {});
+        }
+
+        const createdReminder = res.actions.some(
+          (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
+        );
+        if (createdReminder && latestNotifPermRef.current === 'default') {
+          void onRequestNotificationPermission().catch(() => {});
+        }
+
+        // Keep live ElevenLabs agent informed about saved Sunio records or pending clarification
+        if (isAgentConnectedRef.current && conversationApiRef.current) {
+          try {
+            if (res.actions.length > 0 && res.needsClarification) {
+              const summaryList = res.actions
+                .map((a) => `${SECTION_LABELS[a.targetSection]}: ${a.summary}`)
+                .join('; ');
+              conversationApiRef.current.sendContextualUpdate(
+                `Sunio saved: ${summaryList}. Sunio also needs clarification: ${
+                  res.clarificationQuestion || 'Please ask for the missing detail.'
+                }`
+              );
+            } else if (res.actions.length > 0) {
+              const summaryList = res.actions
+                .map((a) => `${SECTION_LABELS[a.targetSection]}: ${a.summary}`)
+                .join('; ');
+              conversationApiRef.current.sendContextualUpdate(
+                `Sunio saved to user's workspace: ${summaryList}.`
+              );
+            } else if (res.needsClarification && res.clarificationQuestion) {
+              conversationApiRef.current.sendContextualUpdate(
+                `Sunio did NOT save this record yet and requires missing info. Ask the user: ${res.clarificationQuestion}`
+              );
+            }
+          } catch {
+            // ignore if session closed before contextual update
+          }
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to save action.';
+        setAgentMessages((prev) =>
+          prev.map((m) => (m.id === turnMsgId ? { ...m, processing: false } : m))
+        );
+        setAgentError(msg);
+      }
+    },
+    [onConversationUpdated, onDataMutated, onRequestNotificationPermission]
+  );
+
   const conversation = useConversation({
-    onConnect: () => {
+    onConnect: ({ conversationId: elConvId }) => {
+      agentHasConnectedThisAttemptRef.current = true;
+      agentFallbackWebSocketRef.current = null;
+      isAgentConnectedRef.current = true;
+      agentSessionUuidRef.current = elConvId || agentSessionUuidRef.current;
       setIsAgentStarting(false);
       setAgentError(null);
       setAgentPanelOpen(true);
     },
     onDisconnect: (details) => {
-      setIsAgentStarting(false);
+      isAgentConnectedRef.current = false;
+      clearAgentDuckingTimer();
+      setDuckingState(false);
+      setUserAgentMicMuted(false);
       setAgentAudioLevel(0);
+
+      // If WebRTC failed on initial handshake, automatically fall back once to signedUrl WebSocket
+      const pendingFallback = agentFallbackWebSocketRef.current;
+      if (
+        details.reason === 'error' &&
+        !agentHasConnectedThisAttemptRef.current &&
+        pendingFallback &&
+        pendingFallback.gen === agentSessionGenRef.current
+      ) {
+        agentFallbackWebSocketRef.current = null;
+        setIsAgentStarting(true);
+        try {
+          conversationApiRef.current?.startSession({
+            signedUrl: pendingFallback.signedUrl,
+            connectionType: 'websocket',
+            overrides: {
+              tts: {
+                voiceId: pendingFallback.voiceId,
+              },
+            },
+          });
+          return;
+        } catch {
+          // fall through to surface original error
+        }
+      }
+
+      setIsAgentStarting(false);
       if (details.reason === 'error') {
         setAgentError(
           details.message ||
@@ -243,41 +537,150 @@ function HomeAssistantStage({
       }
     },
     onError: (message) => {
+      const pendingFallback = agentFallbackWebSocketRef.current;
+      if (
+        !agentHasConnectedThisAttemptRef.current &&
+        pendingFallback &&
+        pendingFallback.gen === agentSessionGenRef.current
+      ) {
+        // Let onDisconnect trigger the single WebSocket fallback without flashing an error
+        return;
+      }
+      isAgentConnectedRef.current = false;
+      clearAgentDuckingTimer();
+      setDuckingState(false);
       setIsAgentStarting(false);
       setAgentAudioLevel(0);
       setAgentError(message || 'ElevenLabs conversation encountered an error.');
     },
+    onModeChange: ({ mode }) => {
+      clearAgentDuckingTimer();
+      if (mode === 'speaking') {
+        // Temporarily mute mic capture while agent audio plays so it cannot record itself
+        setDuckingState(true);
+      } else {
+        lastAgentSpeakingEndAtRef.current = Date.now();
+        agentDuckingTimerRef.current = setTimeout(() => {
+          setDuckingState(false);
+        }, AGENT_POST_SPEECH_MUTE_TAIL_MS);
+      }
+    },
+    onInterruption: () => {
+      clearAgentDuckingTimer();
+      lastAgentSpeakingEndAtRef.current = Date.now();
+      agentDuckingTimerRef.current = setTimeout(() => {
+        setDuckingState(false);
+      }, 220);
+    },
     onMessage: (payload) => {
       const text = payload.message?.trim();
       if (!text) return;
+
+      // Never save or process the agent's own spoken replies as user actions
+      if (payload.role !== 'user' || payload.source === 'ai') {
+        const norm = normalizeEchoText(text);
+        if (norm) {
+          recentAgentUtterancesRef.current = [
+            ...recentAgentUtterancesRef.current.slice(-6),
+            { text: norm, at: Date.now() },
+          ];
+        }
+        const agentRowId =
+          typeof payload.event_id === 'number'
+            ? `el-agent-${payload.event_id}`
+            : `el-agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        setAgentMessages((prev) => {
+          if (
+            typeof payload.event_id === 'number' &&
+            prev.some((m) => m.role === 'agent' && m.id === agentRowId)
+          ) {
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              id: agentRowId,
+              role: 'agent',
+              text,
+              createdAt: new Date().toISOString(),
+            },
+          ];
+        });
+        return;
+      }
+
+      const eventKey =
+        typeof payload.event_id === 'number'
+          ? `evt:${payload.event_id}`
+          : `txt:${normalizeEchoText(text)}:${Math.floor(Date.now() / 1500)}`;
+
+      if (processedAgentEventsRef.current.has(eventKey)) {
+        return;
+      }
+      if (isLikelyAgentEcho(text)) {
+        return;
+      }
+      processedAgentEventsRef.current.add(eventKey);
+
+      const turnMsgId =
+        typeof payload.event_id === 'number'
+          ? `el-user-${payload.event_id}`
+          : `el-user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
       setAgentMessages((prev) => [
         ...prev,
         {
-          id: `el-${payload.event_id ?? prev.length}-${Date.now()}`,
-          role: payload.role === 'user' ? 'user' : 'agent',
+          id: turnMsgId,
+          role: 'user',
           text,
           createdAt: new Date().toISOString(),
+          processing: true,
         },
       ]);
+
+      const sessionSeed =
+        agentSessionUuidRef.current || conversationApiRef.current?.getId?.() || 'el-session';
+      const idempotencyKey = `el-${sessionSeed}-${eventKey}`;
+
+      agentActionQueueRef.current = agentActionQueueRef.current
+        .catch(() => {})
+        .then(() =>
+          processAgentUserTranscript({
+            turnMsgId,
+            text,
+            idempotencyKey,
+          })
+        );
     },
   });
+
+  conversationApiRef.current = conversation;
 
   const isAgentConnecting = isAgentStarting || conversation.status === 'connecting';
   const isAgentConnected = conversation.status === 'connected';
   const isAgentActive = isAgentConnecting || isAgentConnected;
 
   useEffect(() => {
+    onSetAgentMicMuted(isAgentActive && (userAgentMicMuted || agentSpeakingDucking));
+  }, [agentSpeakingDucking, isAgentActive, onSetAgentMicMuted, userAgentMicMuted]);
+
+  useEffect(() => {
     agentEndSessionRef.current = () => {
+      isAgentConnectedRef.current = false;
+      clearAgentDuckingTimer();
+      setDuckingState(false);
+      setUserAgentMicMuted(false);
       try {
         conversation.endSession();
       } catch {
         // ignore cleanup errors
       }
     };
-  }, [conversation]);
+  }, [clearAgentDuckingTimer, conversation, setDuckingState]);
 
   useEffect(() => {
     return () => {
+      agentSessionGenRef.current += 1;
       agentEndSessionRef.current?.();
     };
   }, []);
@@ -402,7 +805,7 @@ function HomeAssistantStage({
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, pendingUserTurn, orbState, liveTranscript]);
+  }, [messages.length, agentMessages.length, pendingUserTurn, orbState, liveTranscript]);
 
   useEffect(() => {
     if (orbState === 'listening') return;
@@ -946,7 +1349,7 @@ function HomeAssistantStage({
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await requestMicrophoneStreamWithEchoCancellation();
         if (!isListeningActiveRef.current) {
           for (const track of stream.getTracks()) track.stop();
           return;
@@ -1159,6 +1562,13 @@ function HomeAssistantStage({
   }, [cleanupAudioHardware, language]);
 
   const handleStopAgentSession = useCallback(() => {
+    agentSessionGenRef.current += 1;
+    agentFallbackWebSocketRef.current = null;
+    isAgentConnectedRef.current = false;
+    clearAgentDuckingTimer();
+    setDuckingState(false);
+    setUserAgentMicMuted(false);
+    onSetAgentMicMuted(false);
     setIsAgentStarting(false);
     setAgentAudioLevel(0);
     try {
@@ -1166,7 +1576,7 @@ function HomeAssistantStage({
     } catch {
       // ignore close errors
     }
-  }, [conversation]);
+  }, [clearAgentDuckingTimer, conversation, onSetAgentMicMuted, setDuckingState]);
 
   const handleStartAgentSession = useCallback(async () => {
     if (isAgentActive) {
@@ -1174,9 +1584,23 @@ function HomeAssistantStage({
       return;
     }
 
-    if (orbState === 'listening') {
+    // Ensure Gemini Tap to Speak hardware/context is completely torn down first
+    if (orbState === 'listening' || isListeningActiveRef.current) {
       await stopListening('cancel');
+    } else {
+      cleanupAudioHardware();
     }
+
+    const gen = ++agentSessionGenRef.current;
+    agentHasConnectedThisAttemptRef.current = false;
+    agentFallbackWebSocketRef.current = null;
+    agentSessionUuidRef.current = makeIdempotencyKey();
+    recentAgentUtterancesRef.current = [];
+    processedAgentEventsRef.current = new Set();
+    clearAgentDuckingTimer();
+    setDuckingState(false);
+    setUserAgentMicMuted(false);
+    onSetAgentMicMuted(false);
 
     setErrorMessage(null);
     setAgentError(null);
@@ -1188,24 +1612,53 @@ function HomeAssistantStage({
         throw new Error('Microphone access is not supported in this browser.');
       }
 
-      const probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const probeStream = await requestMicrophoneStreamWithEchoCancellation();
       for (const track of probeStream.getTracks()) {
         track.stop();
       }
 
+      if (agentSessionGenRef.current !== gen) {
+        return;
+      }
+
       const session = await api.createElevenLabsSession();
+      if (agentSessionGenRef.current !== gen) {
+        return;
+      }
+
+      setAgentVoiceLabel(session.voiceId);
       setAgentMessages([]);
 
-      conversation.startSession({
-        signedUrl: session.signedUrl,
-        connectionType: 'websocket',
-        overrides: {
-          tts: {
-            voiceId: session.voiceId,
+      if (session.conversationToken) {
+        agentFallbackWebSocketRef.current = {
+          signedUrl: session.signedUrl,
+          voiceId: session.voiceId,
+          gen,
+        };
+        conversation.startSession({
+          conversationToken: session.conversationToken,
+          connectionType: 'webrtc',
+          overrides: {
+            tts: {
+              voiceId: session.voiceId,
+            },
           },
-        },
-      });
+        });
+      } else {
+        conversation.startSession({
+          signedUrl: session.signedUrl,
+          connectionType: 'websocket',
+          overrides: {
+            tts: {
+              voiceId: session.voiceId,
+            },
+          },
+        });
+      }
     } catch (err: unknown) {
+      if (agentSessionGenRef.current !== gen) {
+        return;
+      }
       setIsAgentStarting(false);
       setAgentAudioLevel(0);
       const message =
@@ -1214,7 +1667,17 @@ function HomeAssistantStage({
           : 'Unable to connect to ElevenLabs Conversational AI.';
       setAgentError(message);
     }
-  }, [conversation, handleStopAgentSession, isAgentActive, orbState, stopListening]);
+  }, [
+    cleanupAudioHardware,
+    clearAgentDuckingTimer,
+    conversation,
+    handleStopAgentSession,
+    isAgentActive,
+    onSetAgentMicMuted,
+    orbState,
+    setDuckingState,
+    stopListening,
+  ]);
 
   const handleTapToSpeakButton = useCallback(() => {
     if (isAgentActive) {
@@ -1232,7 +1695,7 @@ function HomeAssistantStage({
 
   const handleOrbClick = () => {
     if (isAgentConnected) {
-      conversation.setMuted(!conversation.isMuted);
+      setUserAgentMicMuted((prev) => !prev);
       return;
     }
     if (isAgentConnecting) return;
@@ -1661,8 +2124,8 @@ function HomeAssistantStage({
                             ? 'Connecting to ElevenLabs Agent…'
                             : isAgentConnected
                             ? conversation.isSpeaking
-                              ? 'Agent Speaking · Voice P1bg08DkjqiVEzOn76yG'
-                              : conversation.isMuted
+                              ? `Agent Speaking (Mic Auto-Muted) · Voice ${agentVoiceLabel}`
+                              : userAgentMicMuted || agentMicMuted
                               ? 'Mic Muted · ElevenLabs Agent'
                               : 'Listening · ElevenLabs Conversational AI'
                             : 'Agent Session Ended'}
@@ -1687,7 +2150,7 @@ function HomeAssistantStage({
                       <div className="rounded-2xl bg-[#0a0a0a]/85 backdrop-blur-md border border-[#1f1f1f] px-5 py-4 text-center text-[14px] text-[#b4b4b4]">
                         {isAgentConnecting
                           ? 'Establishing secure real-time voice session…'
-                          : 'Connected. Speak naturally — your two-way conversation appears here.'}
+                          : 'Connected. Speak naturally — your conversation and saved Sunio actions appear here.'}
                       </div>
                     )}
 
@@ -1711,9 +2174,37 @@ function HomeAssistantStage({
                             <span>{item.role === 'user' ? 'voice' : 'ElevenLabs'}</span>
                           </div>
                           <p className="leading-[1.6] whitespace-pre-wrap">{item.text}</p>
+
+                          {item.role === 'user' && item.processing && (
+                            <div className="mt-2 pt-2 border-t border-white/[0.07] inline-flex items-center gap-1.5 text-[12px] text-[#87CEFA]">
+                              <LoaderCircleIcon className="w-3.5 h-3.5 animate-spin" />
+                              <span>Processing action…</span>
+                            </div>
+                          )}
+
+                          {item.role === 'user' &&
+                            !item.processing &&
+                            item.needsClarification &&
+                            item.clarificationQuestion && (
+                              <div className="mt-2 pt-2 border-t border-white/[0.07] inline-flex items-center gap-1.5 text-[12px] text-[#87CEFA]">
+                                <CircleAlertIcon className="w-3.5 h-3.5 shrink-0" />
+                                <span>{item.clarificationQuestion}</span>
+                              </div>
+                            )}
+
+                          {item.role === 'user' &&
+                            item.actions &&
+                            item.actions.length > 0 && (
+                              <div className="mt-2.5 pt-2 border-t border-[#1f1f1f]">
+                                {item.actions.map((act) =>
+                                  renderActionRow(act, item.assistantMessageId)
+                                )}
+                              </div>
+                            )}
                         </div>
                       </div>
                     ))}
+                    <div ref={messagesEndRef} />
                   </div>
                 )}
 
@@ -2074,10 +2565,10 @@ function HomeAssistantStage({
             {isAgentConnected && (
               <button
                 type="button"
-                onClick={() => conversation.setMuted(!conversation.isMuted)}
+                onClick={() => setUserAgentMicMuted((prev) => !prev)}
                 className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.16] bg-white/[0.06] backdrop-blur-xl px-4 py-2 text-[13px] text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
               >
-                {conversation.isMuted ? (
+                {userAgentMicMuted ? (
                   <>
                     <MicOff className="w-3.5 h-3.5 text-amber-300" />
                     Unmute Mic
@@ -2262,9 +2753,14 @@ function HomeAssistantStage({
 }
 
 export function HomeAssistant(props: HomeAssistantProps) {
+  const [agentMicMuted, setAgentMicMuted] = useState(false);
   return (
-    <ConversationProvider>
-      <HomeAssistantStage {...props} />
+    <ConversationProvider isMuted={agentMicMuted}>
+      <HomeAssistantStage
+        {...props}
+        agentMicMuted={agentMicMuted}
+        onSetAgentMicMuted={setAgentMicMuted}
+      />
     </ConversationProvider>
   );
 }

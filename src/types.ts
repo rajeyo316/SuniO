@@ -262,12 +262,14 @@ export interface ElevenLabsStatusInfo {
   configured: boolean;
   apiKeyConfigured: boolean;
   agentIdConfigured: boolean;
+  voiceIdConfigured?: boolean;
   voiceId: string;
   missingFields: string[];
 }
 
 export interface ElevenLabsSessionInfo {
   signedUrl: string;
+  conversationToken?: string;
   voiceId: string;
   expiresInSeconds: number;
 }
@@ -277,6 +279,11 @@ export interface ElevenLabsMessageItem {
   role: 'user' | 'agent';
   text: string;
   createdAt: string;
+  actions?: ExecutedActionRecord[];
+  needsClarification?: boolean;
+  clarificationQuestion?: string | null;
+  processing?: boolean;
+  assistantMessageId?: number;
 }
 
 export interface ProcessCommandResponse {
@@ -341,3 +348,26 @@ export interface ProcessCommandResponse {
     correction_reference: string | null;
   }>;
 }
+
+export interface LearningMemoryEntry {
+  id: number;
+  user_key: string;
+  original_phrase: string;
+  normalized_phrase: string;
+  normalized_meaning: string;
+  detected_intent: string;
+  extracted_entities: Record<string, unknown>;
+  user_shorthand: string;
+  language_preference: AppLanguage;
+  confirmed_action: string;
+  target_section: string;
+  category: string;
+  is_user_correction: boolean;
+  is_confirmed: boolean;
+  confidence_score: number;
+  usage_count: number;
+  last_used_at: string;
+  created_at: string;
+  updated_at: string;
+}
+

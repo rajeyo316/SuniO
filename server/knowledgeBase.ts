@@ -4,10 +4,7 @@ import path from 'path';
 import type { AppLanguage } from '../src/types.ts';
 
 const defaultSunioKb = path.resolve(process.cwd(), 'sunio_intent_knowledge_v2.db');
-const oldAreyoKb = path.resolve(process.cwd(), 'areyo_intent_knowledge_v2.db');
-const configuredKbPath =
-  process.env.SUNIO_KNOWLEDGE_DB_PATH?.trim() ||
-  process.env.AREYO_KNOWLEDGE_DB_PATH?.trim();
+const configuredKbPath = process.env.SUNIO_KNOWLEDGE_DB_PATH?.trim();
 const resolvedKbPath = configuredKbPath
   ? path.resolve(process.cwd(), configuredKbPath)
   : defaultSunioKb;
@@ -19,11 +16,7 @@ function ensureKbDirectoryAndSeed(targetPath: string): void {
   }
   if (!fs.existsSync(targetPath)) {
     const seedSource =
-      targetPath !== defaultSunioKb && fs.existsSync(defaultSunioKb)
-        ? defaultSunioKb
-        : fs.existsSync(oldAreyoKb)
-          ? oldAreyoKb
-          : null;
+      targetPath !== defaultSunioKb && fs.existsSync(defaultSunioKb) ? defaultSunioKb : null;
     if (seedSource) {
       try {
         fs.copyFileSync(seedSource, targetPath);
@@ -69,18 +62,14 @@ let cachedV2MultiActionExamples: Array<{
 
 export function getV2ParserSystemPrompt(): string {
   if (cachedV2SystemPrompt !== null) return cachedV2SystemPrompt;
-  const p1 = path.resolve(process.cwd(), 'server/v2/sunio_v2_parser_system_prompt.txt');
-  const p2 = path.resolve(process.cwd(), 'server/v2/AREYO_V2_PARSER_SYSTEM_PROMPT.txt');
-  const p = fs.existsSync(p1) ? p1 : p2;
+  const p = path.resolve(process.cwd(), 'server/v2/sunio_v2_parser_system_prompt.txt');
   cachedV2SystemPrompt = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
   return cachedV2SystemPrompt;
 }
 
 export function getV2OutputSchema(): Record<string, unknown> {
   if (cachedV2OutputSchema !== null) return cachedV2OutputSchema;
-  const p1 = path.resolve(process.cwd(), 'server/v2/sunio_intent_output.schema.json');
-  const p2 = path.resolve(process.cwd(), 'server/v2/areyo_intent_output.schema.json');
-  const p = fs.existsSync(p1) ? p1 : p2;
+  const p = path.resolve(process.cwd(), 'server/v2/sunio_intent_output.schema.json');
   cachedV2OutputSchema = fs.existsSync(p)
     ? (JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>)
     : {};
@@ -93,9 +82,7 @@ export function getV2MultiActionExamples(): Array<{
   expected: Record<string, unknown>;
 }> {
   if (cachedV2MultiActionExamples !== null) return cachedV2MultiActionExamples;
-  const p1 = path.resolve(process.cwd(), 'server/v2/sunio_v2_multi_action_examples.jsonl');
-  const p2 = path.resolve(process.cwd(), 'server/v2/areyo_v2_multi_action_examples.jsonl');
-  const p = fs.existsSync(p1) ? p1 : p2;
+  const p = path.resolve(process.cwd(), 'server/v2/sunio_v2_multi_action_examples.jsonl');
   if (!fs.existsSync(p)) {
     cachedV2MultiActionExamples = [];
     return cachedV2MultiActionExamples;

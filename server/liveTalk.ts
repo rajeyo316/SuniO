@@ -30,20 +30,10 @@ import {
 import { onDueReminderBroadcast } from './notifications.ts';
 import type { AppLanguage } from '../src/types.ts';
 
-const LIVE_PROVIDER = (
-  process.env.SUNIO_LIVE_PROVIDER ||
-  process.env.AREYO_LIVE_PROVIDER ||
-  'gemini-live'
-).trim();
-const LIVE_MODEL = (
-  process.env.SUNIO_LIVE_MODEL ||
-  process.env.AREYO_LIVE_MODEL ||
-  'gemini-3.8-live'
-).trim();
+const LIVE_PROVIDER = (process.env.SUNIO_LIVE_PROVIDER || 'gemini-live').trim();
+const LIVE_MODEL = (process.env.SUNIO_LIVE_MODEL || 'gemini-3.8-live').trim();
 const LIVE_TRANSCRIBE_MODEL = (
-  process.env.SUNIO_TRANSCRIBE_LIVE_MODEL ||
-  process.env.AREYO_TRANSCRIBE_LIVE_MODEL ||
-  'gemini-3.5-transcribe-live'
+  process.env.SUNIO_TRANSCRIBE_LIVE_MODEL || 'gemini-3.5-transcribe-live'
 ).trim();
 
 function createLiveAiClient(): GoogleGenAI {

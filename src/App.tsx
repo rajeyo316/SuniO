@@ -123,7 +123,7 @@ export default function App() {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
       const onMessage = (event: MessageEvent) => {
         const data = event.data as { type?: string; section?: WorkspaceSection; targetId?: number };
-        if ((data?.type === 'SUNIO_NAVIGATE' || data?.type === 'AREYO_NAVIGATE') && data.section) {
+        if (data?.type === 'SUNIO_NAVIGATE' && data.section) {
           setActiveSection(data.section);
           setHighlightId(data.targetId ?? null);
         }

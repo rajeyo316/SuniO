@@ -41,8 +41,6 @@ export function SunioLogo({
   );
 }
 
-export const AreyoLogo = SunioLogo;
-
 interface SplitHeadingProps {
   children: React.ReactNode;
   className?: string;

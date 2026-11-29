@@ -1,17 +1,21 @@
 const DEFAULT_ELEVENLABS_VOICE_ID = 'P1bg08DkjqiVEzOn76yG';
 const ELEVENLABS_SIGNED_URL_ENDPOINT =
   'https://api.elevenlabs.io/v1/convai/conversation/get-signed-url';
+const ELEVENLABS_CONVERSATION_TOKEN_ENDPOINT =
+  'https://api.elevenlabs.io/v1/convai/conversation/token';
 
 export interface ElevenLabsStatusInfo {
   configured: boolean;
   apiKeyConfigured: boolean;
   agentIdConfigured: boolean;
+  voiceIdConfigured: boolean;
   voiceId: string;
   missingFields: string[];
 }
 
 export interface ElevenLabsSignedSessionResult {
   signedUrl: string;
+  conversationToken?: string;
   voiceId: string;
   expiresInSeconds: number;
 }
@@ -30,6 +34,21 @@ export class ElevenLabsConfigError extends Error {
 
 export function getElevenLabsVoiceId(): string {
   return process.env.ELEVENLABS_VOICE_ID?.trim() || DEFAULT_ELEVENLABS_VOICE_ID;
+}
+
+function getValidatedElevenLabsVoiceId(): string {
+  const rawVoiceId = process.env.ELEVENLABS_VOICE_ID?.trim();
+  if (!rawVoiceId) {
+    return DEFAULT_ELEVENLABS_VOICE_ID;
+  }
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(rawVoiceId)) {
+    throw new ElevenLabsConfigError(
+      'Invalid ELEVENLABS_VOICE_ID format. Verify ELEVENLABS_VOICE_ID in Settings > Secrets.',
+      400,
+      ['ELEVENLABS_VOICE_ID']
+    );
+  }
+  return rawVoiceId;
 }
 
 export function getElevenLabsAgentId(): string | null {
@@ -56,9 +75,21 @@ function getValidatedElevenLabsAgentId(): string {
   return agentId;
 }
 
+function sanitizeUpstreamDetail(rawDetail: string): string {
+  const trimmed = rawDetail.trim();
+  if (!trimmed) return '';
+  if (
+    /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]/i.test(trimmed)
+  ) {
+    return '';
+  }
+  return trimmed.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
 export function getElevenLabsStatus(): ElevenLabsStatusInfo {
   const apiKeyConfigured = Boolean(process.env.ELEVENLABS_API_KEY?.trim());
   const agentIdConfigured = Boolean(getElevenLabsAgentId());
+  const voiceIdConfigured = Boolean(process.env.ELEVENLABS_VOICE_ID?.trim());
   const missingFields: string[] = [];
 
   if (!apiKeyConfigured) missingFields.push('ELEVENLABS_API_KEY');
@@ -68,15 +99,43 @@ export function getElevenLabsStatus(): ElevenLabsStatusInfo {
     configured: apiKeyConfigured && agentIdConfigured,
     apiKeyConfigured,
     agentIdConfigured,
+    voiceIdConfigured,
     voiceId: getElevenLabsVoiceId(),
     missingFields,
   };
 }
 
+async function tryFetchConversationToken(
+  apiKey: string,
+  agentId: string
+): Promise<string | undefined> {
+  try {
+    const tokenUrl = new URL(ELEVENLABS_CONVERSATION_TOKEN_ENDPOINT);
+    tokenUrl.searchParams.set('agent_id', agentId);
+    const res = await fetch(tokenUrl.toString(), {
+      method: 'GET',
+      headers: {
+        'xi-api-key': apiKey,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return undefined;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) return undefined;
+    const raw = await res.text();
+    if (!raw.trim() || /<!doctype\s+html|<html[\s>]/i.test(raw)) return undefined;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function createElevenLabsSignedSession(): Promise<ElevenLabsSignedSessionResult> {
   const apiKey = process.env.ELEVENLABS_API_KEY?.trim();
   const agentId = getElevenLabsAgentId();
-  const voiceId = getElevenLabsVoiceId();
 
   const missing: string[] = [];
   if (!apiKey) missing.push('ELEVENLABS_API_KEY');
@@ -93,20 +152,25 @@ export async function createElevenLabsSignedSession(): Promise<ElevenLabsSignedS
   }
 
   const validatedAgentId = getValidatedElevenLabsAgentId();
+  const voiceId = getValidatedElevenLabsVoiceId();
+
   const url = new URL(ELEVENLABS_SIGNED_URL_ENDPOINT);
   url.searchParams.set('agent_id', validatedAgentId);
 
-  let upstreamRes: Response;
-  try {
-    upstreamRes = await fetch(url.toString(), {
+  const [signedUrlOutcome, tokenOutcome] = await Promise.allSettled([
+    fetch(url.toString(), {
       method: 'GET',
       headers: {
         'xi-api-key': apiKey!,
         Accept: 'application/json',
       },
       signal: AbortSignal.timeout(10000),
-    });
-  } catch (err: unknown) {
+    }),
+    tryFetchConversationToken(apiKey!, validatedAgentId),
+  ]);
+
+  if (signedUrlOutcome.status === 'rejected') {
+    const err = signedUrlOutcome.reason;
     const isTimeout =
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new ElevenLabsConfigError(
@@ -117,9 +181,14 @@ export async function createElevenLabsSignedSession(): Promise<ElevenLabsSignedS
     );
   }
 
+  const upstreamRes = signedUrlOutcome.value;
+  const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
   const rawUpstream = await upstreamRes.text();
+  const upstreamReturnedHtml =
+    contentType.includes('text/html') || /<!doctype\s+html|<html[\s>]/i.test(rawUpstream);
+
   let parsedBody: Record<string, unknown> | null = null;
-  if (rawUpstream.trim()) {
+  if (rawUpstream.trim() && !upstreamReturnedHtml) {
     try {
       parsedBody = JSON.parse(rawUpstream) as Record<string, unknown>;
     } catch {
@@ -132,17 +201,24 @@ export async function createElevenLabsSignedSession(): Promise<ElevenLabsSignedS
     if (parsedBody) {
       const rawDetail = parsedBody.detail;
       if (typeof rawDetail === 'string') {
-        detail = rawDetail;
+        detail = sanitizeUpstreamDetail(rawDetail);
       } else if (
         rawDetail &&
         typeof rawDetail === 'object' &&
         'message' in rawDetail &&
         typeof (rawDetail as { message?: unknown }).message === 'string'
       ) {
-        detail = (rawDetail as { message: string }).message;
+        detail = sanitizeUpstreamDetail((rawDetail as { message: string }).message);
       } else if (typeof parsedBody.message === 'string') {
-        detail = parsedBody.message;
+        detail = sanitizeUpstreamDetail(parsedBody.message);
       }
+    }
+
+    if (upstreamReturnedHtml) {
+      throw new ElevenLabsConfigError(
+        `ElevenLabs service returned an unexpected error page (${upstreamRes.status}). Please try again.`,
+        424
+      );
     }
 
     if (upstreamRes.status === 401 || upstreamRes.status === 403) {
@@ -178,7 +254,7 @@ export async function createElevenLabsSignedSession(): Promise<ElevenLabsSignedS
     );
   }
 
-  if (!parsedBody) {
+  if (upstreamReturnedHtml || !parsedBody) {
     throw new ElevenLabsConfigError(
       'ElevenLabs returned an unexpected non-JSON response while starting the session.',
       424
@@ -195,8 +271,12 @@ export async function createElevenLabsSignedSession(): Promise<ElevenLabsSignedS
     );
   }
 
+  const conversationToken =
+    tokenOutcome.status === 'fulfilled' ? tokenOutcome.value : undefined;
+
   return {
     signedUrl,
+    ...(conversationToken ? { conversationToken } : {}),
     voiceId,
     expiresInSeconds: 900,
   };

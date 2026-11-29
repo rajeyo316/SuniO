@@ -29,6 +29,13 @@ import {
   updateExistingActionRecord,
 } from './server/actionEngine.ts';
 import { getKnowledgeBaseStats, initKnowledgeBase } from './server/knowledgeBase.ts';
+import {
+  clearLearningMemoryForUser,
+  deleteLearningMemoryEntry,
+  listLearningMemory,
+  recordCorrectionLearningMemory,
+  resolveActiveUserKey,
+} from './server/learningMemory.ts';
 import { resolveTimezoneContext } from './server/deterministicParser.ts';
 import { attachWebSocketHandlers } from './server/liveTalk.ts';
 import {
@@ -135,6 +142,45 @@ async function startServer(): Promise<void> {
   // --- Linguistic Knowledge Base Status ---
   app.get('/api/knowledge/status', (_req: Request, res: Response) => {
     res.json(getKnowledgeBaseStats());
+  });
+
+  // --- User-Specific Learning Memory ---
+  app.get('/api/memory', (_req: Request, res: Response) => {
+    const userKey = resolveActiveUserKey();
+    res.json({
+      userKey,
+      items: listLearningMemory(userKey),
+    });
+  });
+
+  app.delete('/api/memory/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid memory entry ID.' });
+      return;
+    }
+    const userKey = resolveActiveUserKey();
+    const deleted = deleteLearningMemoryEntry(id, userKey);
+    if (!deleted) {
+      res.status(404).json({ error: 'Learning memory entry not found.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      userKey,
+      items: listLearningMemory(userKey),
+    });
+  });
+
+  app.delete('/api/memory', (_req: Request, res: Response) => {
+    const userKey = resolveActiveUserKey();
+    const clearedCount = clearLearningMemoryForUser(userKey);
+    res.json({
+      ok: true,
+      userKey,
+      clearedCount,
+      items: [],
+    });
   });
 
   // --- Assistant Command Processing (Voice Audio / Live Transcript / Typed Input) ---
@@ -254,6 +300,22 @@ async function startServer(): Promise<void> {
         timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
         idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
       });
+
+      if (
+        existingMsg.raw_text.trim().toLowerCase() !== newText.trim().toLowerCase() &&
+        result.actions.length > 0
+      ) {
+        const primaryAction = result.actions[0];
+        recordCorrectionLearningMemory({
+          originalPhrase: existingMsg.raw_text,
+          correctedSummary: result.actions.map((a) => a.summary).join('; '),
+          targetSection: primaryAction.targetSection,
+          detectedIntent: primaryAction.actionType,
+          extractedEntities: primaryAction.editableFields,
+          category: primaryAction.editableFields.category,
+          languagePreference: language,
+        });
+      }
 
       res.json(result);
     } catch (err: unknown) {
@@ -811,10 +873,18 @@ async function startServer(): Promise<void> {
 
   // --- ElevenLabs Conversational AI ---
   app.get('/api/elevenlabs/status', (_req: Request, res: Response) => {
-    res.json(getElevenLabsStatus());
+    res.type('application/json');
+    try {
+      res.json(getElevenLabsStatus());
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to check ElevenLabs status.';
+      res.status(500).json({ error: message });
+    }
   });
 
   app.post('/api/elevenlabs/session', async (_req: Request, res: Response) => {
+    res.type('application/json');
     try {
       const session = await createElevenLabsSignedSession();
       res.json(session);

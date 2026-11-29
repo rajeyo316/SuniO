@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { AudioLines, Bell, Check, Globe, MessageSquare, User } from 'lucide-react';
+import { AudioLines, Bell, Brain, Check, Globe, MessageSquare, Trash2, User } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   APP_LANGUAGES,
   type AppLanguage,
   type ElevenLabsStatusInfo,
+  type LearningMemoryEntry,
   type NotificationStatusInfo,
   type UserProfile,
   type WhatsAppStatusInfo,
@@ -55,6 +56,9 @@ export function SettingsView({
   const [notifStatus, setNotifStatus] = useState<NotificationStatusInfo | null>(null);
   const [waStatus, setWaStatus] = useState<WhatsAppStatusInfo | null>(null);
   const [elevenLabsStatus, setElevenLabsStatus] = useState<ElevenLabsStatusInfo | null>(null);
+  const [memoryUserKey, setMemoryUserKey] = useState<string>('default');
+  const [memoryItems, setMemoryItems] = useState<LearningMemoryEntry[]>([]);
+  const [memoryBusy, setMemoryBusy] = useState(false);
 
   useEffect(() => {
     setName(profile?.name || '');
@@ -68,6 +72,38 @@ export function SettingsView({
     void api.getWhatsAppStatus().then(setWaStatus).catch(() => {});
     void api.getElevenLabsStatus().then(setElevenLabsStatus).catch(() => {});
   }, [pushSubscribed]);
+
+  useEffect(() => {
+    void api
+      .listLearningMemory()
+      .then((res) => {
+        setMemoryUserKey(res.userKey);
+        setMemoryItems(res.items);
+      })
+      .catch(() => {});
+  }, [profile?.name]);
+
+  const handleDeleteMemory = async (id: number) => {
+    setMemoryBusy(true);
+    try {
+      const res = await api.deleteLearningMemoryEntry(id);
+      setMemoryUserKey(res.userKey);
+      setMemoryItems(res.items);
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  const handleClearMemory = async () => {
+    setMemoryBusy(true);
+    try {
+      const res = await api.clearLearningMemory();
+      setMemoryUserKey(res.userKey);
+      setMemoryItems(res.items);
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -330,6 +366,96 @@ export function SettingsView({
             Powers the left &ldquo;Speak with Agent&rdquo; two-way voice conversation mode using short-lived backend-signed WebSocket sessions. Your API key stays exclusively on the server.
           </p>
         </div>
+      </div>
+
+      {/* User-Specific Learning Memory */}
+      <div className="bg-[#303030] border border-[#383838] rounded-2xl p-6 space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
+            <Brain className="w-4 h-4 text-[#2F6BFF]" />
+            Learning Memory
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-[12px] text-[#b4b4b4]">
+              Profile scope: <span className="text-white">{memoryUserKey}</span> · {memoryItems.length} learned
+            </span>
+            {memoryItems.length > 0 && (
+              <button
+                type="button"
+                disabled={memoryBusy}
+                onClick={() => void handleClearMemory()}
+                className="px-3 py-1.5 rounded-lg bg-[#212121] border border-[#383838] text-[12.5px] text-rose-300 hover:border-rose-400/60 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Clear All Memory
+              </button>
+            )}
+          </div>
+        </div>
+
+        <p className="text-[13px] text-[#b4b4b4]">
+          Stores confirmed phrases, personal shorthand, and corrections isolated to your profile so Sunio understands your wording faster over time without storing raw audio.
+        </p>
+
+        {memoryItems.length === 0 ? (
+          <div className="bg-[#212121] border border-white/[0.06] rounded-xl px-4 py-5 text-[13px] text-[#8c8c8c]">
+            No learned phrases yet. Confirmed commands and corrections will appear here automatically.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#383838] bg-[#212121] rounded-xl border border-white/[0.06] max-h-[380px] overflow-y-auto">
+            {memoryItems.map((entry) => (
+              <div
+                key={entry.id}
+                className="px-4 py-3 flex items-start justify-between gap-4 text-[13px]"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-white font-medium break-words">
+                      &ldquo;{entry.original_phrase}&rdquo;
+                    </span>
+                    <span className="text-[#8c8c8c]">-&gt;</span>
+                    <span className="text-[#d6e4ff] break-words">{entry.normalized_meaning}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#b4b4b4]">
+                    <span>Intent: {entry.detected_intent}</span>
+                    <span>·</span>
+                    <span>Section: {entry.target_section}</span>
+                    {entry.category && (
+                      <>
+                        <span>·</span>
+                        <span>Category: {entry.category}</span>
+                      </>
+                    )}
+                    {entry.user_shorthand && (
+                      <>
+                        <span>·</span>
+                        <span>Shorthand: {entry.user_shorthand}</span>
+                      </>
+                    )}
+                    <span>·</span>
+                    <span>Confidence: {Math.round(entry.confidence_score * 100)}%</span>
+                    <span>·</span>
+                    <span>Used {entry.usage_count}x</span>
+                    {entry.is_user_correction && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#2F6BFF]/20 text-[#9cc0ff] border border-[#2F6BFF]/40">
+                        User Correction
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={memoryBusy}
+                  onClick={() => void handleDeleteMemory(entry.id)}
+                  aria-label={`Delete learned phrase ${entry.original_phrase}`}
+                  className="p-1.5 rounded-lg text-[#8c8c8c] hover:text-rose-300 hover:bg-white/[0.05] transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

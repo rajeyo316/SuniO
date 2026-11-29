@@ -22,10 +22,19 @@ import {
   parseSmartReminderTime,
   parseUtteranceV2Deterministically,
   resolveTimezoneContext,
-  type AreyoV2ParserOutput,
+  type SunioV2ParserOutput,
   type DeterministicOperation,
+  type PendingClarificationHint,
   type RecentConversationActionHint,
 } from './deterministicParser.ts';
+import {
+  bumpLearningMemoryUsage,
+  logIntelligencePipelineRun,
+  recordConfirmedLearningMemory,
+  recordCorrectionLearningMemory,
+  resolveActiveUserKey,
+  retrieveRelevantLearningMemory,
+} from './learningMemory.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -197,7 +206,7 @@ interface GeminiParsedPayload {
   replyText: string;
   conversationTitle: string;
   operations: ParsedOperation[];
-  v2Output: AreyoV2ParserOutput;
+  v2Output: SunioV2ParserOutput;
   structuredActions?: StructuredConversationAction[];
   modelUsed?: string;
   intentParsingMs?: number;
@@ -424,6 +433,19 @@ function recordUserCorrectionInAppDb(params: {
       params.now
     );
   }
+
+  recordCorrectionLearningMemory({
+    originalPhrase: params.rawInputText || params.targetSection,
+    correctedSummary: params.correctedSummary,
+    targetSection: params.targetSection,
+    userShorthand: key,
+    category: params.preferredCategory,
+    extractedEntities: {
+      vocabKey: key,
+      canonicalValue: params.canonicalValue,
+      recordId: params.recordId,
+    },
+  });
 }
 
 function executeOperationsInTx(params: {
@@ -1259,18 +1281,21 @@ function buildConfirmedReplyText(params: {
     needsClarification,
     clarificationQuestion,
   } = params;
-  if (needsClarification && clarificationQuestion) {
+  if (needsClarification) {
+    const q = (clarificationQuestion || '').trim() || 'Could you share a bit more detail so I save that accurately?';
     if (executedActions.length === 1 && executedActions[0].actionType === 'expense_add') {
       const label = executedActions[0].editableFields.item || 'Expense';
-      return `${label} expense saved. ${clarificationQuestion}`;
+      return `${label} expense saved. ${q}`;
     }
     if (executedActions.length > 0) {
-      return `Saved ${executedActions.length} ${executedActions.length === 1 ? 'update' : 'updates'}. ${clarificationQuestion}`;
+      return `Saved ${executedActions.length} ${executedActions.length === 1 ? 'update' : 'updates'}. ${q}`;
     }
-    return clarificationQuestion;
+    return q;
   }
   if (executedActions.length === 0) {
-    return geminiReply || (mathEquation ? `Result: ${mathEquation}` : 'Ready whenever you are.');
+    if (geminiReply && geminiReply.trim()) return geminiReply.trim();
+    if (mathEquation) return `Result: ${mathEquation}`;
+    return 'Could you tell me a bit more about what you would like to log or ask?';
   }
 
   if (language !== 'English' && language !== 'Hinglish' && geminiReply) {
@@ -1511,6 +1536,71 @@ function getRecentActionHintsForConversation(
   return hints.map(({ createdAt: _createdAt, ...rest }) => rest);
 }
 
+function getPendingClarificationForConversation(
+  conversationId: number | null
+): PendingClarificationHint | null {
+  if (!conversationId) return null;
+  const lastMsg = db
+    .prepare(
+      `SELECT id, role, needs_clarification, clarification_question
+       FROM messages
+       WHERE conversation_id = ?
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(conversationId) as
+    | {
+        id: number;
+        role: string;
+        needs_clarification: number;
+        clarification_question: string | null;
+      }
+    | undefined;
+
+  if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.needs_clarification) {
+    return null;
+  }
+
+  let intentRow = db
+    .prepare(
+      `SELECT intent_type, entities_json
+       FROM recognized_intents
+       WHERE message_id = ? AND intent_type = 'unknown_or_clarify'
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(lastMsg.id) as { intent_type: string; entities_json: string } | undefined;
+
+  if (intentRow && (!intentRow.entities_json || intentRow.entities_json === '{}')) {
+    const earlierRow = db
+      .prepare(
+        `SELECT intent_type, entities_json
+         FROM recognized_intents
+         WHERE conversation_id = ? AND intent_type = 'unknown_or_clarify' AND entities_json != '{}'
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(conversationId) as { intent_type: string; entities_json: string } | undefined;
+    if (earlierRow) intentRow = earlierRow;
+  }
+
+  if (!intentRow) return null;
+
+  try {
+    const entities = JSON.parse(intentRow.entities_json || '{}') as Record<string, unknown>;
+    return {
+      intentType: intentRow.intent_type,
+      amountPaise: typeof entities.amount_paise === 'number' ? entities.amount_paise : null,
+      currency: typeof entities.currency === 'string' ? entities.currency : null,
+      person: typeof entities.person === 'string' ? entities.person : null,
+      dueAtLocal: typeof entities.due_at_local === 'string' ? entities.due_at_local : null,
+      relativeMinutes:
+        typeof entities.relative_minutes === 'number' ? entities.relative_minutes : null,
+      title: typeof entities.title === 'string' ? entities.title : null,
+      question: lastMsg.clarification_question,
+    };
+  } catch {
+    return null;
+  }
+}
+
 
 
 function tryDeterministicWorkspaceQuery(
@@ -1689,6 +1779,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
   timezoneOffsetMinutes: number;
   language: AppLanguage;
   recentActions?: RecentConversationActionHint[];
+  pendingClarification?: PendingClarificationHint | null;
 }): { parsed: GeminiParsedPayload; ruleLabel: string } | null {
   const raw = params.rawText.trim();
   if (!raw) return null;
@@ -1879,6 +1970,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
     timezoneOffsetMinutes: params.timezoneOffsetMinutes,
     language: params.language,
     recentActions: params.recentActions,
+    pendingClarification: params.pendingClarification,
   });
   if (v2Retry) {
     return {
@@ -1892,6 +1984,43 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
         conversationTitle: v2Retry.conversationTitle,
         operations: v2Retry.operations,
         v2Output: v2Retry.v2Output,
+      },
+    };
+  }
+
+  // F) Offline phone/contact/info note fallback (never treat phone/OTP/address notes as expense or math)
+  const hasPhoneOrContactNoteCue =
+    /(?:\+\d{1,3}[\s.-]?)?\b\d{8,15}\b|(?:\+\d{1,3}[\s.-]?)?\d{3,5}[\s.-]\d{4,6}/.test(raw) ||
+    /^(?:note|thought|idea|remember)\b/i.test(raw);
+  const hasActionVerbCue =
+    /\b(?:spent|paid|kharch|liya|liye|bought|udhaar|udhar|lent|repaid|wapas|remind|reminder|yaad\s*dila|grocery|tamatar|aloo|potato|milk|bread|kg|gram)\b/i.test(
+      raw
+    );
+  if (hasPhoneOrContactNoteCue && !hasActionVerbCue) {
+    return {
+      ruleLabel: 'offline_thought_note',
+      parsed: {
+        transcript: raw,
+        reasoning: 'Saved contact/informational note to Thoughts without treating digits as expense or calculation.',
+        needsClarification: false,
+        clarificationQuestion: '',
+        replyText: `Saved note: ${raw}`,
+        conversationTitle: raw.slice(0, 36),
+        operations: [{ type: 'thought_add', content: raw, topic: 'Notes' }],
+        v2Output: {
+          actions: [
+            {
+              intent: 'save_thought',
+              entities: { content: raw },
+              source_span: raw,
+              confidence: 0.9,
+              needs_clarification: false,
+              clarification_question: null,
+            },
+          ],
+          needs_clarification: false,
+          clarification_question: null,
+        },
       },
     };
   }
@@ -1979,8 +2108,30 @@ export async function processAssistantCommand(params: {
   }
 
   let conversationId = params.conversationId || null;
+  const activeUserKey = resolveActiveUserKey();
   const recentActionHints = getRecentActionHintsForConversation(conversationId);
+  const pendingClarification = getPendingClarificationForConversation(conversationId);
   const knowledgeContext = retrieveKnowledgeContext(effectiveText, activeLanguage);
+  const learningMemoryHints = effectiveText
+    ? retrieveRelevantLearningMemory({
+        queryText: effectiveText,
+        userKey: activeUserKey,
+        limit: 6,
+      })
+    : [];
+
+  if (learningMemoryHints.length > 0) {
+    processSteps.push({
+      content: `Loaded ${learningMemoryHints.length} personalized memory pattern(s)`,
+      status: 'completed',
+    });
+  }
+
+  let recentContext = '';
+  if (conversationId) {
+    const ctx = getRecentConversationContext(conversationId);
+    recentContext = ctx.contextText;
+  }
 
   const preCalc =
     !passAudioToParser && effectiveText
@@ -1992,17 +2143,40 @@ export async function processAssistantCommand(params: {
       ? tryDeterministicCurrencyQuery(knowledgeContext.numberNormalizedText, defaultCurrency)
       : null;
 
-  const isCasualGreeting =
+  const isPureOpeningGreeting =
     Boolean(effectiveText) &&
-    /^(?:hi|hello|hey|namaste|hii+|thanks?|thank you|ok|okay|theek hai|thik hai|achha|accha|bye|good (?:morning|evening|night))[!. ]*$/i.test(
+    !pendingClarification &&
+    !recentContext &&
+    /^(?:hi|hello|hey|namaste|hii+|good\s+(?:morning|afternoon|evening))[!. ]*$/i.test(
+      effectiveText
+    );
+
+  const isPendingClarificationAck =
+    Boolean(effectiveText) &&
+    Boolean(pendingClarification) &&
+    /^(?:ok|okay|theek\s+hai|thik\s+hai|achha|accha|haan|yes|sure|alright)[!. ]*$/i.test(
+      effectiveText
+    );
+
+  const isStandaloneAckOrThanks =
+    Boolean(effectiveText) &&
+    !pendingClarification &&
+    /^(?:thanks?|thank\s+you|shukriya|dhanyawad|ok|okay|theek\s+hai|thik\s+hai|achha|accha|cool|got\s+it|bye|good\s+night)[!. ]*$/i.test(
       effectiveText
     );
 
   const FAST_MATH_BLOCK_RE =
-    /\b(expense|spent|spend|kharch|kharida|liya|li|liye|laya|layi|bought|paid|pay|rupaye|rupees|rs|inr|usd|eur|lent|udhaar|udhar|borrow|diya|diye|dena|lena|lenge|repaid|settled|wapas|remind|reminder|yaad|kal|tomorrow|today|aaj|baje|alarm|am|pm|schedule|lagana|laga|karna|grocery|groceries|list|milk|doodh|bread|sabzi|egg|eggs|chai|coffee|aloo|pyaz|tamatar|matar|dawai|medicine|petrol|ticket|kiraya|auto|cab|uber|ola|chocolate|roti|daal|chawal|aata|ata|sugar|cheeni|namak|paneer|curd|dahi|butter|kilo|kg|gram|gm|ltr|litre|packet|pack|thought|note|idea|baat|likh|rakhna|total|how much|kitna|kitne|what|kaun|kya|change|edit|update|delete|remove|cancel|hata|badal|fix|typo|convert)\b/i;
+    /\b(expense|spent|spend|kharch|kharida|liya|li|liye|laya|layi|bought|paid|pay|rupaye|rupees|rs|inr|usd|eur|lent|udhaar|udhar|borrow|diya|diye|dena|lena|lenge|repaid|settled|wapas|remind|reminder|yaad|kal|tomorrow|today|aaj|baje|alarm|am|pm|schedule|lagana|laga|karna|grocery|groceries|list|milk|doodh|bread|sabzi|egg|eggs|chai|coffee|aloo|pyaz|tamatar|matar|dawai|medicine|petrol|ticket|kiraya|auto|cab|uber|ola|chocolate|roti|daal|chawal|aata|ata|sugar|cheeni|namak|paneer|curd|dahi|butter|kilo|kg|gram|gm|ltr|litre|packet|pack|thought|note|idea|baat|likh|rakhna|total|how much|kitna|kitne|what|kaun|kya|change|edit|update|delete|remove|cancel|hata|badal|fix|typo|convert|phone|mobile|number|contact|date|birthday|otp|pin)\b/i;
+
+  const looksLikePhoneOrDateInput =
+    Boolean(effectiveText) &&
+    /(?:\+\d{1,3}[\s.-]?)?\b\d{8,15}\b|(?:\+\d{1,3}[\s.-]?)?\d{3,5}[\s.-]\d{4,6}|\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b/.test(
+      effectiveText
+    );
 
   const useFastMathPath = Boolean(
     !currencyOnlyMatch &&
+      !looksLikePhoneOrDateInput &&
       preCalc &&
       preCalc.mathSteps.length >= 1 &&
       preCalc.mathEquation !== null &&
@@ -2011,30 +2185,51 @@ export async function processAssistantCommand(params: {
       !FAST_MATH_BLOCK_RE.test(effectiveText)
   );
 
-  // Only run deterministic utterance parser when offline (GEMINI_API_KEY not configured)
-  // When GEMINI_API_KEY IS configured, natural language utterances go directly to Gemini (AREYO_INTENT_MODEL = gemini-3.8-flash).
-  const rawFastDeterministicMatch =
-    !hasGeminiKey && !passAudioToParser && !currencyOnlyMatch && !useFastMathPath && effectiveText
-      ? parseUtteranceV2Deterministically({
-          rawText: effectiveText,
-          kb: knowledgeContext,
-          defaultCurrency,
-          todayYmd: localTodayYmd,
-          localTimeHm,
-          timezoneOffsetMinutes: activeOffsetMin,
-          nowMs: startedAt,
-          language: activeLanguage,
-          recentActions: recentActionHints,
-        })
-      : null;
+  // Fast deterministic parser for crystal-clear unambiguous commands; complex/ambiguous/contextual/learned-correction turns go to Gemini
+  const runDeterministicUtteranceMatch = (minConfidence = 0.85) => {
+    if (passAudioToParser || currencyOnlyMatch || useFastMathPath || !effectiveText) {
+      return null;
+    }
+    const candidate = parseUtteranceV2Deterministically({
+      rawText: effectiveText,
+      kb: knowledgeContext,
+      defaultCurrency,
+      todayYmd: localTodayYmd,
+      localTimeHm,
+      timezoneOffsetMinutes: activeOffsetMin,
+      nowMs: startedAt,
+      language: activeLanguage,
+      recentActions: recentActionHints,
+      pendingClarification,
+    });
+    if (
+      candidate &&
+      candidate.v2Output.actions.length > 0 &&
+      candidate.v2Output.actions.every((a) => a.confidence >= minConfidence)
+    ) {
+      return candidate;
+    }
+    return null;
+  };
 
-  const deterministicIsClear = Boolean(
-    rawFastDeterministicMatch &&
-      rawFastDeterministicMatch.v2Output.actions.length > 0 &&
-      rawFastDeterministicMatch.v2Output.actions.every((a) => a.confidence >= 0.85)
-  );
-  const fastDeterministicMatch =
-    rawFastDeterministicMatch && deterministicIsClear ? rawFastDeterministicMatch : null;
+  const hasComplexOrContextualCue =
+    Boolean(pendingClarification) ||
+    isPureOpeningGreeting ||
+    isStandaloneAckOrThanks ||
+    looksLikePhoneOrDateInput ||
+    learningMemoryHints.some((m) => m.is_user_correction) ||
+    /\b(?:kitna|kitne|what|how\s+much|total|kya|kaun|kab|show|list|pending|nahi|actually|instead|change|update|edit|delete|remove|cancel|hata|badal|fix|note|thought|idea|yaad\s+rakhna)\b|\?/i.test(
+      effectiveText
+    );
+
+  const fastDeterministicMatch = !hasGeminiKey
+    ? runDeterministicUtteranceMatch(0.85)
+    : !hasComplexOrContextualCue
+    ? (() => {
+        const fastCandidate = runDeterministicUtteranceMatch(0.94);
+        return fastCandidate && !fastCandidate.needsClarification ? fastCandidate : null;
+      })()
+    : null;
 
   const isMathRequest = Boolean(
     useFastMathPath ||
@@ -2090,13 +2285,8 @@ export async function processAssistantCommand(params: {
     }
   }
 
-  const offlineFallbackMatch =
-    !hasGeminiKey &&
-    !passAudioToParser &&
-    !currencyOnlyMatch &&
-    !useFastMathPath &&
-    !fastDeterministicMatch &&
-    effectiveText
+  const runOfflineKbFallback = () =>
+    !passAudioToParser && !currencyOnlyMatch && !useFastMathPath && effectiveText
       ? tryKnowledgeBaseMultiOrCorrectionFallback({
           rawText: effectiveText,
           kb: knowledgeContext,
@@ -2106,8 +2296,12 @@ export async function processAssistantCommand(params: {
           timezoneOffsetMinutes: activeOffsetMin,
           language: activeLanguage,
           recentActions: recentActionHints,
+          pendingClarification,
         })
       : null;
+
+  const offlineFallbackMatch =
+    !hasGeminiKey && !fastDeterministicMatch ? runOfflineKbFallback() : null;
 
   let parsed: GeminiParsedPayload;
   let fastMathEquationOverride: string | null =
@@ -2116,6 +2310,7 @@ export async function processAssistantCommand(params: {
 
   if (currencyOnlyMatch) {
     intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'deterministic-currency';
     processSteps.push({
       content: 'Converted currency deterministically',
       status: 'completed',
@@ -2123,6 +2318,7 @@ export async function processAssistantCommand(params: {
     parsed = currencyOnlyMatch;
   } else if (useFastMathPath && preCalc && preCalc.mathResultPaise !== null) {
     intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'deterministic-calculator';
     const resultPaise = accumulatedCalcOverride?.resultPaise ?? preCalc.mathResultPaise;
     const formattedResult = formatPaiseAmount(resultPaise);
     const equation = accumulatedCalcOverride?.equation || preCalc.mathEquation || formattedResult;
@@ -2154,16 +2350,92 @@ export async function processAssistantCommand(params: {
         clarification_question: null,
       },
     };
-  } else if (isCasualGreeting) {
+  } else if (isPureOpeningGreeting) {
     intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'conversational-greeting';
     parsed = {
       transcript: effectiveText,
-      reasoning: 'Casual greeting with no database action requested.',
+      reasoning: 'Conversation-opening greeting with no action requested.',
       needsClarification: false,
       clarificationQuestion: '',
       replyText:
-        'Hello! Tell me an expense, reminder, grocery item, or calculation whenever you are ready.',
+        'Hi! You can tell me an expense, reminder, grocery item, money lent, note, or calculation anytime.',
       conversationTitle: 'Greeting',
+      operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'general_chat',
+            entities: {},
+            source_span: effectiveText,
+            confidence: 0.96,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ],
+        needs_clarification: false,
+        clarification_question: null,
+      },
+    };
+  } else if (isPendingClarificationAck && pendingClarification) {
+    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'pending-clarification-ack';
+    const rePromptQuestion =
+      pendingClarification.question?.trim() || 'Could you please clarify the missing detail?';
+    parsed = {
+      transcript: effectiveText,
+      reasoning: 'User acknowledged pending clarification; re-prompting for the missing detail.',
+      needsClarification: true,
+      clarificationQuestion: rePromptQuestion,
+      replyText: `Got it — ${rePromptQuestion}`,
+      conversationTitle: 'Clarification',
+      operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'unknown_or_clarify',
+            entities: {
+              ...(pendingClarification.amountPaise
+                ? { amount_paise: pendingClarification.amountPaise }
+                : {}),
+              ...(pendingClarification.currency
+                ? { currency: pendingClarification.currency }
+                : {}),
+              ...(pendingClarification.person ? { person: pendingClarification.person } : {}),
+              ...(pendingClarification.dueAtLocal
+                ? { due_at_local: pendingClarification.dueAtLocal }
+                : {}),
+              ...(typeof pendingClarification.relativeMinutes === 'number'
+                ? { relative_minutes: pendingClarification.relativeMinutes }
+                : {}),
+              ...(pendingClarification.title ? { title: pendingClarification.title } : {}),
+            },
+            source_span: effectiveText,
+            confidence: 0.9,
+            needs_clarification: true,
+            clarification_question: rePromptQuestion,
+          },
+        ],
+        needs_clarification: true,
+        clarification_question: rePromptQuestion,
+      },
+    };
+  } else if (isStandaloneAckOrThanks) {
+    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'conversational-ack';
+    const isThanks = /\b(?:thanks?|thank\s+you|shukriya|dhanyawad)\b/i.test(effectiveText);
+    const isBye = /\b(?:bye|good\s+night)\b/i.test(effectiveText);
+    parsed = {
+      transcript: effectiveText,
+      reasoning: 'Short conversational acknowledgment with no database mutation requested.',
+      needsClarification: false,
+      clarificationQuestion: '',
+      replyText: isThanks
+        ? "You're welcome! Let me know whenever you want to add or check something."
+        : isBye
+        ? 'Take care! Your updates and reminders are saved.'
+        : 'Got it. Let me know whenever you want to log or ask anything else.',
+      conversationTitle: 'Conversation',
       operations: [],
       v2Output: {
         actions: [
@@ -2180,13 +2452,25 @@ export async function processAssistantCommand(params: {
         clarification_question: null,
       },
     };
+  } else if (fastDeterministicMatch) {
+    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'deterministic-fastpath';
+    processSteps.push({
+      content: `Segmented ${fastDeterministicMatch.v2Output.actions.length} action(s) (${fastDeterministicMatch.ruleLabel})`,
+      status: 'completed',
+    });
+    parsed = {
+      transcript: fastDeterministicMatch.transcript,
+      reasoning: fastDeterministicMatch.reasoning,
+      needsClarification: fastDeterministicMatch.needsClarification,
+      clarificationQuestion: fastDeterministicMatch.clarificationQuestion,
+      replyText:
+        accumulatedCalcOverride?.equation || fastDeterministicMatch.replyText,
+      conversationTitle: fastDeterministicMatch.conversationTitle,
+      operations: fastDeterministicMatch.operations,
+      v2Output: fastDeterministicMatch.v2Output,
+    };
   } else if (hasGeminiKey) {
-    let recentContext = '';
-    if (conversationId) {
-      const ctx = getRecentConversationContext(conversationId);
-      recentContext = ctx.contextText;
-    }
-
     const workspaceSnapshot = buildWorkspaceSnapshot(defaultCurrency);
     modelUsed = getConfiguredIntentModel();
 
@@ -2202,6 +2486,7 @@ export async function processAssistantCommand(params: {
         recentContext,
         workspaceSnapshot,
         knowledgeContext,
+        learningMemoryHints,
         timezone: activeTimezone,
         timezoneOffsetMinutes: activeOffsetMin,
       });
@@ -2232,57 +2517,44 @@ export async function processAssistantCommand(params: {
       const isTransient = /\b(?:503|429|502|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|retry shortly/i.test(
         msg
       );
-      if (isTransient && fastDeterministicMatch) {
+      const transientDeterministic = isTransient ? runDeterministicUtteranceMatch(0.85) : null;
+      const transientKbFallback =
+        isTransient && !transientDeterministic ? runOfflineKbFallback() : null;
+      if (transientDeterministic) {
         console.warn('[Gemini Transient Fallback] Using deterministic parser due to:', msg);
         intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
         modelUsed = 'deterministic-fallback';
         processSteps.push({
-          content: `Segmented ${fastDeterministicMatch.v2Output.actions.length} action(s) (${fastDeterministicMatch.ruleLabel})`,
+          content: `Segmented ${transientDeterministic.v2Output.actions.length} action(s) (${transientDeterministic.ruleLabel})`,
           status: 'completed',
         });
         parsed = {
-          transcript: fastDeterministicMatch.transcript,
-          reasoning: fastDeterministicMatch.reasoning,
-          needsClarification: fastDeterministicMatch.needsClarification,
-          clarificationQuestion: fastDeterministicMatch.clarificationQuestion,
+          transcript: transientDeterministic.transcript,
+          reasoning: transientDeterministic.reasoning,
+          needsClarification: transientDeterministic.needsClarification,
+          clarificationQuestion: transientDeterministic.clarificationQuestion,
           replyText:
-            accumulatedCalcOverride?.equation || fastDeterministicMatch.replyText,
-          conversationTitle: fastDeterministicMatch.conversationTitle,
-          operations: fastDeterministicMatch.operations,
-          v2Output: fastDeterministicMatch.v2Output,
+            accumulatedCalcOverride?.equation || transientDeterministic.replyText,
+          conversationTitle: transientDeterministic.conversationTitle,
+          operations: transientDeterministic.operations,
+          v2Output: transientDeterministic.v2Output,
         };
-      } else if (isTransient && offlineFallbackMatch) {
+      } else if (transientKbFallback) {
         console.warn('[Gemini Transient Fallback] Using offline KB fallback due to:', msg);
         intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
         modelUsed = 'offline-kb-fallback';
         processSteps.push({
-          content: `Matched offline rule (${offlineFallbackMatch.ruleLabel})`,
+          content: `Matched offline rule (${transientKbFallback.ruleLabel})`,
           status: 'completed',
         });
-        parsed = offlineFallbackMatch.parsed;
+        parsed = transientKbFallback.parsed;
       } else {
         throw geminiErr;
       }
     }
-  } else if (fastDeterministicMatch) {
-    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
-    processSteps.push({
-      content: `Segmented ${fastDeterministicMatch.v2Output.actions.length} action(s) (${fastDeterministicMatch.ruleLabel})`,
-      status: 'completed',
-    });
-    parsed = {
-      transcript: fastDeterministicMatch.transcript,
-      reasoning: fastDeterministicMatch.reasoning,
-      needsClarification: fastDeterministicMatch.needsClarification,
-      clarificationQuestion: fastDeterministicMatch.clarificationQuestion,
-      replyText:
-        accumulatedCalcOverride?.equation || fastDeterministicMatch.replyText,
-      conversationTitle: fastDeterministicMatch.conversationTitle,
-      operations: fastDeterministicMatch.operations,
-      v2Output: fastDeterministicMatch.v2Output,
-    };
   } else if (offlineFallbackMatch) {
     intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'offline-kb-fallback';
     processSteps.push({
       content: `Matched offline rule (${offlineFallbackMatch.ruleLabel})`,
       status: 'completed',
@@ -2506,15 +2778,84 @@ export async function processAssistantCommand(params: {
     { role: 'assistant', raw_text: replyText, actions_json: JSON.stringify(executedActions) },
   ]);
 
+  // Stage 9: Learning Memory & Pipeline Audit Logging (never learn uncertain guesses; no raw audio stored)
+  if (learningMemoryHints.length > 0 && executedActions.length > 0) {
+    const matchedIds = learningMemoryHints
+      .filter((m) => executedActions.some((a) => a.targetSection === m.target_section))
+      .map((m) => m.id);
+    bumpLearningMemoryUsage(matchedIds, activeUserKey);
+  }
+
+  if (executedActions.length > 0) {
+    const v2Acts = parsed.v2Output?.actions || [];
+    for (let i = 0; i < executedActions.length; i++) {
+      const act = executedActions[i];
+      const matchedV2 = v2Acts[i] || v2Acts.find((v) => !v.needs_clarification);
+      const confidence = matchedV2?.confidence ?? 0.92;
+      const isCorrectionAction =
+        act.actionType.endsWith('_update') ||
+        act.actionType.endsWith('_delete') ||
+        act.actionType === 'money_lent_repaid';
+      const shorthand =
+        (act.editableFields.item || act.editableFields.person || act.editableFields.title || '')
+          .trim()
+          .toLowerCase();
+
+      recordConfirmedLearningMemory({
+        userKey: activeUserKey,
+        originalPhrase: matchedV2?.source_span || finalUserTranscript,
+        normalizedMeaning: act.summary,
+        detectedIntent: matchedV2?.intent || act.actionType,
+        extractedEntities: {
+          ...act.editableFields,
+          actionType: act.actionType,
+        },
+        userShorthand: shorthand,
+        languagePreference: activeLanguage,
+        confirmedAction: act.summary,
+        targetSection: act.targetSection,
+        category: act.editableFields.category || '',
+        confidenceScore: isCorrectionAction ? Math.max(0.95, confidence) : confidence,
+        isUserCorrection: isCorrectionAction,
+        isConfirmed: true,
+      });
+    }
+  }
+
   const timings = {
     transcriptionMs,
     intentParsingMs,
     actionPersistenceMs,
     totalMs: thinkingMs,
   };
-  console.info('[AreyO Latency]', {
+
+  logIntelligencePipelineRun({
+    turnId: cleanIdempotencyKey || `turn-${conversationId}-${assistantMessageId}`,
+    userKey: activeUserKey,
+    source: params.source,
+    transcript: finalUserTranscript,
+    detectedIntents: (parsed.v2Output?.actions || []).map((a) => ({
+      intent: a.intent,
+      confidence: a.confidence,
+      needs_clarification: a.needs_clarification,
+    })),
+    extractedEntities: (parsed.v2Output?.actions || []).map((a) => a.entities),
+    validationErrors: needsClarification && clarificationQuestion ? [clarificationQuestion] : [],
+    executionResults: executedActions.map((a) => ({
+      actionType: a.actionType,
+      targetSection: a.targetSection,
+      recordId: a.recordId,
+      summary: a.summary,
+    })),
+    memoryHitsCount: learningMemoryHints.length,
+    modelUsed,
+    latencyMs: thinkingMs,
+  });
+
+  console.info('[SuniO Pipeline]', {
     source: params.source,
     model: modelUsed,
+    memoryHits: learningMemoryHints.length,
     ...timings,
     actionCount: executedActions.length,
   });
@@ -2713,6 +3054,15 @@ export function updateExistingActionRecord(params: {
           now
         );
       }
+
+      recordCorrectionLearningMemory({
+        originalPhrase: origTerm || params.targetSection,
+        correctedSummary: updatedSummary,
+        targetSection: params.targetSection,
+        extractedEntities: updatedFields as Record<string, unknown>,
+        userShorthand: vocabKey,
+        category: updatedFields.category || undefined,
+      });
     }
 
     if (params.assistantMessageId) {

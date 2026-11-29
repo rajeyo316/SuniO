@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AreyO multi-action intent result",
+  "title": "Sunio multi-action intent result",
   "type": "object",
   "additionalProperties": false,
   "required": ["actions", "needs_clarification", "clarification_question"],

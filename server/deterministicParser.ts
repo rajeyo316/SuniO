@@ -9,7 +9,7 @@ import {
 } from '../src/lib/liveCalculator.ts';
 import type { AppLanguage } from '../src/types.ts';
 
-export type AreyoV2Intent =
+export type SunioV2Intent =
   | 'record_expense'
   | 'create_reminder'
   | 'add_grocery_item'
@@ -30,7 +30,7 @@ export type AreyoV2Intent =
   | 'general_chat'
   | 'unknown_or_clarify';
 
-export type AreyoV2Category =
+export type SunioV2Category =
   | 'Groceries'
   | 'Food'
   | 'Shopping'
@@ -40,12 +40,12 @@ export type AreyoV2Category =
   | 'Health'
   | 'Other';
 
-export interface AreyoV2ActionEntities {
+export interface SunioV2ActionEntities {
   item_name?: string | null;
   canonical_item?: string | null;
   amount_paise?: number | null;
   currency?: string | null;
-  category?: AreyoV2Category | null;
+  category?: SunioV2Category | null;
   quantity?: number | null;
   unit?: string | null;
   needed_on_local_date?: string | null;
@@ -59,17 +59,17 @@ export interface AreyoV2ActionEntities {
   correction_of_action_index?: number | null;
 }
 
-export interface AreyoV2Action {
-  intent: AreyoV2Intent;
-  entities: AreyoV2ActionEntities;
+export interface SunioV2Action {
+  intent: SunioV2Intent;
+  entities: SunioV2ActionEntities;
   source_span: string;
   confidence: number;
   needs_clarification: boolean;
   clarification_question?: string | null;
 }
 
-export interface AreyoV2ParserOutput {
-  actions: AreyoV2Action[];
+export interface SunioV2ParserOutput {
+  actions: SunioV2Action[];
   needs_clarification: boolean;
   clarification_question: string | null;
 }
@@ -127,7 +127,7 @@ export interface DeterministicParseResult {
   replyText: string;
   conversationTitle: string;
   operations: DeterministicOperation[];
-  v2Output: AreyoV2ParserOutput;
+  v2Output: SunioV2ParserOutput;
   mathEquation?: string | null;
 }
 
@@ -140,11 +140,22 @@ export interface RecentConversationActionHint {
   dueAt?: string;
 }
 
+export interface PendingClarificationHint {
+  intentType: string;
+  amountPaise?: number | null;
+  currency?: string | null;
+  person?: string | null;
+  dueAtLocal?: string | null;
+  relativeMinutes?: number | null;
+  title?: string | null;
+  question?: string | null;
+}
+
 const DEFAULT_INDIAN_TIMEZONE = 'Asia/Kolkata';
 
 const CANONICAL_ITEM_MAP: Record<
   string,
-  { display: string; canonical: string; category: AreyoV2Category }
+  { display: string; canonical: string; category: SunioV2Category }
 > = {
   aloo: { display: 'Potato', canonical: 'potato', category: 'Groceries' },
   alu: { display: 'Potato', canonical: 'potato', category: 'Groceries' },
@@ -245,7 +256,7 @@ const CANONICAL_ITEM_MAP: Record<
   metro: { display: 'Metro', canonical: 'metro', category: 'Travel' },
 };
 
-const EXPENSE_CATEGORY_MAP: Array<{ re: RegExp; category: AreyoV2Category }> = [
+const EXPENSE_CATEGORY_MAP: Array<{ re: RegExp; category: SunioV2Category }> = [
   {
     re: /\b(?:petrol|diesel|fuel|auto|cab|taxi|uber|ola|rapido|metro|bus|train|ticket|toll|parking|rickshaw|kiraya)\b/i,
     category: 'Travel',
@@ -276,7 +287,7 @@ const EXPENSE_CATEGORY_MAP: Array<{ re: RegExp; category: AreyoV2Category }> = [
   },
 ];
 
-export function normalizeV2Category(rawCategory?: string | null): AreyoV2Category {
+export function normalizeV2Category(rawCategory?: string | null): SunioV2Category {
   const lower = (rawCategory || '').trim().toLowerCase();
   if (!lower) return 'Other';
   if (lower === 'groceries' || lower === 'grocery') return 'Groceries';
@@ -305,7 +316,7 @@ export function mapV2CategoryToUiCategory(cat?: string | null): string {
   }
 }
 
-function inferExpenseCategoryV2(item: string | null, kbCategory?: string | null): AreyoV2Category {
+function inferExpenseCategoryV2(item: string | null, kbCategory?: string | null): SunioV2Category {
   if (!item) return 'Other';
   for (const rule of EXPENSE_CATEGORY_MAP) {
     if (rule.re.test(item)) return rule.category;
@@ -778,7 +789,7 @@ export function parseSmartReminderDetails(
 
 function cleanReminderTitle(raw: string): string {
   let cleaned = replaceNumberWords(raw)
-    .replace(/^(?:please\s+)?(?:areyo\s+)?remind\s+me\s+(?:to\s+)?/i, '')
+    .replace(/^(?:please\s+)?(?:sunio\s+)?remind\s+me\s+(?:to\s+)?/i, '')
     .replace(
       /(?<![\p{L}\p{M}\p{N}])(?:(?:after|in)\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|ghante?|ghanta)\s*(?:baad|later|mein|me)?)(?![\p{L}\p{M}\p{N}])/giu,
       ''
@@ -822,7 +833,7 @@ function cleanReminderTitle(raw: string): string {
 function canonicalizeItem(rawName: string): {
   display: string;
   canonical: string;
-  category: AreyoV2Category;
+  category: SunioV2Category;
 } {
   const clean = rawName
     .trim()
@@ -987,7 +998,7 @@ function parseGroceryManagementSpan(
   span: string,
   todayYmd: string,
   inheritedNeededDate?: string | null
-): { actions: AreyoV2Action[]; neededDate: string | null } | null {
+): { actions: SunioV2Action[]; neededDate: string | null } | null {
   const normalized = replaceNumberWords(span);
   const lower = normalized.toLowerCase();
 
@@ -1007,7 +1018,7 @@ function parseGroceryManagementSpan(
       .map((s) => s.trim())
       .filter((s) => s.length >= 2);
     if (parts.length === 0) return null;
-    const actions: AreyoV2Action[] = parts.map((p) => {
+    const actions: SunioV2Action[] = parts.map((p) => {
       const canon = canonicalizeItem(p);
       return {
         intent: 'remove_grocery_item',
@@ -1043,7 +1054,7 @@ function parseGroceryManagementSpan(
       .map((s) => s.trim())
       .filter((s) => s.length >= 2);
     if (parts.length === 0) return null;
-    const actions: AreyoV2Action[] = parts.map((p) => {
+    const actions: SunioV2Action[] = parts.map((p) => {
       const canon = canonicalizeItem(p);
       return {
         intent: 'complete_grocery_item',
@@ -1119,7 +1130,7 @@ function parseGroceryManagementSpan(
     .map((s) => s.trim())
     .filter((s) => s.length >= 2);
 
-  const actions: AreyoV2Action[] = [];
+  const actions: SunioV2Action[] = [];
   for (const seg of segments) {
     const parsedQty = extractQuantityAndItemFromGrocerySegment(seg);
     if (!parsedQty.itemText || parsedQty.itemText.length < 2) continue;
@@ -1172,7 +1183,7 @@ function parseSingleExpenseSubClause(params: {
   inheritedDateYmd: string;
   defaultCurrency: string;
   kb: RetrievedKnowledgeContext;
-}): AreyoV2Action | null {
+}): SunioV2Action | null {
   const { clause, inheritedExpenseVerb, defaultCurrency, kb } = params;
   const norm = replaceNumberWords(clause).trim();
   const lower = norm.toLowerCase();
@@ -1320,7 +1331,7 @@ function parseInlineCorrectionSpan(params: {
   defaultCurrency: string;
   kb: RetrievedKnowledgeContext;
   recentActions?: RecentConversationActionHint[];
-}): AreyoV2Action[] | null {
+}): SunioV2Action[] | null {
   const { span, defaultCurrency, kb, recentActions } = params;
   const norm = replaceNumberWords(span);
   const hasCorrectionCue =
@@ -1484,7 +1495,7 @@ function parseLendingOrAmbiguousSpan(
   span: string,
   defaultCurrency: string,
   kb: RetrievedKnowledgeContext
-): AreyoV2Action | null {
+): SunioV2Action | null {
   const norm = replaceNumberWords(span).trim();
   const lower = norm.toLowerCase();
 
@@ -1529,7 +1540,7 @@ function parseLendingOrAmbiguousSpan(
     span.match(/\b(?:to)\s+([A-Za-z\u0900-\u0D7F]+)\b/i);
 
   const NON_PERSON_RECIPIENT_RE =
-    /^(?:i|me|my|aaj|today|rupaye|rs|money|someone|shop|dukaan|dukan|store|petrol|diesel|auto|cab|taxi|rickshaw|driver|doctor|clinic|hospital|chemist|pharmacy|landlord|kiraya|rent|maid|cook|vegetable|sabzi|fruit|grocery|groceries|milk|milkman|doodh|doodhwala|zomato|swiggy|amazon|flipkart|uber|ola|rapido|electricity|bijli|bill|recharge|wifi|college|school|fees|hotel|restaurant|cafe|coffee|chai|tea)$/i;
+    /^(?:i|me|my|aaj|today|rupaye|rupees?|rs|inr|usd|money|amount|someone|udhaar|udhar|karza|loan|lent|loaned|shop|dukaan|dukan|store|petrol|diesel|auto|cab|taxi|rickshaw|driver|doctor|clinic|hospital|chemist|pharmacy|landlord|kiraya|rent|maid|cook|vegetable|sabzi|fruit|grocery|groceries|milk|milkman|doodh|doodhwala|zomato|swiggy|amazon|flipkart|uber|ola|rapido|electricity|bijli|bill|recharge|wifi|college|school|fees|hotel|restaurant|cafe|coffee|chai|tea)$/i;
 
   const person = personMatch?.[1]?.trim();
   const validPerson =
@@ -1537,7 +1548,40 @@ function parseLendingOrAmbiguousSpan(
       ? titleCase(person)
       : null;
 
-  if (!validPerson) return null;
+  if (!validPerson) {
+    if (hasExplicitLoanCue) {
+      const currency = kb.inferredCurrency || defaultCurrency;
+      if (nums.length === 1) {
+        const amount = Number(nums[0][1]);
+        if (Number.isFinite(amount) && amount > 0) {
+          return {
+            intent: 'unknown_or_clarify',
+            entities: {
+              amount_paise: Math.round(amount * 100),
+              currency,
+            },
+            source_span: span.trim(),
+            confidence: 0.92,
+            needs_clarification: true,
+            clarification_question: `Who did you lend ${currency} ${amount} to?`,
+          };
+        }
+      }
+      if (nums.length === 0) {
+        return {
+          intent: 'unknown_or_clarify',
+          entities: {
+            currency,
+          },
+          source_span: span.trim(),
+          confidence: 0.9,
+          needs_clarification: true,
+          clarification_question: 'Who did you lend money to, and how much?',
+        };
+      }
+    }
+    return null;
+  }
 
   if (nums.length !== 1) {
     if (hasExplicitLoanCue) {
@@ -1545,7 +1589,7 @@ function parseLendingOrAmbiguousSpan(
         intent: 'unknown_or_clarify',
         entities: { person: validPerson },
         source_span: span.trim(),
-        confidence: 0.65,
+        confidence: 0.9,
         needs_clarification: true,
         clarification_question: `How much did you lend to ${validPerson}?`,
       };
@@ -1574,7 +1618,7 @@ function parseReminderSpan(
   span: string,
   timezoneOffsetMinutes: number,
   nowMs: number
-): AreyoV2Action | null {
+): SunioV2Action | null {
   const details = parseSmartReminderDetails(span, timezoneOffsetMinutes, nowMs);
   if (!details) return null;
 
@@ -1635,9 +1679,11 @@ function parseReminderSpan(
   };
 }
 
-function parseThoughtSpan(span: string): AreyoV2Action | null {
+function parseThoughtSpan(span: string): SunioV2Action | null {
   const trimmed = span.trim();
-  const m = trimmed.match(/^(?:note|thought|idea)\s*[:\-]\s*(.+)$/i);
+  const m = trimmed.match(
+    /^(?:(?:save|add|record|write)\s+(?:a\s+|this\s+)?(?:note|thought|idea)|note|thought|idea)\s*[:\-]\s*(.+)$/i
+  );
   if (m && m[1].trim().length >= 3) {
     return {
       intent: 'save_thought',
@@ -1791,7 +1837,7 @@ function parseExpenseGroupSpan(params: {
   defaultCurrency: string;
   todayYmd: string;
   recentActions?: RecentConversationActionHint[];
-}): AreyoV2Action[] | null {
+}): SunioV2Action[] | null {
   const { span, kb, defaultCurrency, todayYmd, recentActions } = params;
 
   const correctionActions = parseInlineCorrectionSpan({
@@ -1815,7 +1861,7 @@ function parseExpenseGroupSpan(params: {
   const groupIsYesterday = /(?:\b(?:yesterday)\b|बीता\s*कल)/i.test(span);
   const inheritedDateYmd = groupIsYesterday ? shiftLocalYmd(todayYmd, -1) : todayYmd;
 
-  const actions: AreyoV2Action[] = [];
+  const actions: SunioV2Action[] = [];
   for (const sub of subClauses) {
     const act = parseSingleExpenseSubClause({
       clause: sub,
@@ -1831,7 +1877,7 @@ function parseExpenseGroupSpan(params: {
 }
 
 export function convertV2ActionsToOperations(params: {
-  actions: AreyoV2Action[];
+  actions: SunioV2Action[];
   defaultCurrency: string;
   todayYmd: string;
   localTimeHm: string;
@@ -2056,7 +2102,7 @@ function parseContextualEditOrDeleteSpan(params: {
   span: string;
   recentActions?: RecentConversationActionHint[];
   timezoneOffsetMinutes?: number;
-}): AreyoV2Action | null {
+}): SunioV2Action | null {
   const { span, recentActions, timezoneOffsetMinutes = -330 } = params;
   const lower = span.trim().toLowerCase();
   if (!recentActions || recentActions.length === 0) return null;
@@ -2253,6 +2299,88 @@ function parseContextualEditOrDeleteSpan(params: {
   return null;
 }
 
+function tryResolvePendingClarificationSpan(params: {
+  raw: string;
+  pendingClarification: PendingClarificationHint | null | undefined;
+  defaultCurrency: string;
+}): SunioV2Action | null {
+  const { raw, pendingClarification, defaultCurrency } = params;
+  if (!pendingClarification) return null;
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned.includes('?')) return null;
+
+  const stopRe =
+    /^(?:hi|hello|hey|ok|okay|yes|no|nahi|nai|na|cancel|stop|nevermind|never\s+mind|forget\s+it|nothing)$/i;
+  if (stopRe.test(cleaned)) return null;
+
+  // Case 1: Pending lending clarification waiting for recipient name
+  if (pendingClarification.amountPaise && pendingClarification.amountPaise > 0 && !pendingClarification.person) {
+    const candidateMatch = cleaned.match(
+      /^(?:maine\s+|i\s+(?:lent|gave)\s+(?:to\s+)?)?(?:to\s+)?([A-Za-z\u0900-\u0D7F]+(?:\s+(?!(?:ko|को|কে|కు|ಗೆ|diya|diye|lent|gave)\b)[A-Za-z\u0900-\u0D7F]+)?)(?:\s+(?:ko|को|কে|కు|ಗೆ))?(?:\s+(?:diya|diye|lent|gave))?$/iu
+    );
+    const candidate = candidateMatch?.[1]?.trim();
+    const invalidNames =
+      /^(?:i|me|my|you|he|she|it|they|we|someone|anyone|rupaye|rupees|rs|inr|usd|money|amount|expense|grocery|reminder)$/i;
+    if (candidate && candidate.length >= 2 && !invalidNames.test(candidate) && !/\d/.test(candidate)) {
+      return {
+        intent: 'lend_money',
+        entities: {
+          person: titleCase(candidate),
+          amount_paise: pendingClarification.amountPaise,
+          currency: pendingClarification.currency || defaultCurrency,
+        },
+        source_span: cleaned,
+        confidence: 0.94,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
+  // Case 2: Pending lending clarification waiting for amount
+  if (pendingClarification.person && (!pendingClarification.amountPaise || pendingClarification.amountPaise <= 0)) {
+    const norm = replaceNumberWords(cleaned);
+    const nums = [...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)];
+    if (nums.length === 1 && norm.split(/\s+/).length <= 5) {
+      const amount = Number(nums[0][1]);
+      if (Number.isFinite(amount) && amount > 0) {
+        return {
+          intent: 'lend_money',
+          entities: {
+            person: pendingClarification.person,
+            amount_paise: Math.round(amount * 100),
+            currency: pendingClarification.currency || defaultCurrency,
+          },
+          source_span: cleaned,
+          confidence: 0.94,
+          needs_clarification: false,
+          clarification_question: null,
+        };
+      }
+    }
+  }
+
+  // Case 3: Pending reminder clarification waiting for task title
+  if (pendingClarification.dueAtLocal && !pendingClarification.title) {
+    if (cleaned.length >= 2 && cleaned.length <= 120) {
+      return {
+        intent: 'create_reminder',
+        entities: {
+          title: cleaned.charAt(0).toUpperCase() + cleaned.slice(1),
+          due_at_local: pendingClarification.dueAtLocal,
+          relative_minutes: pendingClarification.relativeMinutes ?? null,
+        },
+        source_span: cleaned,
+        confidence: 0.92,
+        needs_clarification: false,
+        clarification_question: null,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function parseUtteranceV2Deterministically(params: {
   rawText: string;
   kb: RetrievedKnowledgeContext;
@@ -2263,6 +2391,7 @@ export function parseUtteranceV2Deterministically(params: {
   nowMs?: number;
   language: AppLanguage;
   recentActions?: RecentConversationActionHint[];
+  pendingClarification?: PendingClarificationHint | null;
 }): DeterministicParseResult | null {
   const raw = params.rawText.trim();
   const nowMs = params.nowMs ?? Date.now();
@@ -2274,21 +2403,61 @@ export function parseUtteranceV2Deterministically(params: {
     return null;
   }
 
+  // Follow-up resolution for a preceding pending clarification turn (e.g. "Who did you lend INR 500 to?" -> "Rahul ko")
+  const followUpAction = tryResolvePendingClarificationSpan({
+    raw,
+    pendingClarification: params.pendingClarification,
+    defaultCurrency: params.defaultCurrency,
+  });
+  if (followUpAction) {
+    const v2Output: SunioV2ParserOutput = {
+      actions: [followUpAction],
+      needs_clarification: false,
+      clarification_question: null,
+    };
+    const operations = convertV2ActionsToOperations({
+      actions: [followUpAction],
+      defaultCurrency: params.defaultCurrency,
+      todayYmd: params.todayYmd,
+      localTimeHm: params.localTimeHm,
+      timezoneOffsetMinutes: params.timezoneOffsetMinutes,
+      nowMs,
+    });
+    const firstTitle =
+      followUpAction.entities.person || followUpAction.entities.title || 'Update';
+    return {
+      ruleLabel: `v2_followup_${followUpAction.intent}`,
+      transcript: raw,
+      reasoning: 'Resolved missing detail from previous clarification prompt.',
+      needsClarification: false,
+      clarificationQuestion: '',
+      replyText: `Done. ${operations.length} update saved.`,
+      conversationTitle: String(firstTitle).slice(0, 40),
+      operations,
+      v2Output,
+      mathEquation: null,
+    };
+  }
+
   const spans = splitMajorSemanticSpans(raw);
   if (spans.length === 0) return null;
 
-  const actions: AreyoV2Action[] = [];
+  const actions: SunioV2Action[] = [];
   let mathEquation: string | null = null;
   let sharedGroceryDate: string | null = null;
   let resolvedSpanCount = 0;
 
   for (const span of spans) {
-    // 1) Pure calculation span
+    // 1) Pure calculation span (never treat phone numbers or dates as arithmetic)
+    const looksLikePhoneOrDate =
+      /(?:\+\d{1,3}[\s.-]?)?\b\d{8,15}\b|(?:\+\d{1,3}[\s.-]?)?\d{3,5}[\s.-]\d{4,6}|\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b|\b(?:phone|mobile|mob|number|no\.?|contact|date|birthday|bday)\b/i.test(
+        span
+      );
     const hasActionCue =
       /(?:\b(?:expense|spent|spend|kharch|kharida|kharidi|liya|li|liye|bought|paid|pay|rupaye|rupees?|rs\.?|inr|usd|lent|loaned|udhaar|udhar|diya|diye|remind|yaad|kal|tomorrow|aaj|baje|minute|hour|grocery|groceries|milk|doodh|bread|aloo|matar|tamatar|chocolate|petrol|list)\b|₹|\$)/iu.test(
         span
       );
-    if (!hasActionCue) {
+    if (!hasActionCue && !looksLikePhoneOrDate) {
       const preCalc = parseLiveUtteranceDeterministically(span);
       if (
         preCalc &&
@@ -2386,7 +2555,7 @@ export function parseUtteranceV2Deterministically(params: {
   const clarificationQuestion =
     clarifyActions.find((a) => a.clarification_question)?.clarification_question || '';
 
-  const v2Output: AreyoV2ParserOutput = {
+  const v2Output: SunioV2ParserOutput = {
     actions,
     needs_clarification: needsClarification,
     clarification_question: needsClarification ? clarificationQuestion || null : null,
@@ -2442,6 +2611,7 @@ export function tryFastDeterministicPipeline(params: {
   nowMs?: number;
   language: AppLanguage;
   recentActions?: RecentConversationActionHint[];
+  pendingClarification?: PendingClarificationHint | null;
 }): DeterministicParseResult | null {
   return parseUtteranceV2Deterministically(params);
 }

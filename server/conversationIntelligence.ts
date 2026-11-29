@@ -10,13 +10,18 @@ import {
   normalizeV2Category,
   parseSmartReminderDetails,
   resolveLocalDateTimeToIso,
-  type AreyoV2Action,
-  type AreyoV2Intent,
-  type AreyoV2ParserOutput,
+  type SunioV2Action,
+  type SunioV2Intent,
+  type SunioV2ParserOutput,
   type DeterministicOperation,
 } from './deterministicParser.ts';
 import type { RetrievedKnowledgeContext } from './knowledgeBase.ts';
-import type { ActionSource, ActionTargetSection, AppLanguage } from '../src/types.ts';
+import type {
+  ActionSource,
+  ActionTargetSection,
+  AppLanguage,
+  LearningMemoryEntry,
+} from '../src/types.ts';
 
 export const DEFAULT_INTENT_MODEL = 'gemini-4-hydrogen';
 export const FALLBACK_INTENT_MODEL = 'gemini-3.1-flash-lite';
@@ -44,12 +49,12 @@ function isPlausibleGeminiModelName(candidate: string): boolean {
 }
 
 export function getConfiguredIntentModel(): string {
-  const raw = (process.env.SUNIO_INTENT_MODEL || process.env.AREYO_INTENT_MODEL || '').trim();
+  const raw = (process.env.SUNIO_INTENT_MODEL || '').trim();
   return isPlausibleGeminiModelName(raw) ? raw : DEFAULT_INTENT_MODEL;
 }
 
 export function getConfiguredTranscribeModel(): string {
-  const raw = (process.env.SUNIO_TRANSCRIBE_MODEL || process.env.AREYO_TRANSCRIBE_MODEL || '').trim();
+  const raw = (process.env.SUNIO_TRANSCRIBE_MODEL || '').trim();
   return isPlausibleGeminiModelName(raw) ? raw : DEFAULT_TRANSCRIBE_MODEL;
 }
 
@@ -126,7 +131,7 @@ export interface ConversationUnderstandingResult {
   clarificationQuestion: string;
   structuredActions: StructuredConversationAction[];
   operations: DeterministicOperation[];
-  v2Output: AreyoV2ParserOutput;
+  v2Output: SunioV2ParserOutput;
   modelUsed: string;
   intentParsingMs: number;
 }
@@ -531,7 +536,6 @@ export const SUNIO_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
 ];
-export const AREYO_TOOL_DECLARATIONS: FunctionDeclaration[] = SUNIO_TOOL_DECLARATIONS;
 
 export function getRelevantContextFromDb(params: {
   section?: string;
@@ -738,25 +742,28 @@ CORE UNDERSTANDING RULES:
    - Money lent/given to a person ("Rahul ko 500 diye", "Rahul ko 500 udhaar diye") -> \`record_money_lent\` (destination: "Money Lent", person_name: "Rahul", amount: 500).
    - Repayment ("Rahul ne 500 wapas diye") -> \`record_repayment\`.
    - Personal observation, reflection, or general note to remember WITHOUT a reminder schedule ("Ye baat yaad rakhna", "Note: ...") -> \`save_thought\` (destination: "Thoughts"). Never route "ye baat yaad rakhna" to Reminders unless a reminder time/task is asked.
-   - Pure arithmetic without purchase/lending verbs -> \`calculate\` (destination: "Calculator").
-   - Workspace read question ("kitna kharch hua", "pending money lent") -> \`query_workspace\`.
+   - Pure arithmetic without purchase/lending verbs -> \`calculate\` (destination: "Calculator"). Phone numbers (e.g. 98765-43210, +91 9876543210), dates (e.g. 29/11/2026, 2026-11-29), OTPs, and clock times are NEVER arithmetic expressions; if user asks to save/remember a phone number or date note, save it in Thoughts.
+   - Workspace read question ("kitna kharch hua", "pending money lent") -> \`query_workspace\`. Answer using actual totals/items from Relevant user records & workspace state.
 3. DO NOT INVENT MISSING INFORMATION (CRITICAL):
    - If the user says "mere liye kal subah 10 baje ka reminder laga dena" WITHOUT stating what to be reminded about:
      * Set \`title: null\`, \`missing_fields: ["title"]\`, \`scheduled_at\` to tomorrow 10:00 AM local ISO, and \`needs_clarification: true\`.
      * NEVER invent a title like "Reminder" or "Mere liye".
      * Set \`follow_up_question\` to ask ONLY for that missing title (e.g. "What should I remind you about tomorrow at 10 AM?").
      * Still output every other clear action in the same \`actions\` array (e.g. Milk expense ₹100) so valid actions are preserved and saved!
-4. SELF-CORRECTIONS & CROSS-TURN REFERENCES:
+   - If the user says "Maine 500 rupaye udhaar diye" WITHOUT naming who received it, set \`person_name: null\`, \`missing_fields: ["person_name"]\`, \`needs_clarification: true\`, and ask "Who did you lend INR 500 to?".
+4. SELF-CORRECTIONS, FOLLOW-UPS & LEARNING MEMORY:
    - Mid-sentence self-correction ("Milk 100 ka liya tha, nahi 120 ka tha"): emit ONLY ONE corrected \`create_expense\` action (Milk, amount: 120). Do NOT create duplicate 100 and 120 actions!
+   - Cross-turn follow-ups ("Rahul ko" answering "Who did you lend 500 to?"): read Recent conversation turns and emit the complete \`record_money_lent\` action (person_name: "Rahul", amount: 500).
    - Cross-turn update/cancel/delete ("Nahi, milk 100 ka nahi 120 ka tha", "Actually kal nahi, Sunday ko", "Isko hata do", "Last wali entry change kar", "Aur 20 rupaye add kar", "Woh reminder cancel kar do"):
      * Use the workspace snapshot and recent conversation turns to identify the target record.
      * Emit \`correct_existing_action\` or \`delete_existing_action\` with \`correction_reference\` (e.g. "expenses:<id>" or "reminders:<id>" or "latest") and updated fields. For replacements ("nahi 120 ka tha"), set amount=120 and delta_amount=null; for incremental changes ("aur 20 rupaye add kar"), set delta_amount=20 and amount=null so the backend computes the exact sum.
      * If user says "Last wali entry change kar" without specifying the new value, mark \`missing_fields: ["new_value"]\` and ask a concise question naming the last entry.
+   - If User Learning Memory hints are provided, use them as personalized context for user shorthand, nicknames, preferred categories, or past corrections, but prioritize clear explicit meaning in the current sentence if they conflict.
 5. OUTPUT REQUIREMENTS:
    - Every action MUST include all required schema fields; use \`null\` when a field does not apply.
    - \`amount\` is in major currency units (e.g. 100 for ₹100, NOT 10000).
    - \`scheduled_at\` for reminders should be local ISO \`YYYY-MM-DDTHH:mm:ss\` in the user's timezone (or \`+Nm\` for relative minutes like "5 minute baad" -> \`+5m\`).
-   - \`reply_summary\`: concise 1-sentence confirmation or question, zero emojis.`;
+   - \`reply_summary\`: concise 1-sentence confirmation, query answer, natural conversational reply, or focused question, zero emojis. NEVER reply with a generic onboarding prompt like "Hello! Tell me an expense, reminder..." when the user asked a question, thanked you, acknowledged ("ok"/"theek hai"), or gave a real request.`;
 }
 
 function resolveScheduledAtIso(
@@ -916,7 +923,7 @@ export function validateAndConvertStructuredResponse(params: {
 }): {
   structuredActions: StructuredConversationAction[];
   operations: DeterministicOperation[];
-  v2Output: AreyoV2ParserOutput;
+  v2Output: SunioV2ParserOutput;
   needsClarification: boolean;
   clarificationQuestion: string;
 } {
@@ -926,7 +933,7 @@ export function validateAndConvertStructuredResponse(params: {
 
   const structuredActions: StructuredConversationAction[] = [];
   const operations: DeterministicOperation[] = [];
-  const v2Actions: AreyoV2Action[] = [];
+  const v2Actions: SunioV2Action[] = [];
   const missingFollowUps: string[] = [];
 
   for (let i = 0; i < rawActions.length; i++) {
@@ -1077,10 +1084,35 @@ export function validateAndConvertStructuredResponse(params: {
 
     // Handle missing required fields without inventing data
     if (missingFields.length > 0 || actionType === 'unknown_or_clarify') {
+      let specificFollowUp = '';
       if (actionType === 'create_reminder' && missingFields.includes('title')) {
         const sched = resolveScheduledAtIso(scheduledAt, originalText, todayDate, offsetMin, nowMs);
         const friendly = formatFriendlySchedule(sched.dueIso, offsetMin);
-        missingFollowUps.push(`What should I remind you about ${friendly}?`);
+        specificFollowUp = `What should I remind you about ${friendly}?`;
+      } else if (actionType === 'record_money_lent') {
+        if (missingFields.includes('person_name')) {
+          specificFollowUp = amount
+            ? `Who did you lend ${currency} ${amount} to?`
+            : 'Who did you lend that money to, and how much?';
+        } else if (missingFields.includes('amount')) {
+          specificFollowUp = personName
+            ? `How much money did you lend to ${personName}?`
+            : 'How much money did you lend?';
+        }
+      } else if (actionType === 'create_expense') {
+        if (missingFields.includes('amount')) {
+          specificFollowUp = itemName
+            ? `How much was the expense for ${itemName}?`
+            : 'How much was that expense?';
+        } else if (missingFields.includes('item_name')) {
+          specificFollowUp = amount
+            ? `What item or service was that ${currency} ${amount} expense for?`
+            : 'What item was that expense for?';
+        }
+      } else if (actionType === 'add_grocery_item' && missingFields.includes('item_name')) {
+        specificFollowUp = 'Which grocery item should I add to your list?';
+      } else if (actionType === 'record_repayment' && missingFields.includes('person_name')) {
+        specificFollowUp = 'Who repaid the money?';
       } else if (actionType === 'correct_existing_action' && missingFields.length > 0) {
         const target = resolveCorrectionTargetRecord(
           correctionRef,
@@ -1090,12 +1122,20 @@ export function validateAndConvertStructuredResponse(params: {
           personName
         );
         if (target?.matchQuery || target?.section) {
-          missingFollowUps.push(
-            `What would you like to change for ${target.matchQuery || target.section.replace('_', ' ')}?`
-          );
+          specificFollowUp = `What would you like to change for ${target.matchQuery || target.section.replace('_', ' ')}?`;
         }
-      } else if (rawParsed.follow_up_question?.trim()) {
-        missingFollowUps.push(rawParsed.follow_up_question.trim());
+      }
+
+      if (!specificFollowUp && rawParsed.follow_up_question?.trim()) {
+        specificFollowUp = rawParsed.follow_up_question.trim();
+      }
+      if (!specificFollowUp && actionType === 'unknown_or_clarify') {
+        specificFollowUp =
+          rawParsed.reply_summary?.trim() ||
+          'Could you share a bit more detail so I save that accurately?';
+      }
+      if (specificFollowUp) {
+        missingFollowUps.push(specificFollowUp);
       }
 
       v2Actions.push({
@@ -1110,12 +1150,12 @@ export function validateAndConvertStructuredResponse(params: {
         source_span: originalText,
         confidence,
         needs_clarification: true,
-        clarification_question: missingFollowUps[missingFollowUps.length - 1] || rawParsed.follow_up_question || null,
+        clarification_question: specificFollowUp || rawParsed.follow_up_question || null,
       });
       continue;
     }
 
-    // Convert validated structured action -> typed backend operation + AreyoV2Action
+    // Convert validated structured action -> typed backend operation + SunioV2Action
     if (actionType === 'create_expense' && itemName && amount !== null && amount > 0) {
       const amountPaise = Math.round(amount * 100);
       const expenseDate =
@@ -1425,7 +1465,7 @@ export function validateAndConvertStructuredResponse(params: {
         clarification_question: null,
       });
     } else {
-      const intentMap: Record<string, AreyoV2Intent> = {
+      const intentMap: Record<string, SunioV2Intent> = {
         calculate: 'calculate',
         query_workspace: 'query_expenses',
         general_chat: 'general_chat',
@@ -1514,6 +1554,7 @@ export async function understandConversationWithGemini(params: {
   recentContext?: string;
   workspaceSnapshot: string;
   knowledgeContext?: RetrievedKnowledgeContext;
+  learningMemoryHints?: LearningMemoryEntry[];
   timezone: string;
   timezoneOffsetMinutes: number;
 }): Promise<ConversationUnderstandingResult> {
@@ -1549,6 +1590,27 @@ export async function understandConversationWithGemini(params: {
   const parts: Array<{ text: string } | { inlineData: { data: string; mimeType: string } }> = [
     { text: `Relevant user records & workspace state: ${JSON.stringify(relevantContext)}` },
   ];
+
+  if (params.workspaceSnapshot) {
+    parts.push({ text: `Workspace totals summary:\n${params.workspaceSnapshot}` });
+  }
+
+  if (params.learningMemoryHints && params.learningMemoryHints.length > 0) {
+    const compactMemory = params.learningMemoryHints.map((m) => ({
+      phrase: m.original_phrase,
+      shorthand: m.user_shorthand || undefined,
+      meaning: m.normalized_meaning,
+      intent: m.detected_intent,
+      section: m.target_section,
+      category: m.category || undefined,
+      userCorrected: m.is_user_correction,
+      confidence: m.confidence_score,
+      usedTimes: m.usage_count,
+    }));
+    parts.push({
+      text: `User Learning Memory hints (context only, not strict overrides): ${JSON.stringify(compactMemory)}`,
+    });
+  }
 
   if (params.knowledgeContext) {
     const kb = params.knowledgeContext;

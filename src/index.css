@@ -52,16 +52,6 @@
   --sunio-text-muted: #8c8c8c;
   --sunio-blue: #2F6BFF;
   --sunio-violet: #5A4CF5;
-  --areyo-bg: var(--sunio-bg);
-  --areyo-surface: var(--sunio-surface);
-  --areyo-surface-raised: var(--sunio-surface-raised);
-  --areyo-border: var(--sunio-border);
-  --areyo-border-strong: var(--sunio-border-strong);
-  --areyo-text: var(--sunio-text);
-  --areyo-text-secondary: var(--sunio-text-secondary);
-  --areyo-text-muted: var(--sunio-text-muted);
-  --areyo-blue: var(--sunio-blue);
-  --areyo-violet: var(--sunio-violet);
   --font-display: 'Mdnichrometest', sans-serif;
   --font-display-dark: 'Mdnichrometest Dark', sans-serif;
   --font-sans: 'Neuemontreal', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -204,14 +194,6 @@ body {
     background-position: -200% 0;
   }
 }
-@keyframes areyoShimmer {
-  0% {
-    background-position: 200% 0;
-  }
-  100% {
-    background-position: -200% 0;
-  }
-}
 
 .shimmer {
   background: linear-gradient(
@@ -343,7 +325,7 @@ body {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: areyoShimmer var(--tl-shimmer, 1.8s) linear infinite;
+  animation: sunioShimmer var(--tl-shimmer, 1.8s) linear infinite;
 }
 
 .thought-line__timer {

@@ -134,7 +134,10 @@ export interface ConversationUnderstandingResult {
   v2Output: SunioV2ParserOutput;
   modelUsed: string;
   intentParsingMs: number;
+  contextCacheHit?: boolean;
 }
+
+let cachedGeminiClient: { apiKey: string; client: GoogleGenAI } | null = null;
 
 export function createGeminiServerClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -143,7 +146,10 @@ export function createGeminiServerClient(): GoogleGenAI {
       'AI intent parsing service is unavailable: GEMINI_API_KEY is not configured in Settings > Secrets.'
     );
   }
-  return new GoogleGenAI({
+  if (cachedGeminiClient && cachedGeminiClient.apiKey === apiKey) {
+    return cachedGeminiClient.client;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
     httpOptions: {
@@ -152,6 +158,8 @@ export function createGeminiServerClient(): GoogleGenAI {
       },
     },
   });
+  cachedGeminiClient = { apiKey, client };
+  return client;
 }
 
 function extractGeminiApiErrorDetails(err: unknown): {
@@ -537,6 +545,13 @@ export const SUNIO_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
+const WORKSPACE_CONTEXT_CACHE_TTL_MS = 30_000;
+const workspaceContextCache = new Map<string, { data: Record<string, unknown>; loadedAt: number }>();
+
+export function invalidateWorkspaceContextCache(): void {
+  workspaceContextCache.clear();
+}
+
 export function getRelevantContextFromDb(params: {
   section?: string;
   searchQuery?: string;
@@ -550,108 +565,128 @@ export function getRelevantContextFromDb(params: {
   const like = q ? `%${q}%` : null;
   const currency = params.defaultCurrency || 'INR';
 
-  const result: Record<string, unknown> = { currency };
+  const baseCacheKey = !like ? `${section}:${limit}:${currency}` : null;
+  const now = Date.now();
+  let baseData: Record<string, unknown> | null = null;
+  let cacheHit = false;
 
-  if (section === 'all' || section === 'expenses') {
-    const rows = like
-      ? db
-          .prepare(
-            `SELECT id, item, amount, currency, category, date, conversation_id FROM expenses
-             WHERE LOWER(item) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?)
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(like, like, limit)
-      : db
-          .prepare(
-            `SELECT id, item, amount, currency, category, date, conversation_id FROM expenses
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(limit);
-    const totalRow = db
-      .prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM expenses`)
-      .get() as { total: number };
-    result.expenses = rows;
-    result.expenseTotal = `${currency} ${Number(totalRow?.total || 0).toFixed(2)}`;
+  if (baseCacheKey) {
+    const cached = workspaceContextCache.get(baseCacheKey);
+    if (cached && now - cached.loadedAt < WORKSPACE_CONTEXT_CACHE_TTL_MS) {
+      baseData = { ...cached.data };
+      cacheHit = true;
+    }
   }
 
-  if (section === 'all' || section === 'reminders') {
-    const rows = like
-      ? db
-          .prepare(
-            `SELECT id, title, due_at, status, timezone, conversation_id FROM reminders
-             WHERE LOWER(title) LIKE LOWER(?)
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(like, limit)
-      : db
-          .prepare(
-            `SELECT id, title, due_at, status, timezone, conversation_id FROM reminders
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(limit);
-    result.reminders = rows;
-  }
+  if (!baseData) {
+    const fresh: Record<string, unknown> = { currency };
 
-  if (section === 'all' || section === 'grocery') {
-    const rows = like
-      ? db
-          .prepare(
-            `SELECT id, item, quantity, needed_date, completed, conversation_id FROM groceries
-             WHERE LOWER(item) LIKE LOWER(?)
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(like, limit)
-      : db
-          .prepare(
-            `SELECT id, item, quantity, needed_date, completed, conversation_id FROM groceries
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(limit);
-    result.groceries = rows;
-  }
+    if (section === 'all' || section === 'expenses') {
+      const rows = like
+        ? db
+            .prepare(
+              `SELECT id, item, amount, currency, category, date, conversation_id FROM expenses
+               WHERE LOWER(item) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?)
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(like, like, limit)
+        : db
+            .prepare(
+              `SELECT id, item, amount, currency, category, date, conversation_id FROM expenses
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(limit);
+      const totalRow = db
+        .prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM expenses`)
+        .get() as { total: number };
+      fresh.expenses = rows;
+      fresh.expenseTotal = `${currency} ${Number(totalRow?.total || 0).toFixed(2)}`;
+    }
 
-  if (section === 'all' || section === 'money_lent') {
-    const rows = like
-      ? db
-          .prepare(
-            `SELECT id, person, amount, currency, date, status, conversation_id FROM money_lent
-             WHERE LOWER(person) LIKE LOWER(?)
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(like, limit)
-      : db
-          .prepare(
-            `SELECT id, person, amount, currency, date, status, conversation_id FROM money_lent
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(limit);
-    const pendingRow = db
-      .prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM money_lent WHERE status = 'pending'`)
-      .get() as { total: number };
-    result.moneyLent = rows;
-    result.pendingLentTotal = `${currency} ${Number(pendingRow?.total || 0).toFixed(2)}`;
-  }
+    if (section === 'all' || section === 'reminders') {
+      const rows = like
+        ? db
+            .prepare(
+              `SELECT id, title, due_at, status, timezone, conversation_id FROM reminders
+               WHERE LOWER(title) LIKE LOWER(?)
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(like, limit)
+        : db
+            .prepare(
+              `SELECT id, title, due_at, status, timezone, conversation_id FROM reminders
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(limit);
+      fresh.reminders = rows;
+    }
 
-  if (section === 'all' || section === 'thoughts') {
-    const rows = like
-      ? db
-          .prepare(
-            `SELECT id, content, topic, created_at FROM thoughts
-             WHERE LOWER(content) LIKE LOWER(?) OR LOWER(topic) LIKE LOWER(?)
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(like, like, limit)
-      : db
-          .prepare(
-            `SELECT id, content, topic, created_at FROM thoughts
-             ORDER BY id DESC LIMIT ?`
-          )
-          .all(limit);
-    result.thoughts = rows;
+    if (section === 'all' || section === 'grocery') {
+      const rows = like
+        ? db
+            .prepare(
+              `SELECT id, item, quantity, needed_date, completed, conversation_id FROM groceries
+               WHERE LOWER(item) LIKE LOWER(?)
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(like, limit)
+        : db
+            .prepare(
+              `SELECT id, item, quantity, needed_date, completed, conversation_id FROM groceries
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(limit);
+      fresh.groceries = rows;
+    }
+
+    if (section === 'all' || section === 'money_lent') {
+      const rows = like
+        ? db
+            .prepare(
+              `SELECT id, person, amount, currency, date, status, conversation_id FROM money_lent
+               WHERE LOWER(person) LIKE LOWER(?)
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(like, limit)
+        : db
+            .prepare(
+              `SELECT id, person, amount, currency, date, status, conversation_id FROM money_lent
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(limit);
+      const pendingRow = db
+        .prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM money_lent WHERE status = 'pending'`)
+        .get() as { total: number };
+      fresh.moneyLent = rows;
+      fresh.pendingLentTotal = `${currency} ${Number(pendingRow?.total || 0).toFixed(2)}`;
+    }
+
+    if (section === 'all' || section === 'thoughts') {
+      const rows = like
+        ? db
+            .prepare(
+              `SELECT id, content, topic, created_at FROM thoughts
+               WHERE LOWER(content) LIKE LOWER(?) OR LOWER(topic) LIKE LOWER(?)
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(like, like, limit)
+        : db
+            .prepare(
+              `SELECT id, content, topic, created_at FROM thoughts
+               ORDER BY id DESC LIMIT ?`
+            )
+            .all(limit);
+      fresh.thoughts = rows;
+    }
+
+    if (baseCacheKey) {
+      workspaceContextCache.set(baseCacheKey, { data: fresh, loadedAt: now });
+    }
+    baseData = { ...fresh };
   }
 
   if (params.conversationId) {
-    result.recentMessages = db
+    baseData.recentMessages = db
       .prepare(
         `SELECT role, raw_text, actions_json FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 6`
       )
@@ -659,7 +694,12 @@ export function getRelevantContextFromDb(params: {
       .reverse();
   }
 
-  return result;
+  Object.defineProperty(baseData, '__cacheHit', {
+    value: cacheHit,
+    enumerable: false,
+  });
+
+  return baseData;
 }
 
 const GENERIC_PLACEHOLDER_TITLES = new Set([
@@ -711,6 +751,8 @@ function getLanguageScriptRule(language: AppLanguage): string {
   }
 }
 
+const promptCoreCache = new Map<string, string>();
+
 function buildConversationSystemPrompt(params: {
   nowIso: string;
   timezone: string;
@@ -721,12 +763,10 @@ function buildConversationSystemPrompt(params: {
   language: AppLanguage;
   source: ActionSource;
 }): string {
-  return `You are SuniO's Conversational Intelligence Engine. Your job is to understand a complete natural human utterance (English, Hinglish, Hindi, Bengali, Telugu, Kannada, or mixed speech) by MEANING, TENSE, and CONTEXT—not keywords—and output validated structured actions.
-
-RUNTIME CONTEXT:
-- Current UTC timestamp: ${params.nowIso}
-- User timezone: ${params.timezone} (local date: ${params.todayDate}, local time: ${params.localTimeHm}, UTC offset minutes: ${params.offsetMin})
-- Default currency: ${params.currency}
+  const staticKey = `${params.currency}:${params.language}:${params.source}`;
+  let staticRules = promptCoreCache.get(staticKey);
+  if (!staticRules) {
+    staticRules = `- Default currency: ${params.currency}
 - Input source: ${params.source}
 - ${getLanguageScriptRule(params.language)}
 
@@ -739,8 +779,8 @@ CORE UNDERSTANDING RULES:
    - Past/completed purchase with money ("Milk 100 ka liya", "200 petrol pe kharch kiye") -> \`create_expense\` (destination: "Expenses"). Keep product name ("Milk", "Petrol").
    - Future planned item to buy ("Kal milk lena hai", "ek kilo aloo lena hai", "bread lena hai") -> \`add_grocery_item\` (destination: "Grocery"). Only populate \`quantity\` and \`unit\` if explicitly stated; leave null otherwise.
    - Future task/event with a reminder cue or scheduled time ("Kal subah 10 baje assignment submit karna yaad dilana", "kal 8 baje dawai yaad dilana", "Kal milk lene yaad dilana") -> \`create_reminder\` (destination: "Reminders").
-   - Money lent/given to a person ("Rahul ko 500 diye", "Rahul ko 500 udhaar diye") -> \`record_money_lent\` (destination: "Money Lent", person_name: "Rahul", amount: 500).
-   - Repayment ("Rahul ne 500 wapas diye") -> \`record_repayment\`.
+   - Money lent/given to a person ("Rajeyo ko 500 diye", "Rajeyo ko 500 udhaar diye") -> \`record_money_lent\` (destination: "Money Lent", person_name: "Rajeyo", amount: 500).
+   - Repayment ("Rajeyo ne 500 wapas diye") -> \`record_repayment\`.
    - Personal observation, reflection, or general note to remember WITHOUT a reminder schedule ("Ye baat yaad rakhna", "Note: ...") -> \`save_thought\` (destination: "Thoughts"). Never route "ye baat yaad rakhna" to Reminders unless a reminder time/task is asked.
    - Pure arithmetic without purchase/lending verbs -> \`calculate\` (destination: "Calculator"). Phone numbers (e.g. 98765-43210, +91 9876543210), dates (e.g. 29/11/2026, 2026-11-29), OTPs, and clock times are NEVER arithmetic expressions; if user asks to save/remember a phone number or date note, save it in Thoughts.
    - Workspace read question ("kitna kharch hua", "pending money lent") -> \`query_workspace\`. Answer using actual totals/items from Relevant user records & workspace state.
@@ -753,7 +793,7 @@ CORE UNDERSTANDING RULES:
    - If the user says "Maine 500 rupaye udhaar diye" WITHOUT naming who received it, set \`person_name: null\`, \`missing_fields: ["person_name"]\`, \`needs_clarification: true\`, and ask "Who did you lend INR 500 to?".
 4. SELF-CORRECTIONS, FOLLOW-UPS & LEARNING MEMORY:
    - Mid-sentence self-correction ("Milk 100 ka liya tha, nahi 120 ka tha"): emit ONLY ONE corrected \`create_expense\` action (Milk, amount: 120). Do NOT create duplicate 100 and 120 actions!
-   - Cross-turn follow-ups ("Rahul ko" answering "Who did you lend 500 to?"): read Recent conversation turns and emit the complete \`record_money_lent\` action (person_name: "Rahul", amount: 500).
+   - Cross-turn follow-ups ("Rajeyo ko" answering "Who did you lend 500 to?"): read Recent conversation turns and emit the complete \`record_money_lent\` action (person_name: "Rajeyo", amount: 500).
    - Cross-turn update/cancel/delete ("Nahi, milk 100 ka nahi 120 ka tha", "Actually kal nahi, Sunday ko", "Isko hata do", "Last wali entry change kar", "Aur 20 rupaye add kar", "Woh reminder cancel kar do"):
      * Use the workspace snapshot and recent conversation turns to identify the target record.
      * Emit \`correct_existing_action\` or \`delete_existing_action\` with \`correction_reference\` (e.g. "expenses:<id>" or "reminders:<id>" or "latest") and updated fields. For replacements ("nahi 120 ka tha"), set amount=120 and delta_amount=null; for incremental changes ("aur 20 rupaye add kar"), set delta_amount=20 and amount=null so the backend computes the exact sum.
@@ -764,6 +804,15 @@ CORE UNDERSTANDING RULES:
    - \`amount\` is in major currency units (e.g. 100 for ₹100, NOT 10000).
    - \`scheduled_at\` for reminders should be local ISO \`YYYY-MM-DDTHH:mm:ss\` in the user's timezone (or \`+Nm\` for relative minutes like "5 minute baad" -> \`+5m\`).
    - \`reply_summary\`: concise 1-sentence confirmation, query answer, natural conversational reply, or focused question, zero emojis. NEVER reply with a generic onboarding prompt like "Hello! Tell me an expense, reminder..." when the user asked a question, thanked you, acknowledged ("ok"/"theek hai"), or gave a real request.`;
+    promptCoreCache.set(staticKey, staticRules);
+  }
+
+  return `You are SuniO's Conversational Intelligence Engine. Your job is to understand a complete natural human utterance (English, Hinglish, Hindi, Bengali, Telugu, Kannada, or mixed speech) by MEANING, TENSE, and CONTEXT—not keywords—and output validated structured actions.
+
+RUNTIME CONTEXT:
+- Current UTC timestamp: ${params.nowIso}
+- User timezone: ${params.timezone} (local date: ${params.todayDate}, local time: ${params.localTimeHm}, UTC offset minutes: ${params.offsetMin})
+${staticRules}`;
 }
 
 function resolveScheduledAtIso(
@@ -1680,6 +1729,10 @@ export async function understandConversationWithGemini(params: {
     nowMs,
   });
 
+  const contextCacheHit = Boolean(
+    (relevantContext as Record<string, unknown> & { __cacheHit?: boolean }).__cacheHit
+  );
+
   return {
     transcript,
     reasoning: (rawParsed.reasoning || '').trim(),
@@ -1692,5 +1745,6 @@ export async function understandConversationWithGemini(params: {
     v2Output: validated.v2Output,
     modelUsed,
     intentParsingMs: Math.max(1, Date.now() - startedAt),
+    contextCacheHit,
   };
 }

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import type { MoneyLentRecord } from '../types';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import { MagneticButton, SplitHeading } from './SunioMotion';
 
 interface MoneyLentViewProps {
   items: MoneyLentRecord[];
@@ -136,7 +136,7 @@ export function MoneyLentView({
         <div className="bg-[#303030] border border-[#383838] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No money lent entries yet.</p>
           <p className="mt-1.5 text-[14px] text-[#b4b4b4]">
-            Say &ldquo;Lent 2000 to Rahul yesterday&rdquo; to track who owes you and settle when repaid.
+            Say &ldquo;Lent 2000 to Rajeyo yesterday&rdquo; to track who owes you and settle when repaid.
           </p>
         </div>
       ) : (

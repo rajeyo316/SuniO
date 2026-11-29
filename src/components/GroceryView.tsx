@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Plus, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import type { GroceryRecord } from '../types';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import { MagneticButton, SplitHeading } from './SunioMotion';
 
 interface GroceryViewProps {
   items: GroceryRecord[];

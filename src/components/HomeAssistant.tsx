@@ -2,25 +2,35 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ConversationProvider, useConversation } from '@elevenlabs/react';
 import {
   ArrowRight,
-  AudioLines,
+  ArrowUpIcon,
   BellOff,
   Check,
   CheckIcon,
   CircleAlertIcon,
   CopyIcon,
+  FileTextIcon,
   LoaderCircleIcon,
   Mic,
   MicOff,
   Pencil,
   PencilIcon,
   PhoneOff,
+  PlusIcon,
   RefreshCcwIcon,
-  Square,
   ThumbsDownIcon,
   ThumbsUpIcon,
   X,
+  XIcon,
 } from 'lucide-react';
 import { TextReveal } from '@/components/ui/text-reveal';
+import {
+  Attachment,
+  AttachmentAction,
+  AttachmentActions,
+  AttachmentContent,
+  AttachmentMedia,
+  AttachmentTitle,
+} from '@/components/ui/attachment';
 import {
   Dialog,
   DialogClose,
@@ -30,6 +40,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupTextarea,
+} from '@/components/ui/input-group';
 import {
   Message,
   MessageActionButton,
@@ -59,9 +75,14 @@ import type {
 import { GlassIrisOrb, type OrbState } from './GlassIrisOrb';
 import { GreetingText } from './GreetingText';
 import { LiveCalculator } from './LiveCalculator';
-import SlingButton from './SlingButton';
 import ThoughtLine from './ThoughtLine';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import VoicePill, { type VoicePillStopReason } from './VoicePill';
+import { MagneticButton, SplitHeading } from './SunioMotion';
+
+type ComposerAttachmentFile = {
+  id: string;
+  name: string;
+};
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -221,6 +242,9 @@ function HomeAssistantStage({
   const [liveTranscript, setLiveTranscript] = useState('');
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
+  const [attachedFiles, setAttachedFiles] = useState<ComposerAttachmentFile[]>([]);
+  const composerFormRef = useRef<HTMLFormElement>(null);
+  const composerFileInputRef = useRef<HTMLInputElement>(null);
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
   const [isTranscribingEdit, setIsTranscribingEdit] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -286,11 +310,22 @@ function HomeAssistantStage({
   const lastAgentSpeakingEndAtRef = useRef(0);
   const recentAgentUtterancesRef = useRef<Array<{ text: string; at: number }>>([]);
   const processedAgentEventsRef = useRef<Set<string>>(new Set());
+  const lastAgentTurnResultRef = useRef<{
+    normText: string;
+    at: number;
+    speechResponse: string;
+    actions: ExecutedActionRecord[];
+    needsClarification: boolean;
+    clarificationQuestion: string | null;
+  } | null>(null);
   const agentActionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const isAgentConnectedRef = useRef(false);
   const agentHasConnectedThisAttemptRef = useRef(false);
+  const agentUsedCachedCredRef = useRef(false);
+  const agentRetriedFreshCredRef = useRef(false);
   const agentFallbackWebSocketRef = useRef<{ signedUrl: string; voiceId: string; gen: number } | null>(null);
   const latestLanguageRef = useRef(language);
+  const latestCurrencyRef = useRef(profile?.currency || 'INR');
   const latestNotifPermRef = useRef(notificationPermission);
   const conversationApiRef = useRef<ReturnType<typeof useConversation> | null>(null);
 
@@ -307,6 +342,10 @@ function HomeAssistantStage({
   }, [conversationId]);
 
   const currency = profile?.currency || 'INR';
+
+  useEffect(() => {
+    latestCurrencyRef.current = currency;
+  }, [currency]);
 
   const clearAgentDuckingTimer = useCallback(() => {
     if (agentDuckingTimerRef.current) {
@@ -334,7 +373,7 @@ function HomeAssistantStage({
     recentAgentUtterancesRef.current = recentAgent;
 
     const nearAgentPlayback =
-      agentSpeakingDuckingRef.current || now - lastAgentSpeakingEndAtRef.current < 1500;
+      agentSpeakingDuckingRef.current || now - lastAgentSpeakingEndAtRef.current < 900;
 
     for (const entry of recentAgent) {
       if (!entry.text) continue;
@@ -343,7 +382,7 @@ function HomeAssistantStage({
       }
       if (!nearAgentPlayback) continue;
 
-      if (userNorm.length >= 8 && entry.text.includes(userNorm)) {
+      if (userNorm.length >= 16 && entry.text.includes(userNorm)) {
         return true;
       }
 
@@ -351,12 +390,12 @@ function HomeAssistantStage({
       const meaningfulUserWords = userNorm
         .split(' ')
         .filter((w) => w.length >= 2 && !ECHO_STOPWORDS.has(w));
-      if (meaningfulUserWords.length >= 2) {
+      if (meaningfulUserWords.length >= 4) {
         let matched = 0;
         for (const w of meaningfulUserWords) {
           if (agentWordSet.has(w)) matched += 1;
         }
-        if (matched / meaningfulUserWords.length >= 0.75) {
+        if (matched / meaningfulUserWords.length >= 0.85) {
           return true;
         }
       }
@@ -445,7 +484,16 @@ function HomeAssistantStage({
           void onRequestNotificationPermission().catch(() => {});
         }
 
-        // Keep live ElevenLabs agent informed about saved Sunio records or pending clarification
+        lastAgentTurnResultRef.current = {
+          normText: normalizeEchoText(res.transcript || text),
+          at: Date.now(),
+          speechResponse: res.replyText,
+          actions: res.actions,
+          needsClarification: res.needsClarification,
+          clarificationQuestion: res.clarificationQuestion,
+        };
+
+        // Keep live ElevenLabs agent informed about EVERY outcome so it never falls back to a generic greeting
         if (isAgentConnectedRef.current && conversationApiRef.current) {
           try {
             if (res.actions.length > 0 && res.needsClarification) {
@@ -455,18 +503,22 @@ function HomeAssistantStage({
               conversationApiRef.current.sendContextualUpdate(
                 `Sunio saved: ${summaryList}. Sunio also needs clarification: ${
                   res.clarificationQuestion || 'Please ask for the missing detail.'
-                }`
+                }. Confirm what was saved and ask only the clarification question concisely.`
               );
             } else if (res.actions.length > 0) {
               const summaryList = res.actions
                 .map((a) => `${SECTION_LABELS[a.targetSection]}: ${a.summary}`)
                 .join('; ');
               conversationApiRef.current.sendContextualUpdate(
-                `Sunio saved to user's workspace: ${summaryList}.`
+                `Sunio saved to user's workspace: ${summaryList}. Reply naturally confirming: "${res.replyText}". Do NOT repeat any greeting.`
               );
             } else if (res.needsClarification && res.clarificationQuestion) {
               conversationApiRef.current.sendContextualUpdate(
                 `Sunio did NOT save this record yet and requires missing info. Ask the user: ${res.clarificationQuestion}`
+              );
+            } else if (res.replyText) {
+              conversationApiRef.current.sendContextualUpdate(
+                `Sunio backend answer for the user: "${res.replyText}". Respond directly with this answer and do NOT repeat any greeting.`
               );
             }
           } catch {
@@ -484,7 +536,151 @@ function HomeAssistantStage({
     [onConversationUpdated, onDataMutated, onRequestNotificationPermission]
   );
 
+  const invokeElevenLabsClientTool = useCallback(
+    async (toolName: string, rawParams: unknown): Promise<string> => {
+      const args =
+        rawParams && typeof rawParams === 'object'
+          ? (rawParams as Record<string, unknown>)
+          : {};
+      const candidateTranscript = (
+        (typeof args.transcript === 'string' && args.transcript) ||
+        (typeof args.text === 'string' && args.text) ||
+        (typeof args.command === 'string' && args.command) ||
+        (typeof args.utterance === 'string' && args.utterance) ||
+        ''
+      ).trim();
+
+      if (candidateTranscript) {
+        const norm = normalizeEchoText(candidateTranscript);
+        const recent = lastAgentTurnResultRef.current;
+        if (recent && recent.normText === norm && Date.now() - recent.at < 4500) {
+          return JSON.stringify({
+            ok: true,
+            speechResponse: recent.speechResponse,
+            needsClarification: recent.needsClarification,
+            clarificationQuestion: recent.clarificationQuestion,
+            actions: recent.actions.map((a) => ({
+              section: a.targetSection,
+              summary: a.summary,
+            })),
+          });
+        }
+      }
+
+      const activeLang = latestLanguageRef.current;
+      const res = await api.executeElevenLabsTool({
+        toolName,
+        arguments: args,
+        transcript: candidateTranscript || undefined,
+        conversationId: agentLinkedConvIdRef.current,
+        language: activeLang,
+        idempotencyKey: `el-tool-${agentSessionUuidRef.current || 'sess'}-${toolName}-${Math.floor(Date.now() / 4000)}`,
+      });
+
+      if (res.conversationId) {
+        agentLinkedConvIdRef.current = res.conversationId;
+      }
+
+      if (res.actions.length > 0) {
+        void onDataMutated().catch(() => {});
+        if (
+          res.actions.some(
+            (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
+          ) &&
+          latestNotifPermRef.current === 'default'
+        ) {
+          void onRequestNotificationPermission().catch(() => {});
+        }
+      }
+
+      if (res.conversationId && res.assistantMessageId) {
+        const nowIso = new Date().toISOString();
+        const syncedMsgs: ConversationMessage[] = [];
+        if (res.userMessageId && res.transcript) {
+          skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
+          syncedMsgs.push({
+            id: res.userMessageId,
+            conversation_id: res.conversationId,
+            role: 'user',
+            source: 'voice',
+            raw_text: res.transcript,
+            transcript_language: activeLang,
+            needs_clarification: false,
+            clarification_question: null,
+            actions: [],
+            created_at: nowIso,
+          });
+        }
+        syncedMsgs.push({
+          id: res.assistantMessageId,
+          conversation_id: res.conversationId,
+          role: 'assistant',
+          source: 'voice',
+          raw_text: res.replyText,
+          transcript_language: activeLang,
+          needs_clarification: res.needsClarification,
+          clarification_question: res.clarificationQuestion,
+          actions: res.actions,
+          feedback: null,
+          created_at: nowIso,
+        });
+        await onConversationUpdated(res.conversationId, syncedMsgs);
+      }
+
+      if (candidateTranscript) {
+        lastAgentTurnResultRef.current = {
+          normText: normalizeEchoText(candidateTranscript),
+          at: Date.now(),
+          speechResponse: res.speechResponse || res.replyText,
+          actions: res.actions,
+          needsClarification: res.needsClarification,
+          clarificationQuestion: res.clarificationQuestion,
+        };
+      }
+
+      return JSON.stringify({
+        ok: res.ok,
+        speechResponse: res.speechResponse || res.replyText,
+        needsClarification: res.needsClarification,
+        clarificationQuestion: res.clarificationQuestion,
+        actions: res.actions.map((a) => ({
+          section: a.targetSection,
+          summary: a.summary,
+        })),
+        data: res.data,
+      });
+    },
+    [onConversationUpdated, onDataMutated, onRequestNotificationPermission]
+  );
+
+  const agentClientTools = useMemo(
+    () => ({
+      process_user_command: (params: unknown) =>
+        invokeElevenLabsClientTool('process_user_command', params),
+      sunio_action: (params: unknown) =>
+        invokeElevenLabsClientTool('process_user_command', params),
+      create_expense: (params: unknown) =>
+        invokeElevenLabsClientTool('create_expense', params),
+      create_reminder: (params: unknown) =>
+        invokeElevenLabsClientTool('create_reminder', params),
+      add_grocery_item: (params: unknown) =>
+        invokeElevenLabsClientTool('add_grocery_item', params),
+      record_money_lent: (params: unknown) =>
+        invokeElevenLabsClientTool('record_money_lent', params),
+      record_repayment: (params: unknown) =>
+        invokeElevenLabsClientTool('record_repayment', params),
+      save_thought: (params: unknown) =>
+        invokeElevenLabsClientTool('save_thought', params),
+      correct_existing_action: (params: unknown) =>
+        invokeElevenLabsClientTool('correct_existing_action', params),
+      get_relevant_context: (params: unknown) =>
+        invokeElevenLabsClientTool('get_relevant_context', params),
+    }),
+    [invokeElevenLabsClientTool]
+  );
+
   const conversation = useConversation({
+    clientTools: agentClientTools,
     onConnect: ({ conversationId: elConvId }) => {
       agentHasConnectedThisAttemptRef.current = true;
       agentFallbackWebSocketRef.current = null;
@@ -493,6 +689,15 @@ function HomeAssistantStage({
       setIsAgentStarting(false);
       setAgentError(null);
       setAgentPanelOpen(true);
+      try {
+        const tz =
+          typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC';
+        conversationApiRef.current?.sendContextualUpdate(
+          `Active Sunio session context: Language=${latestLanguageRef.current}, Currency=${latestCurrencyRef.current}, Timezone=${tz}. Route user commands directly via Sunio tools and contextual updates. Never repeat generic onboarding greetings after a user utterance.`
+        );
+      } catch {
+        // ignore priming error if closing
+      }
     },
     onDisconnect: (details) => {
       isAgentConnectedRef.current = false;
@@ -523,8 +728,44 @@ function HomeAssistantStage({
           });
           return;
         } catch {
-          // fall through to surface original error
+          // fall through to fresh session retry or error
         }
+      }
+
+      if (
+        details.reason === 'error' &&
+        !agentHasConnectedThisAttemptRef.current &&
+        agentUsedCachedCredRef.current &&
+        !agentRetriedFreshCredRef.current
+      ) {
+        agentRetriedFreshCredRef.current = true;
+        const retryGen = agentSessionGenRef.current;
+        setIsAgentStarting(true);
+        void api
+          .createElevenLabsSession(true)
+          .then((freshSession) => {
+            if (agentSessionGenRef.current !== retryGen) return;
+            agentUsedCachedCredRef.current = false;
+            conversationApiRef.current?.startSession({
+              signedUrl: freshSession.signedUrl,
+              connectionType: 'websocket',
+              overrides: {
+                tts: {
+                  voiceId: freshSession.voiceId,
+                },
+              },
+            });
+          })
+          .catch((refreshErr: unknown) => {
+            if (agentSessionGenRef.current !== retryGen) return;
+            setIsAgentStarting(false);
+            setAgentError(
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : 'ElevenLabs agent disconnected unexpectedly.'
+            );
+          });
+        return;
       }
 
       setIsAgentStarting(false);
@@ -1278,7 +1519,7 @@ function HomeAssistantStage({
         return;
       }
 
-      setErrorMessage('No speech detected. Tap to Speak and try again, or type below.');
+      setErrorMessage('No speech detected. Tap Dictate and try again, or type below.');
       setOrbState('idle');
     },
     [cleanupAudioHardware, language, liveTranscript, submitToAssistant]
@@ -1561,7 +1802,7 @@ function HomeAssistantStage({
     }
   }, [cleanupAudioHardware, language]);
 
-  const handleStopAgentSession = useCallback(() => {
+  const handleStopAgentSession = useCallback(async () => {
     agentSessionGenRef.current += 1;
     agentFallbackWebSocketRef.current = null;
     isAgentConnectedRef.current = false;
@@ -1572,7 +1813,7 @@ function HomeAssistantStage({
     setIsAgentStarting(false);
     setAgentAudioLevel(0);
     try {
-      conversation.endSession();
+      await conversation.endSession();
     } catch {
       // ignore close errors
     }
@@ -1625,6 +1866,8 @@ function HomeAssistantStage({
       if (agentSessionGenRef.current !== gen) {
         return;
       }
+      agentUsedCachedCredRef.current = Boolean(session.cacheHit);
+      agentRetriedFreshCredRef.current = false;
 
       setAgentVoiceLabel(session.voiceId);
       setAgentMessages([]);
@@ -1679,19 +1922,31 @@ function HomeAssistantStage({
     stopListening,
   ]);
 
-  const handleTapToSpeakButton = useCallback(() => {
+  const handleVoicePillStart = useCallback(async () => {
     if (isAgentActive) {
-      handleStopAgentSession();
+      await handleStopAgentSession();
     }
     setAgentPanelOpen(false);
     setAgentError(null);
 
-    if (orbState === 'listening') {
-      void stopListening('submit');
-    } else if (orbState !== 'understanding') {
+    if (orbState !== 'listening' && orbState !== 'understanding') {
       void startListening();
     }
-  }, [handleStopAgentSession, isAgentActive, orbState, startListening, stopListening]);
+  }, [handleStopAgentSession, isAgentActive, orbState, startListening]);
+
+  const handleVoicePillStop = useCallback(
+    ({ reason }: { reason: VoicePillStopReason; duration: number }) => {
+      if (reason === 'disabled' || reason === 'unmount') return;
+      if (orbState !== 'listening' && !isListeningActiveRef.current) return;
+
+      if (reason === 'cancel' || reason === 'escape' || reason === 'blur' || reason === 'mic-denied') {
+        void stopListening('cancel');
+      } else {
+        void stopListening('submit');
+      }
+    },
+    [orbState, stopListening]
+  );
 
   const handleOrbClick = () => {
     if (isAgentConnected) {
@@ -1700,24 +1955,43 @@ function HomeAssistantStage({
     }
     if (isAgentConnecting) return;
 
-    setAgentPanelOpen(false);
-    if (orbState === 'listening') {
-      void stopListening('submit');
-    } else if (orbState !== 'understanding') {
-      void startListening();
-    }
+    void handleStartAgentSession();
   };
 
-  const handleTextSubmit = (e: React.FormEvent) => {
+  const canSendComposer =
+    (typedInput.trim().length > 0 || attachedFiles.length > 0) &&
+    orbState !== 'understanding';
+
+  const handleComposerAttach = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = event.target.files;
+    if (!selected) return;
+
+    setAttachedFiles((current) => [
+      ...current,
+      ...Array.from(selected, (file) => ({
+        id: makeIdempotencyKey(),
+        name: file.name,
+      })),
+    ]);
+    event.target.value = '';
+  };
+
+  const handleTextSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const cleaned = typedInput.trim();
-    if (!cleaned || orbState === 'understanding') return;
+    if ((!cleaned && attachedFiles.length === 0) || orbState === 'understanding') return;
+    const attachmentSummary =
+      attachedFiles.length > 0
+        ? `[Attached: ${attachedFiles.map((f) => f.name).join(', ')}]`
+        : '';
+    const finalText = [cleaned, attachmentSummary].filter(Boolean).join('\n');
     if (isAgentActive) {
       handleStopAgentSession();
     }
     setAgentPanelOpen(false);
     setAgentError(null);
-    void submitToAssistant({ text: cleaned, source: 'text' });
+    setAttachedFiles([]);
+    void submitToAssistant({ text: finalText, source: 'text' });
   };
 
   const handleTranscriptEditSubmit = (e: React.FormEvent) => {
@@ -1947,14 +2221,8 @@ function HomeAssistantStage({
 
       {/* 2. MAIN STAGE — CHATGPT-STYLE GLASS IRIS ORB + INDEPENDENT SCROLLABLE LAYER BEHIND IT */}
       <div ref={stageRef} className="relative flex-1 min-h-0 w-full overflow-hidden">
-        {/* LAYER A (z-0): Fixed Radial Glass Mask + Independent Scrollable Conversation/Transcript Layer */}
-        <div
-          className="absolute inset-0 z-0"
-          style={{
-            maskImage: 'linear-gradient(to bottom, transparent 0%, black 3%, black 100%)',
-            WebkitMaskImage: 'linear-gradient(to bottom, transparent 0%, black 3%, black 100%)',
-          }}
-        >
+        {/* LAYER A (z-0): Radial Glass Mask + Independent Scrollable Conversation/Transcript Layer */}
+        <div className="absolute inset-0 z-0">
           <div
             className="absolute inset-0"
             style={
@@ -1966,13 +2234,13 @@ function HomeAssistantStage({
                 : undefined
             }
           >
-            <div className="h-full w-full overflow-y-auto px-1 sm:px-2">
+            <div className="h-full w-full scroll-fade scrollbar-none overflow-y-auto px-1 sm:px-2">
               <div
                 className={`min-h-full max-w-[740px] mx-auto flex flex-col justify-between py-3 ${
                   isOrbDocked ? 'pb-[124px]' : ''
                 }`}
               >
-                {/* Idle Two26 Headline when no conversation active */}
+                {/* Idle Sunio Headline when no conversation active */}
                 {!isOrbDocked && (
                   <div className="text-center pt-1 sm:pt-3">
                     <SplitHeading
@@ -2021,7 +2289,7 @@ function HomeAssistantStage({
                             rows={3}
                             autoFocus
                             placeholder="Edit recognized text..."
-                            className="w-full bg-[#000000] border border-[#1f1f1f] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none"
+                            className="w-full bg-[#000000] border border-[#1f1f1f] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
                           />
                         )}
                         <div className="flex items-center justify-center gap-3">
@@ -2447,20 +2715,12 @@ function HomeAssistantStage({
                   </div>
                 )}
 
-                {/* Spacer so idle layout keeps bottom clean */}
-                {!isOrbDocked && (
-                  <div className="hidden sm:block pb-2 text-center">
-                    <p className="text-[12.5px] text-[#b4b4b4]">
-                      Tap to speak or type below.
-                    </p>
-                  </div>
-                )}
               </div>
             </div>
           </div>
         </div>
 
-        {/* LAYER B (z-10): PERMANENT FLOATING GLASS IRIS ORB + LEFT/RIGHT GLASSMORPHISM MODE PILLS */}
+        {/* LAYER B (z-10): PERMANENT FLOATING GLASS IRIS ORB + SIMPLE LABEL BELOW */}
         <div className="pointer-events-none absolute inset-0 z-10">
           <div className="pointer-events-auto">
             <GlassIrisOrb
@@ -2470,67 +2730,15 @@ function HomeAssistantStage({
               dockedOffsetY={dockedOffsetY}
               onClick={handleOrbClick}
               disabled={isAgentConnecting}
+              agentConnected={isAgentConnected}
             />
           </div>
 
-          {/* Left Glassmorphism Pill: "Speak with Agent" (ElevenLabs Conversational AI) */}
-          <button
-            type="button"
-            onClick={() => void handleStartAgentSession()}
-            aria-label={isAgentActive ? 'End ElevenLabs Agent conversation' : 'Speak with Agent'}
-            aria-pressed={isAgentActive}
-            className={`pointer-events-auto absolute inline-flex items-center gap-2 rounded-full backdrop-blur-xl transition-all duration-300 select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 ${
-              isOrbDocked
-                ? 'left-2 bottom-4 px-3 py-2 text-[12px] sm:left-auto sm:right-[calc(50%+74px)] sm:bottom-[36px] sm:px-4 sm:py-2.5 sm:text-[13px]'
-                : 'left-2 top-[calc(50%+138px)] px-3.5 py-2 text-[12.5px] sm:left-auto sm:right-[calc(50%+136px)] sm:top-[calc(50%+24px)] sm:-translate-y-1/2 sm:px-4 sm:py-2.5 sm:text-[13.5px]'
-            } ${
-              isAgentActive
-                ? 'bg-[#2F6BFF]/22 hover:bg-[#2F6BFF]/30 text-white border border-[#2F6BFF]/60 shadow-[0_0_26px_rgba(47,107,255,0.34),inset_0_1px_0_rgba(255,255,255,0.3)]'
-                : 'bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/[0.16] shadow-[0_10px_32px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.22)]'
-            }`}
-          >
-            {isAgentConnecting ? (
-              <LoaderCircleIcon className="w-3.5 h-3.5 animate-spin text-[#87CEFA] shrink-0" />
-            ) : isAgentConnected ? (
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-            ) : (
-              <AudioLines className="w-4 h-4 text-[#87CEFA] shrink-0" />
-            )}
-            <span className="font-medium tracking-[-0.01em] whitespace-nowrap">
-              {isAgentConnecting
-                ? 'Connecting…'
-                : isAgentConnected
-                ? 'End Agent'
-                : 'Speak with Agent'}
-            </span>
-          </button>
-
-          {/* Right Glassmorphism Pill: "Tap to Speak" (Existing Voice-Command Flow) */}
-          <button
-            type="button"
-            onClick={handleTapToSpeakButton}
-            disabled={orbState === 'understanding'}
-            aria-label={orbState === 'listening' ? 'Finish speaking' : 'Tap to Speak'}
-            aria-pressed={orbState === 'listening'}
-            className={`pointer-events-auto absolute inline-flex items-center gap-2 rounded-full backdrop-blur-xl transition-all duration-300 select-none cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 disabled:opacity-45 disabled:cursor-wait ${
-              isOrbDocked
-                ? 'right-2 bottom-4 px-3 py-2 text-[12px] sm:right-auto sm:left-[calc(50%+74px)] sm:bottom-[36px] sm:px-4 sm:py-2.5 sm:text-[13px]'
-                : 'right-2 top-[calc(50%+138px)] px-3.5 py-2 text-[12.5px] sm:right-auto sm:left-[calc(50%+136px)] sm:top-[calc(50%+24px)] sm:-translate-y-1/2 sm:px-4 sm:py-2.5 sm:text-[13.5px]'
-            } ${
-              orbState === 'listening'
-                ? 'bg-[#2F6BFF]/22 hover:bg-[#2F6BFF]/30 text-white border border-[#2F6BFF]/60 shadow-[0_0_26px_rgba(47,107,255,0.34),inset_0_1px_0_rgba(255,255,255,0.3)]'
-                : 'bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/[0.16] shadow-[0_10px_32px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.22)]'
-            }`}
-          >
-            {orbState === 'listening' ? (
-              <span className="w-2 h-2 rounded-full bg-[#2F6BFF] animate-pulse shrink-0" />
-            ) : (
-              <Mic className="w-4 h-4 text-[#87CEFA] shrink-0" />
-            )}
-            <span className="font-medium tracking-[-0.01em] whitespace-nowrap">
-              {orbState === 'listening' ? 'Finish Speaking' : 'Tap to Speak'}
-            </span>
-          </button>
+          {!isOrbDocked && (
+            <p className="pointer-events-none absolute left-1/2 -translate-x-1/2 top-[calc(50%+128px)] sm:top-[calc(50%+148px)] text-[13px] text-[#b4b4b4] tracking-[0.01em] whitespace-nowrap select-none">
+              Speak with Agent
+            </p>
+          )}
         </div>
       </div>
 
@@ -2611,28 +2819,12 @@ function HomeAssistantStage({
               <Pencil className="w-3.5 h-3.5" />
               Stop &amp; Edit
             </button>
-            <MagneticButton
-              type="button"
-              onClick={() => void stopListening('submit')}
-              showArrow
-            >
-              <Square className="w-3 h-3 fill-current" />
-              Finish
-            </MagneticButton>
-            <button
-              type="button"
-              onClick={() => void stopListening('cancel')}
-              aria-label="Cancel listening"
-              className="w-9 h-9 rounded-full border border-[#1f1f1f] bg-[#0a0a0a] flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#141414] cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
           </div>
         </div>
       )}
 
       {/* Bottom Clean Type / Speak Composer + Live Typed Calculator Strip */}
-      {orbState !== 'listening' && (
+      {!isEditingTranscript && (
         <div className="relative z-20 shrink-0 w-full max-w-[720px] mx-auto pt-3">
           <LiveCalculator
             calculation={liveCalc}
@@ -2649,58 +2841,104 @@ function HomeAssistantStage({
             onRemoveStep={handleRemoveCalcStep}
           />
 
-          <form
-            onSubmit={handleTextSubmit}
-            className="flex items-center gap-2 rounded-2xl bg-[#0a0a0a] backdrop-blur-md border border-[#1f1f1f] focus-within:border-[#2F6BFF]/80 px-3 py-2 transition-colors overflow-visible"
-          >
-            <button
-              type="button"
-              onClick={handleTapToSpeakButton}
-              disabled={orbState === 'understanding'}
-              aria-label="Start voice input"
-              className="w-9 h-9 rounded-xl flex items-center justify-center text-[#b4b4b4] hover:text-white hover:bg-[#141414] transition-colors cursor-pointer shrink-0"
-            >
-              <Mic className="w-4 h-4 stroke-[1.75]" />
-            </button>
-
+          <form ref={composerFormRef} onSubmit={handleTextSubmit}>
             <input
-              type="text"
-              value={typedInput}
-              onChange={(e) => setTypedInput(e.target.value)}
-              placeholder={`Ask, calculate, or speak in ${language}...`}
-              disabled={orbState === 'understanding'}
-              className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none py-1.5"
+              ref={composerFileInputRef}
+              type="file"
+              multiple
+              className="sr-only"
+              tabIndex={-1}
+              onChange={handleComposerAttach}
             />
-
-            <SlingButton
-              onSend={() => {
-                const cleaned = typedInput.trim();
-                if (!cleaned || orbState === 'understanding') return;
-                if (isAgentActive) {
-                  handleStopAgentSession();
-                }
-                setAgentPanelOpen(false);
-                setAgentError(null);
-                void submitToAssistant({ text: cleaned, source: 'text' });
-              }}
-              padColor="#f5f5f5"
-              iconColor="#18181b"
-              accentColor="#f5f5f5"
-              wellColor="#27272a"
-              bandColor="#52525b"
-              size={56}
-              strokeWidth={3}
-              armAt={48}
-              maxPull={160}
-              launchSpeed={2600}
-              recoil={0.2}
-              flight={120}
-              particles={14}
-              spread={60}
-              axis="any"
-              tapSends
-              disabled={!typedInput.trim() || orbState === 'understanding'}
-            />
+            <InputGroup>
+              {attachedFiles.length > 0 && (
+                <InputGroupAddon align="block-start" className="flex-wrap">
+                  {attachedFiles.map((file) => (
+                    <Attachment key={file.id} size="sm">
+                      <AttachmentMedia>
+                        <FileTextIcon />
+                      </AttachmentMedia>
+                      <AttachmentContent>
+                        <AttachmentTitle>{file.name}</AttachmentTitle>
+                      </AttachmentContent>
+                      <AttachmentActions>
+                        <AttachmentAction
+                          aria-label={`Remove ${file.name}`}
+                          onClick={() =>
+                            setAttachedFiles((current) =>
+                              current.filter((item) => item.id !== file.id)
+                            )
+                          }
+                        >
+                          <XIcon />
+                        </AttachmentAction>
+                      </AttachmentActions>
+                    </Attachment>
+                  ))}
+                </InputGroupAddon>
+              )}
+              <InputGroupTextarea
+                value={typedInput}
+                onChange={(e) => setTypedInput(e.target.value)}
+                placeholder={`Ask, calculate, or speak in ${language}...`}
+                disabled={orbState === 'understanding'}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    composerFormRef.current?.requestSubmit();
+                  }
+                }}
+                className="p-3"
+              />
+              <InputGroupAddon align="block-end">
+                <InputGroupButton
+                  size="icon-sm"
+                  variant="outline"
+                  className="rounded-full"
+                  aria-label="Attach files"
+                  onClick={() => composerFileInputRef.current?.click()}
+                >
+                  <PlusIcon />
+                </InputGroupButton>
+                <VoicePill
+                  accentColor="#f5f5f5"
+                  iconColor="#a1a1aa"
+                  background="#27272a"
+                  size={28}
+                  shape="pill"
+                  reach={8}
+                  showTime
+                  waveform
+                  slideToCancel
+                  cancelDistance={64}
+                  attack={40}
+                  release={240}
+                  sensitivity={1}
+                  floor={0.1}
+                  openDuration={200}
+                  pressScale={0.95}
+                  mode="auto"
+                  holdAfter={300}
+                  reactive="simulated"
+                  disabled={orbState === 'understanding'}
+                  active={orbState === 'listening'}
+                  ariaLabel="Dictate"
+                  className="ml-auto"
+                  onStart={() => void handleVoicePillStart()}
+                  onStop={handleVoicePillStop}
+                />
+                <InputGroupButton
+                  type="submit"
+                  size="icon-sm"
+                  variant="default"
+                  className="rounded-full"
+                  disabled={!canSendComposer}
+                  aria-label="Send"
+                >
+                  <ArrowUpIcon />
+                </InputGroupButton>
+              </InputGroupAddon>
+            </InputGroup>
           </form>
         </div>
       )}
@@ -2724,7 +2962,7 @@ function HomeAssistantStage({
               value={editUserMsgDraft}
               onChange={(e) => setEditUserMsgDraft(e.target.value)}
               rows={4}
-              className="w-full rounded-xl bg-[#000000] border border-[#1f1f1f] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none focus:border-[#2F6BFF] resize-none"
+              className="w-full rounded-xl bg-[#000000] border border-[#1f1f1f] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#b4b4b4]/70 focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
               placeholder="Edit your request..."
             />
             <DialogFooter>

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { ThoughtRecord } from '../types';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import { MagneticButton, SplitHeading } from './SunioMotion';
 
 interface ThoughtsViewProps {
   items: ThoughtRecord[];
@@ -116,7 +116,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                       value={editContent}
                       onChange={(e) => setEditContent(e.target.value)}
                       rows={2}
-                      className="w-full bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white"
+                      className="w-full bg-[#212121] border border-[#383838] rounded-lg px-3 py-2 text-[14px] text-white scroll-fade scrollbar-none"
                     />
                     <div className="flex items-center justify-between gap-2">
                       <input

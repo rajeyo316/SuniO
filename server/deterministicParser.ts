@@ -249,6 +249,17 @@ const CANONICAL_ITEM_MAP: Record<
   dawai: { display: 'Medicine', canonical: 'medicine', category: 'Health' },
   dava: { display: 'Medicine', canonical: 'medicine', category: 'Health' },
   medicine: { display: 'Medicine', canonical: 'medicine', category: 'Health' },
+  chips: { display: 'Chips', canonical: 'chips', category: 'Groceries' },
+  biscuit: { display: 'Biscuit', canonical: 'biscuit', category: 'Groceries' },
+  biscuits: { display: 'Biscuits', canonical: 'biscuits', category: 'Groceries' },
+  namkeen: { display: 'Namkeen', canonical: 'namkeen', category: 'Groceries' },
+  kurkure: { display: 'Kurkure', canonical: 'kurkure', category: 'Groceries' },
+  noodles: { display: 'Noodles', canonical: 'noodles', category: 'Groceries' },
+  maggi: { display: 'Maggi', canonical: 'maggi', category: 'Groceries' },
+  snack: { display: 'Snacks', canonical: 'snacks', category: 'Food' },
+  snacks: { display: 'Snacks', canonical: 'snacks', category: 'Food' },
+  samosa: { display: 'Samosa', canonical: 'samosa', category: 'Food' },
+  juice: { display: 'Juice', canonical: 'juice', category: 'Food' },
   petrol: { display: 'Petrol', canonical: 'petrol', category: 'Travel' },
   diesel: { display: 'Diesel', canonical: 'diesel', category: 'Travel' },
   auto: { display: 'Auto', canonical: 'auto', category: 'Travel' },
@@ -262,11 +273,11 @@ const EXPENSE_CATEGORY_MAP: Array<{ re: RegExp; category: SunioV2Category }> = [
     category: 'Travel',
   },
   {
-    re: /\b(?:chocolate|chocolates|milk|doodh|dudh|bread|egg|eggs|ande|aloo|alu|potato|potatoes|tomato|tomatoes|tamatar|matar|peas|onion|onions|pyaaz|pyaz|sabzi|sabji|grocery|groceries|rice|chawal|atta|aata|sugar|cheeni|salt|namak|oil|ghee|paneer|curd|dahi|butter|fruits?|vegetables?|masala|kirana|चॉकलेट|दूध|আलू|আলু|দুধ|রুটি|পাలు|బ్రెడ్|ಹಾಲು|ಬ್ರೆಡ್)\b/iu,
+    re: /\b(?:chocolate|chocolates|chips|biscuits?|namkeen|kurkure|maggi|noodles|milk|doodh|dudh|bread|egg|eggs|ande|aloo|alu|potato|potatoes|tomato|tomatoes|tamatar|matar|peas|onion|onions|pyaaz|pyaz|sabzi|sabji|grocery|groceries|rice|chawal|atta|aata|sugar|cheeni|salt|namak|oil|ghee|paneer|curd|dahi|butter|fruits?|vegetables?|masala|kirana|चॉकलेट|दूध|আलू|আলু|দুধ|রুটি|পাలు|బ్రెడ్|ಹಾಲು|ಬ್ರೆಡ್)\b/iu,
     category: 'Groceries',
   },
   {
-    re: /\b(?:coffee|chai|tea|snacks?|biscuit|cake|pizza|burger|biryani|lunch|dinner|breakfast|nashta|samosa|momos|juice|water|ice cream|sweet|mithai|restaurant|hotel|zomato|swiggy|khana|food)\b/i,
+    re: /\b(?:coffee|chai|tea|snacks?|cake|pizza|burger|biryani|lunch|dinner|breakfast|nashta|samosa|momos|juice|water|ice cream|sweet|mithai|restaurant|hotel|zomato|swiggy|khana|food)\b/i,
     category: 'Food',
   },
   {
@@ -333,6 +344,15 @@ function titleCase(str: string): string {
   const clean = str.trim().replace(/\s+/g, ' ');
   if (!clean) return '';
   return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+function normalizeAsrCurrencyTerms(text: string): string {
+  return text
+    .replace(
+      /(?<![\p{L}\p{M}\p{N}])(?:rupiece|rupice|rupies|rupes|rupiya|rupaiya|rupaiye|rupay)(?![\p{L}\p{M}\p{N}])/giu,
+      'rupaye'
+    )
+    .replace(/(?:रुपिया|रुपया|रूपये|रूपए)/gu, 'रुपये');
 }
 
 function normalizeIndicDigits(text: string): string {
@@ -803,7 +823,7 @@ function cleanReminderTitle(raw: string): string {
       ''
     )
     .replace(
-      /(?<![\p{L}\p{M}\p{N}])(?:to|for|ko|ka|ki|ke|mein|me|pe|par|mere\s*liye|mera|meri|apne\s*liye|for\s*me|ek|a|an)(?![\p{L}\p{M}\p{N}])/giu,
+      /(?<![\p{L}\p{M}\p{N}])(?:to|for|ko|ka|ki|ke|mein|me|pe|par|mere\s*liye|mera|meri|apne\s*liye|for\s*me|ek|a|an|usko|usse|unko|unhe|isko|isse|ye|yeh|woh|wo|him|her|them|that|it|उसको|उसे|उनको|उन्हें|इसको|इसे|वह|यह)(?![\p{L}\p{M}\p{N}])/giu,
       ' '
     )
     .replace(/[.,!?;:।]+/g, ' ')
@@ -823,7 +843,7 @@ function cleanReminderTitle(raw: string): string {
 
   if (
     cleaned.length < 2 ||
-    /^(?:reminder|alarm|task|something|kuch|mere\s*liye|for\s*me)$/i.test(cleaned)
+    /^(?:reminder|alarm|task|something|kuch|mere\s*liye|for\s*me|usko|usse|unko|unhe|isko|isse|that|it)$/i.test(cleaned)
   ) {
     return '';
   }
@@ -1082,15 +1102,17 @@ function parseGroceryManagementSpan(
     (/(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|lani\s*hai|mangwana|chahiye|grocery|groceries|shopping\s*list|bazaar|sabzi\s*list|bhi\s+(?:lena|lana))\b|किराने|खरीदना|लेना\s*है|लेनी\s*है|বাজার|কিনতে\s*হবে|আনতে\s*হবে|కిరాణా|కొనాలి|ಗ್ರೋಸರಿ|ಕೊಳ್ಳಬೇಕು)/iu.test(
       lower
     ) ||
-      /\b(?:add\s+kar\s*(?:do|de|dena|diyo|karo)|daal\s*(?:do|de|dena|karo)|dal\s*(?:do|de|dena|karo)|le\s*(?:aana|ana))\b/i.test(
+      /\b(?:add\s+kar(?:\s*(?:dijiye|do|de|dena|diyo|karo))?|daal\s*(?:dijiye|do|de|dena|karo)?|dal\s*(?:dijiye|do|de|dena|karo)?|le\s*(?:aana|ana))\b/i.test(
         lower
       ) ||
       /^(?:please\s+)?(?:add|buy|need|get)\s+(?!.*\b(?:rupaye|rupees?|rs\.?|inr|usd|\$|₹|spent|paid|kharch|liya|li)\b)/i.test(
         lower
       ));
 
+  const hasExplicitExpenseContainer =
+    /\b(?:expense|expenses|kharcha|kharch)\b/i.test(lower);
   const hasMoneyOrPastPurchase =
-    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|kharch|spent|paid|liya|li|liye|diye|diya|laga|udhaar|udhar|था|थी)\b)/iu.test(
+    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupiece|rupice|rupies|rupiya|rupaiya|rupaiye|rupees?|rs\.?|inr|usd|kharch(?:a)?|kharid(?:a|i|e)?|spent|paid|liya|li|liye|tha|thi|the|diye|diya|laga|udhaar|udhar)\b|था|थी|थे|खर्चा)/iu.test(
       lower
     );
   const hasClockTime =
@@ -1098,7 +1120,9 @@ function parseGroceryManagementSpan(
       lower
     );
 
-  if (!hasGroceryVerb || hasMoneyOrPastPurchase || hasClockTime) return null;
+  if (!hasGroceryVerb || hasExplicitExpenseContainer || hasMoneyOrPastPurchase || hasClockTime) {
+    return null;
+  }
 
   let neededDate: string | null = inheritedNeededDate ?? null;
   if (/(?:\b(?:parson|day after tomorrow)\b|परसों|পরশু)/iu.test(lower)) {
@@ -1110,13 +1134,14 @@ function parseGroceryManagementSpan(
   }
 
   const body = span
-    .replace(/^(?:please\s+)?(?:add|buy|need|get)\s+/i, '')
+    .replace(/^(?:please\s+)?(?:aur\s+|and\s+)?(?:add|buy|need|get)\s+/i, '')
+    .replace(/^(?:aur|and)\s+/i, '')
     .replace(
-      /(?:\s+(?:to|in|into|on)\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)(?:\s*list)?(?:\s+(?:mein|me|pe|par))?|\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)(?:\s*list)?\s*(?:mein|me|pe|par)?)(?:\s+(?:add|daal|dal)\s*(?:kar\s*)?(?:dijiye|dena|diyo|karo|do|de))?/gi,
+      /(?:\s+(?:to|in|into|on)\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)(?:\s*list)?(?:\s+(?:mein|me|pe|par))?|\s+(?:my\s+|the\s+)?(?:grocery|groceries|shopping)(?:\s*list)?\s*(?:mein|me|pe|par)?)(?:\s+(?:add|daal|dal)\s*(?:kar\s*)?(?:dijiye|dena|diyo|karo|do|de)?)?/gi,
       ''
     )
     .replace(
-      /(?<![\p{L}\p{M}\p{N}])(?:kal|tomorrow|aaj|today|parson|bhi|add\s+kar\s*(?:dijiye|dena|diyo|karo|do|de)|daal\s*(?:dijiye|dena|diyo|karo|do|de)|dal\s*(?:dijiye|dena|diyo|karo|do|de)|le\s*(?:aana|ana)|lena\s*hai|leni\s*hai|lene\s*hain|lena|lana\s*hai|lani\s*hai|chahiye|mangwana\s*hai|mangwana|list\s*(?:mein|me|pe|par)?|कल|आज|परसों|लेना\s*है|लेनी\s*है|কাল|আজ|কিনতে\s*হবে|আনতে\s*হবে|రేపు|ఈరోజు|కొనాలి|ನಾಳೆ|ಇಂದು|ಕೊಳ್ಳಬೇಕು)(?![\p{L}\p{M}\p{N}])/giu,
+      /(?<![\p{L}\p{M}\p{N}])(?:kal|tomorrow|aaj|today|parson|bhi|add\s+kar(?:\s*(?:dijiye|dena|diyo|karo|do|de))?|daal(?:\s*(?:dijiye|dena|diyo|karo|do|de))?|dal(?:\s*(?:dijiye|dena|diyo|karo|do|de))?|le\s*(?:aana|ana)|lena\s*hai|leni\s*hai|lene\s*hain|lena|lana\s*hai|lani\s*hai|chahiye|mangwana\s*hai|mangwana|list\s*(?:mein|me|pe|par)?|कल|आज|परसों|लेना\s*है|लेनी\s*है|কাল|আজ|কিনতে\s*হবে|আনতে\s*হবে|రేపు|ఈరోజు|కొనాలి|ನಾಳೆ|ಇಂದು|ಕೊಳ್ಳಬೇಕು)(?![\p{L}\p{M}\p{N}])/giu,
       ' '
     )
     .replace(/[.,!?;।]+/g, ',')
@@ -1157,10 +1182,10 @@ function parseGroceryManagementSpan(
 }
 
 const EXPENSE_NOISE_RE =
-  /(?<![\p{L}\p{M}\p{N}])(?:aaj|today|yesterday|kal|spent|spend|paid|pay|bought|purchased|actually|sorry|i\s+mean|wait|nahi|nai|na|not|instead|matlab|liya|li|liye|hue|hua|hui|tha|thi|the|kiya|kiye|laga|lag|gaye|gaya|diye|diya|woh|wo|ye|yeh|isko|isse|usko|usse|wala|wali|wale|last|pichhla|pichla|par|pe|mein|me|on|for|of|the|a|an|i|my|maine|main|mujhe|ne|bhi|rupaye|rupay|rupees?|rs\.?|inr|dollars?|usd|kharch(?:a|e)?|kharid[ai]|ka|ki|ke|ko|आज|रुपये|रुपए|खर्च|खरीदा|खरीदी|हुए|पर|लिया|ली|लिए|था|थी|किया|किए|मैंने|का|की|नहीं|के|আজ|টাকা|খরচ|হয়েছে|জন্য|কিনেছি|আসলে|না|ఈరోజు|రూపాయలు|ఖర్చు|అయింది|అయ్యాయి|కొన్నాను|నేను|నిజానికి|కాదు|ఇಂದು|ಇಂದು|ರೂಪಾಯಿ|ಖರ್ಚಾಯಿತು|ಖರ್ಚು|ಕೊಂಡೆ|ನಾನು|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)(?![\p{L}\p{M}\p{N}])/giu;
+  /(?<![\p{L}\p{M}\p{N}])(?:aaj|today|yesterday|kal|spent|spend|paid|pay|bought|purchased|actually|sorry|i\s+mean|wait|nahi|nai|na|not|instead|matlab|liya|li|liye|hue|hua|hui|tha|thi|the|kiya|kiye|laga|lag|gaye|gaya|diye|diya|vah|woh|wo|ye|yeh|isko|isse|usko|usse|wala|wali|wale|last|pichhla|pichla|par|pe|mein|me|on|for|of|in|into|to|the|a|an|i|my|maine|main|mujhe|ne|bhi|rupaye|rupay|rupiece|rupice|rupies|rupes|rupiya|rupaiya|rupaiye|rupees?|rs\.?|inr|dollars?|usd|expense|expenses|kharch(?:a|e)?|kharid(?:a|i|e)?|add|save|log|record|kar|karo|de|do|dena|dijiye|diyo|bhai|please|plz|total|amount|bill|sab|milake|milakar|kul|aur|and|ka|ki|ke|ko|आज|रुपये|रुपए|रुपया|रुपिया|खर्च|खर्चा|खरीदा|खरीदी|खरीदे|हुए|पर|लिया|ली|लिए|था|थी|थे|किया|किए|मैंने|का|की|नहीं|के|আজ|টাকা|খরচ|হয়েছে|জন্য|কিনেছি|আসলে|না|ఈరోజు|రూపాయలు|ఖర్చు|అయింది|అయ్యాయి|కొన్నాను|నేను|నిజానికి|కాదు|ఇಂದು|ಇಂದು|ರೂಪಾಯಿ|ಖರ್ಚಾಯಿತು|ಖರ್ಚು|ಕೊಂಡೆ|ನಾನು|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)(?![\p{L}\p{M}\p{N}])/giu;
 
 function cleanExpenseItemLabel(rawClause: string): string | null {
-  const stripped = replaceNumberWords(rawClause)
+  const stripped = normalizeAsrCurrencyTerms(replaceNumberWords(rawClause))
     .replace(/(?:₹|rs\.?|inr|usd|\$)\s*\d+(?:\.\d+)?/gi, '')
     .replace(/(?<![\p{L}\p{M}\p{N}])\d+(?:\.\d+)?(?![\p{L}\p{M}\p{N}])/gu, '')
     .replace(EXPENSE_NOISE_RE, ' ')
@@ -1171,7 +1196,7 @@ function cleanExpenseItemLabel(rawClause: string): string | null {
     .replace(/([\u0C00-\u0C7F]{2,})కు$/u, '$1');
 
   if (!stripped || stripped.length < 2) return null;
-  if (/^(?:expense|money|amount|total|spending|spent|paid|kharch|kharcha|i\s+spent)$/i.test(stripped)) {
+  if (/^(?:expense|expenses|money|amount|total|spending|spent|paid|kharch|kharcha|i\s+spent)$/i.test(stripped)) {
     return null;
   }
   return stripped;
@@ -1185,7 +1210,7 @@ function parseSingleExpenseSubClause(params: {
   kb: RetrievedKnowledgeContext;
 }): SunioV2Action | null {
   const { clause, inheritedExpenseVerb, defaultCurrency, kb } = params;
-  const norm = replaceNumberWords(clause).trim();
+  const norm = normalizeAsrCurrencyTerms(replaceNumberWords(clause)).trim();
   const lower = norm.toLowerCase();
 
   if (
@@ -1199,7 +1224,7 @@ function parseSingleExpenseSubClause(params: {
   // Guard against indefinite Hindi article "ek <noun>" / planning phrases ("kal ek random cheez ka check karna hai")
   if (
     /\b(?:karna\s*hai|karni\s*hai|padega|shayad|check\s*karna)\b/i.test(lower) &&
-    !/(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|bought|purchased|kharch|liya|li|liye)\b)/i.test(
+    !/(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|bought|purchased|kharch|kharid(?:a|i|e)?|liya|li|liye|expense)\b)/i.test(
       lower
     )
   ) {
@@ -1242,7 +1267,7 @@ function parseSingleExpenseSubClause(params: {
   if (nums.length === 0) {
     // Bought/spent with item but missing amount: e.g., "Aloo kharida"
     const hasExplicitPurchaseVerb =
-      /(?:\b(?:spent|spend|paid|bought|purchased|kharch|kharida|kharidi|liya|li|liye)\b|खर्च|खरीदा|खरीदी|कিনেছি|కొన్నాను|ಕೊಂಡೆ)/iu.test(
+      /(?:\b(?:spent|spend|paid|bought|purchased|kharch|kharid(?:a|i|e)?|liya|li|liye)\b|खर्च|खरीदा|खरीदी|खरीदे|कিনেছি|కొన్నాను|ಕೊಂಡೆ)/iu.test(
         lower
       );
     const maybeItem = cleanExpenseItemLabel(clause);
@@ -1269,7 +1294,7 @@ function parseSingleExpenseSubClause(params: {
 
   const hasCurrencyOrVerb =
     inheritedExpenseVerb ||
-    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|pay|bought|purchased|kharch(?:a|e)?|kharid[ai]|liya|li|liye|laga(?:\s*(?:diye|diya|gaye|gaya))?|lag\s*gaye|tha|thi)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b|खर्च|खरीद[ाी]?|रुपये|रुपए|लिया|ली|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+    /(?:₹|\$|€|£|\b(?:rupaye|rupay|rupees?|rs\.?|inr|usd|spent|spend|paid|pay|bought|purchased|expense|expenses|kharch(?:a|e)?|kharid(?:a|i|e)?|liya|li|liye|laga(?:\s*(?:diye|diya|gaye|gaya))?|lag\s*gaye|tha|thi|the)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b|खर्च|खर्चा|खरीद[ाीे]?|रुपये|रुपए|लिया|ली|लिए|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
       lower
     );
 
@@ -1331,9 +1356,11 @@ function parseInlineCorrectionSpan(params: {
   defaultCurrency: string;
   kb: RetrievedKnowledgeContext;
   recentActions?: RecentConversationActionHint[];
+  pendingClarification?: PendingClarificationHint | null;
 }): SunioV2Action[] | null {
-  const { span, defaultCurrency, kb, recentActions } = params;
+  const { span, defaultCurrency, kb, recentActions, pendingClarification } = params;
   const norm = replaceNumberWords(span);
+  const currency = kb.inferredCurrency || defaultCurrency;
   const hasCorrectionCue =
     kb.hasCorrectionCue ||
     /(?:\b(?:actually|sorry|i\s*mean|wait|nahi|nai|na|not|instead|matlab)\b|नहीं|আসলে|না|నిజానికి|కాదు|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)/iu.test(
@@ -1357,14 +1384,41 @@ function parseInlineCorrectionSpan(params: {
     ...norm.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
   ].map((m) => Number(m[1]));
 
+  const hasExplicitLoanCue =
+    /(?:\b(?:lent|loaned|loan|udhaar|udhar|karza)\b|उधार|कर्ज|উধার|ধার|అప్పు|ಸಾಲ)/iu.test(norm);
+  const hasTransferVerb =
+    /(?:\b(?:diye|diya|given|gave)\b|दिए|दिया|দিয়েছি|ఇచ్చాను|ಕೊಟ್ಟೆ)/iu.test(norm);
+
   // Cross-turn correction or incremental add: 1 number in current turn ("Nahi 35 ka tha", "Aur 20 rupaye add kar")
-  if (nums.length === 1 && recentActions && recentActions.length > 0) {
+  if (nums.length === 1 && (recentActions?.length || pendingClarification)) {
     const newAmt = nums[0];
     if (Number.isFinite(newAmt) && newAmt > 0) {
+      if (
+        pendingClarification &&
+        !pendingClarification.person &&
+        typeof pendingClarification.amountPaise === 'number' &&
+        pendingClarification.amountPaise > 0 &&
+        (!recentActions || recentActions.length === 0 || hasTransferVerb || hasExplicitLoanCue)
+      ) {
+        return [
+          {
+            intent: 'unknown_or_clarify',
+            entities: {
+              amount_paise: Math.round(newAmt * 100),
+              currency: pendingClarification.currency || currency,
+            },
+            source_span: span.trim(),
+            confidence: 0.94,
+            needs_clarification: true,
+            clarification_question: `Who did you lend ${pendingClarification.currency || currency} ${newAmt} to?`,
+          },
+        ];
+      }
+
       const cleanedItem = cleanExpenseItemLabel(span);
       const targetCanon = cleanedItem ? canonicalizeItem(cleanedItem) : null;
       const matchingRecent = targetCanon
-        ? recentActions.find(
+        ? recentActions?.find(
             (a) =>
               (a.section === 'expenses' || a.section === 'money_lent') &&
               (a.label.toLowerCase() === targetCanon.display.toLowerCase() ||
@@ -1373,7 +1427,10 @@ function parseInlineCorrectionSpan(params: {
         : undefined;
       const targetRecent =
         matchingRecent ||
-        recentActions.find((a) => a.section === 'expenses' || a.section === 'money_lent');
+        (hasExplicitLoanCue || hasTransferVerb
+          ? recentActions?.find((a) => a.section === 'money_lent')
+          : undefined) ||
+        recentActions?.find((a) => a.section === 'expenses' || a.section === 'money_lent');
 
       if (targetRecent?.section === 'expenses') {
         const display =
@@ -1392,7 +1449,7 @@ function parseInlineCorrectionSpan(params: {
               item_name: display,
               canonical_item: display.toLowerCase(),
               amount_paise: resolvedPaise,
-              currency: kb.inferredCurrency || defaultCurrency,
+              currency,
               category: cat,
               target_record_id: String(targetRecent.id),
             },
@@ -1415,7 +1472,7 @@ function parseInlineCorrectionSpan(params: {
             entities: {
               person: targetRecent.label,
               amount_paise: resolvedPaise,
-              currency: kb.inferredCurrency || defaultCurrency,
+              currency,
               target_record_id: String(targetRecent.id),
             },
             source_span: span.trim(),
@@ -1437,6 +1494,11 @@ function parseInlineCorrectionSpan(params: {
     /(?:\b(?:actually|sorry|i\s*mean)\b).*?(\d+(?:\.\d+)?)\s+\bnot\b\s+(\d+(?:\.\d+)?)/i
   );
 
+  const oldAmount = revMatch
+    ? Number(revMatch[2])
+    : fwdMatch
+    ? Number(fwdMatch[1])
+    : nums[0];
   const finalAmount = revMatch
     ? Number(revMatch[1])
     : fwdMatch
@@ -1445,20 +1507,59 @@ function parseInlineCorrectionSpan(params: {
 
   if (!Number.isFinite(finalAmount) || finalAmount <= 0) return null;
 
-  // Lending correction
-  if (/\b(?:lent|loaned|udhaar|udhar|karza)\b|उधार|ধার|అప్పు|ಸಾಲ/iu.test(norm)) {
+  const strippedItem = cleanExpenseItemLabel(span);
+  const nonExpenseTransferOnly =
+    (hasExplicitLoanCue || hasTransferVerb) && !strippedItem;
+
+  // Lending / transfer correction ("Rajeyo ko 500 udhaar diye, actually 800 diye", "500 diye, actually 800 diye.")
+  if (nonExpenseTransferOnly) {
     const personMatch =
       span.match(/\b(?:lent|loaned|to)\s+([A-Za-z\u0900-\u0D7F]+)\b/i) ||
       span.match(/^([A-Za-z\u0900-\u0D7F]+)\s+(?:ko|को|কে|కు|ಗೆ)\b/i);
-    const person = personMatch?.[1] ? titleCase(personMatch[1]) : null;
+    const rawPerson = personMatch?.[1]?.trim();
+    const invalidPerson =
+      !rawPerson ||
+      /^(?:i|me|my|maine|main|aaj|today|rupaye|rupees?|rs|inr|usd|actually|sorry|nahi|nai)$/i.test(
+        rawPerson
+      );
+    const person = !invalidPerson && rawPerson ? titleCase(rawPerson) : null;
+
     if (person) {
+      const existingLent = recentActions?.find(
+        (a) => a.section === 'money_lent' && a.label.toLowerCase() === person.toLowerCase()
+      );
       return [
         {
           intent: 'lend_money',
           entities: {
             person,
             amount_paise: Math.round(finalAmount * 100),
-            currency: kb.inferredCurrency || defaultCurrency,
+            currency,
+            ...(existingLent ? { target_record_id: String(existingLent.id) } : {}),
+          },
+          source_span: span.trim(),
+          confidence: 0.95,
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      ];
+    }
+
+    const oldPaise = Math.round(oldAmount * 100);
+    const matchingRecentLent =
+      recentActions?.find(
+        (a) => a.section === 'money_lent' && a.amountPaise === oldPaise
+      ) || recentActions?.find((a) => a.section === 'money_lent');
+
+    if (matchingRecentLent) {
+      return [
+        {
+          intent: 'lend_money',
+          entities: {
+            person: matchingRecentLent.label,
+            amount_paise: Math.round(finalAmount * 100),
+            currency,
+            target_record_id: String(matchingRecentLent.id),
           },
           source_span: span.trim(),
           confidence: 0.94,
@@ -1467,9 +1568,91 @@ function parseInlineCorrectionSpan(params: {
         },
       ];
     }
+
+    return [
+      {
+        intent: 'unknown_or_clarify',
+        entities: {
+          amount_paise: Math.round(finalAmount * 100),
+          currency,
+        },
+        source_span: span.trim(),
+        confidence: 0.93,
+        needs_clarification: true,
+        clarification_question: `Who did you lend ${currency} ${finalAmount} to?`,
+      },
+    ];
   }
 
-  const strippedItem = cleanExpenseItemLabel(span);
+  // Two-number follow-up correction without an item name ("Actually 500 nahi, 800 the.")
+  if (!strippedItem) {
+    const oldPaise = Math.round(oldAmount * 100);
+    const matchingRecent =
+      recentActions?.find(
+        (a) =>
+          (a.section === 'expenses' || a.section === 'money_lent') &&
+          a.amountPaise === oldPaise
+      ) || recentActions?.find((a) => a.section === 'expenses' || a.section === 'money_lent');
+
+    if (matchingRecent?.section === 'money_lent') {
+      return [
+        {
+          intent: 'lend_money',
+          entities: {
+            person: matchingRecent.label,
+            amount_paise: Math.round(finalAmount * 100),
+            currency,
+            target_record_id: String(matchingRecent.id),
+          },
+          source_span: span.trim(),
+          confidence: 0.94,
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      ];
+    }
+
+    if (matchingRecent?.section === 'expenses') {
+      return [
+        {
+          intent: 'update_expense',
+          entities: {
+            item_name: matchingRecent.label,
+            canonical_item: matchingRecent.label.toLowerCase(),
+            amount_paise: Math.round(finalAmount * 100),
+            currency,
+            category: inferExpenseCategoryV2(matchingRecent.label, kb.inferredCategory),
+            target_record_id: String(matchingRecent.id),
+          },
+          source_span: span.trim(),
+          confidence: 0.94,
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      ];
+    }
+
+    if (
+      pendingClarification &&
+      !pendingClarification.person &&
+      typeof pendingClarification.amountPaise === 'number'
+    ) {
+      return [
+        {
+          intent: 'unknown_or_clarify',
+          entities: {
+            amount_paise: Math.round(finalAmount * 100),
+            currency: pendingClarification.currency || currency,
+          },
+          source_span: span.trim(),
+          confidence: 0.93,
+          needs_clarification: true,
+          clarification_question: `Who did you lend ${pendingClarification.currency || currency} ${finalAmount} to?`,
+        },
+      ];
+    }
+  }
+
   const canon = strippedItem ? canonicalizeItem(strippedItem) : null;
   const cat = inferExpenseCategoryV2(canon?.display || null, kb.inferredCategory);
 
@@ -1480,7 +1663,7 @@ function parseInlineCorrectionSpan(params: {
         item_name: canon ? canon.display : null,
         canonical_item: canon ? canon.canonical : null,
         amount_paise: Math.round(finalAmount * 100),
-        currency: kb.inferredCurrency || defaultCurrency,
+        currency,
         category: cat,
       },
       source_span: span.trim(),
@@ -1549,7 +1732,8 @@ function parseLendingOrAmbiguousSpan(
       : null;
 
   if (!validPerson) {
-    if (hasExplicitLoanCue) {
+    const cleanedNonPersonItem = cleanExpenseItemLabel(span);
+    if (hasExplicitLoanCue || (hasTransferVerb && !cleanedNonPersonItem)) {
       const currency = kb.inferredCurrency || defaultCurrency;
       if (nums.length === 1) {
         const amount = Number(nums[0][1]);
@@ -1567,7 +1751,7 @@ function parseLendingOrAmbiguousSpan(
           };
         }
       }
-      if (nums.length === 0) {
+      if (nums.length === 0 && hasExplicitLoanCue) {
         return {
           intent: 'unknown_or_clarify',
           entities: {
@@ -1617,7 +1801,9 @@ function parseLendingOrAmbiguousSpan(
 function parseReminderSpan(
   span: string,
   timezoneOffsetMinutes: number,
-  nowMs: number
+  nowMs: number,
+  recentActions?: RecentConversationActionHint[],
+  pendingClarification?: PendingClarificationHint | null
 ): SunioV2Action | null {
   const details = parseSmartReminderDetails(span, timezoneOffsetMinutes, nowMs);
   if (!details) return null;
@@ -1639,7 +1825,29 @@ function parseReminderSpan(
     return null;
   }
 
-  const title = cleanReminderTitle(span);
+  let title = cleanReminderTitle(span);
+  if (!title) {
+    const hasPersonPronoun = /\b(?:usko|usse|unko|unhe|him|her|them)\b/iu.test(span);
+    const hasThingPronoun = /\b(?:isko|isse|ye|yeh|woh|wo|that|it)\b/iu.test(span);
+    if (hasPersonPronoun || hasThingPronoun) {
+      const lentTarget = recentActions?.find((a) => a.section === 'money_lent');
+      if (hasPersonPronoun && lentTarget?.label) {
+        title = `Follow up with ${lentTarget.label}`;
+      } else if (hasPersonPronoun && pendingClarification?.person) {
+        title = `Follow up with ${pendingClarification.person}`;
+      } else if (recentActions && recentActions.length > 0) {
+        const primary = recentActions[0];
+        if (primary.section === 'money_lent') {
+          title = `Follow up with ${primary.label}`;
+        } else if (primary.section === 'reminders') {
+          title = primary.label;
+        } else {
+          title = `Follow up: ${primary.label}`;
+        }
+      }
+    }
+  }
+
   if (!title) {
     const localMs = Date.parse(details.dueIso) - timezoneOffsetMinutes * 60 * 1000;
     const dt = new Date(localMs);
@@ -1753,7 +1961,7 @@ function splitMajorSemanticSpans(rawText: string): string[] {
       }
 
       const leftHasExpenseVerb =
-        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|laga(?:\s*(?:diye|diya|gaye|gaya))?|tha|thi)\b|लिया|ली|खर्च|खरीदा|কিনেছি|ఖర్చు|కొన్నాను|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+        /(?:\b(?:liya|li|liye|kharid(?:a|i|e)?|kharch(?:a)?|spent|spend|paid|bought|purchased|laga(?:\s*(?:diye|diya|gaye|gaya))?|tha|thi|the)\b|लिया|ली|लिए|खर्च|खरीदा|खरीदे|কিনেছি|ఖర్చు|కొన్నాను|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
           current
         );
       const leftHasReminderCue =
@@ -1761,7 +1969,7 @@ function splitMajorSemanticSpans(rawText: string): string[] {
           current
         );
       const leftHasGroceryCue =
-        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|add\s+kar\s*(?:do|de|dena|diyo)|daal\s*(?:do|de|dena)|dal\s*(?:do|de|dena)|le\s*aana|bhi\s+(?:lena|lana)|list\s+se\s+hata|list\s+se\s+tick)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
+        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|add\s+kar(?:\s*(?:dijiye|do|de|dena|diyo|karo))?|daal\s*(?:do|de|dena)|dal\s*(?:do|de|dena)|le\s*aana|bhi\s+(?:lena|lana)|list\s+se\s+hata|list\s+se\s+tick)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
           current
         );
       const leftHasLentCue =
@@ -1771,11 +1979,31 @@ function splitMajorSemanticSpans(rawText: string): string[] {
       const leftComplete =
         leftHasExpenseVerb || leftHasReminderCue || leftHasGroceryCue || leftHasLentCue;
 
+      const rightNormAsr = normalizeAsrCurrencyTerms(replaceNumberWords(nextPart));
+
       const rightIsBareListDirective =
         /^(?:(?:grocery|shopping)\s+list\s+(?:se|mein|me)|list\s+(?:se|mein|me))\s+(?:tick|complete|cut|done|hata|hatao|remove|delete|add|daal|dal)/iu.test(
           nextPart
         );
       if (rightIsBareListDirective) {
+        current = `${current}${sep}${nextPart}`;
+        continue;
+      }
+
+      const rightIsBareExpenseDirective =
+        /^(?:(?:vah|woh|wo|ye|yeh|isko|isse|in\s+sab|sab)\s+)?(?:(?:in|into|to)\s+)?(?:my\s+|the\s+)?(?:expense|expenses|kharcha|kharch)\s*(?:list|tracker|mein|me|pe|par)?\s*(?:add|save|daal|dal|log|record)?\s*(?:kar(?:o|\s*(?:de|do|dena|dijiye|diyo))?)?$/iu.test(
+          nextPart.trim()
+        );
+      if (rightIsBareExpenseDirective) {
+        current = `${current}${sep}${nextPart}`;
+        continue;
+      }
+
+      const rightIsCombinedTotalClause =
+        /^(?:total|in\s+total|sab\s+mila(?:ke|kar)|kul)\s+(?:rs\.?|inr|₹|\$)?\s*\d+(?:\.\d+)?(?:\s*(?:rupaye|rupees?|rs\.?|inr))?$/iu.test(
+          rightNormAsr.trim()
+        );
+      if (rightIsCombinedTotalClause) {
         current = `${current}${sep}${nextPart}`;
         continue;
       }
@@ -1796,10 +2024,11 @@ function splitMajorSemanticSpans(rawText: string): string[] {
         (/\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|baje|बजे)|(?:minute|min|hour|hr|ghante)\s*baad|after\s+\d+)\b/iu.test(
           nextPart
         ) &&
-          !/(?:\b(?:rupaye|rupees?|rs\.?|inr|kharch|spent|liya|li)\b|₹)/i.test(nextPart));
+          !/(?:\b(?:rupaye|rupees?|rs\.?|inr|kharch|spent|liya|li)\b|₹)/i.test(rightNormAsr));
 
       const rightHasGroceryCue =
-        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|add\s+kar\s*(?:do|de|dena|diyo)|daal\s*(?:do|de|dena)|dal\s*(?:do|de|dena)|le\s*aana|bhi\s+(?:lena|lana)|list\s+se\s+hata|list\s+se\s+tick|grocery\s+list)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
+        !/\b(?:expense|expenses|kharcha|kharch)\b/i.test(rightNormAsr) &&
+        /(?:\b(?:lena\s*hai|leni\s*hai|lene\s*hain|lana\s*hai|chahiye|mangwana|add\s+kar(?:\s*(?:dijiye|do|de|dena|diyo|karo))?|daal\s*(?:do|de|dena)|dal\s*(?:do|de|dena)|le\s*aana|bhi\s+(?:lena|lana)|list\s+se\s+hata|list\s+se\s+tick|grocery\s+list)\b|लेना\s*है|কিনতে\s*হবে|కొనాలి|ಕೊಳ್ಳಬೇಕು)/iu.test(
           nextPart
         );
       const rightHasLentCue =
@@ -1807,8 +2036,8 @@ function splitMajorSemanticSpans(rawText: string): string[] {
           nextPart
         ) && !/\b(?:laga\s*diye|kharch)\b/i.test(nextPart);
       const rightHasExpenseCue =
-        /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|laga(?:\s*(?:diye|diya|gaye|gaya))?|rupaye|rupees?|rs\.?|inr)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b|₹|\$)/iu.test(
-          nextPart
+        /(?:\b(?:liya|li|liye|kharid(?:a|i|e)?|kharch(?:a)?|spent|spend|paid|bought|purchased|laga(?:\s*(?:diye|diya|gaye|gaya))?|rupaye|rupees?|rs\.?|inr)\b|\d+(?:\.\d+)?\s*(?:ka|ki|ke)\b|₹|\$)/iu.test(
+          rightNormAsr
         );
 
       const shouldSplit =
@@ -1831,35 +2060,148 @@ function splitMajorSemanticSpans(rawText: string): string[] {
   return majorSpans;
 }
 
+function splitRunOnExpenseClauseByAmounts(rawClause: string): string[] {
+  const norm = normalizeAsrCurrencyTerms(replaceNumberWords(rawClause))
+    .replace(/\s+/g, ' ')
+    .trim();
+  const amtRe =
+    /(?:(?:₹|rs\.?|inr|usd|\$)\s*)?(?<![\p{L}\p{M}\p{N}])\d+(?:\.\d+)?(?![\p{L}\p{M}\p{N}])(?:\s*(?:rupaye|rupees?|rs\.?|inr|dollars?|usd))?(?:\s*(?:ka|ki|ke|ko|mein|me|for|only))?/giu;
+  const matches = [...norm.matchAll(amtRe)].map((m) => ({
+    start: m.index ?? 0,
+    end: (m.index ?? 0) + m[0].length,
+    text: m[0],
+  }));
+
+  if (matches.length < 2) return [norm];
+
+  const splits: string[] = [];
+  let segStart = 0;
+  const verbBoundaryRe =
+    /\b(?:liya\s+tha|li\s+thi|liye\s+the|kharida\s+tha|kharidi\s+thi|kharide\s+the|liya|li|liye|kharida|kharidi|kharide|kharch(?:a)?\s*(?:kiya|hue|hua)?|spent|paid|bought|purchased)\b/i;
+
+  for (let i = 0; i < matches.length - 1; i++) {
+    const curr = matches[i];
+    const next = matches[i + 1];
+    const beforeCurr = norm.slice(segStart, curr.start).trim();
+    const gap = norm.slice(curr.end, next.start);
+    const hasItemBefore = Boolean(cleanExpenseItemLabel(beforeCurr));
+
+    const gapVerbMatch = gap.match(verbBoundaryRe);
+    if (gapVerbMatch && typeof gapVerbMatch.index === 'number') {
+      const verbEndInGap = gapVerbMatch.index + gapVerbMatch[0].length;
+      const cutAt = curr.end + verbEndInGap;
+      const piece = norm.slice(segStart, cutAt).trim();
+      if (piece) splits.push(piece);
+      segStart = cutAt;
+    } else if (hasItemBefore) {
+      const piece = norm.slice(segStart, curr.end).trim();
+      if (piece) splits.push(piece);
+      segStart = curr.end;
+    }
+  }
+
+  const tail = norm.slice(segStart).trim();
+  if (tail) splits.push(tail);
+  return splits.length > 0 ? splits : [norm];
+}
+
 function parseExpenseGroupSpan(params: {
   span: string;
   kb: RetrievedKnowledgeContext;
   defaultCurrency: string;
   todayYmd: string;
   recentActions?: RecentConversationActionHint[];
+  pendingClarification?: PendingClarificationHint | null;
 }): SunioV2Action[] | null {
-  const { span, kb, defaultCurrency, todayYmd, recentActions } = params;
+  const { span, kb, defaultCurrency, todayYmd, recentActions, pendingClarification } = params;
 
   const correctionActions = parseInlineCorrectionSpan({
     span,
     defaultCurrency,
     kb,
     recentActions,
+    pendingClarification,
   });
   if (correctionActions) return correctionActions;
 
-  const subClauses = span
+  const normSpan = normalizeAsrCurrencyTerms(replaceNumberWords(span)).trim();
+  const groupIsYesterday = /(?:\b(?:yesterday)\b|बीता\s*कल)/i.test(normSpan);
+  const inheritedDateYmd = groupIsYesterday ? shiftLocalYmd(todayYmd, -1) : todayYmd;
+
+  // Strip explicit trailing/standalone expense container directive ("vah expense mein add kar de", "kharcha add kar", "expense save kar")
+  const EXPENSE_DIRECTIVE_RE =
+    /(?:\s*,?\s*(?:\b(?:vah|woh|wo|ye|yeh|isko|isse|in\s+sab|sab)\s+)?(?:(?:in|into|to)\s+)?(?:my\s+|the\s+)?(?:expense|expenses|kharcha|kharch)\s*(?:list|tracker|mein|me|pe|par)?\s*(?:add|save|daal|dal|log|record)\s*(?:kar(?:o|\s*(?:de|do|dena|dijiye|diyo))?)?\.?)+$/iu;
+  const hasExplicitExpenseDirective =
+    /\b(?:expense|expenses|kharcha)\s*(?:mein|me|pe|par)?\s*(?:add|save|daal|dal|log|record)\b|\b(?:expense|expenses|kharcha)\s+(?:add|save|record)\b/i.test(
+      normSpan
+    );
+  const cleanedGroupSpan = normSpan.replace(EXPENSE_DIRECTIVE_RE, '').trim() || normSpan;
+
+  // Combined-total expense ("Maine milk aur chips kharide, total 120 rupaye.")
+  const combinedTotalMatch = cleanedGroupSpan.match(
+    /^(.+?)[,\s]+(?:total|in\s+total|sab\s+mila(?:ke|kar)|kul)\s+(?:rs\.?|inr|₹|\$)?\s*(\d+(?:\.\d+)?)\s*(?:rupaye|rupees?|rs\.?|inr|dollars?|usd)?\.?$/iu
+  );
+  if (combinedTotalMatch) {
+    const leftItemsRaw = combinedTotalMatch[1].trim();
+    const totalAmount = Number(combinedTotalMatch[2]);
+    const leftHasDigits = /\d/.test(leftItemsRaw);
+    if (!leftHasDigits && Number.isFinite(totalAmount) && totalAmount > 0) {
+      const itemLabels = leftItemsRaw
+        .split(/(?:\s*,\s*|\s+\baur\b\s+|\s+\band\b\s+|\s*&\s*)/iu)
+        .map((part) => cleanExpenseItemLabel(part))
+        .filter((x): x is string => Boolean(x))
+        .map((x) => canonicalizeItem(x));
+      if (itemLabels.length > 0) {
+        const display = itemLabels.map((c) => c.display).join(' & ');
+        const canonical = itemLabels.map((c) => c.canonical).join(' & ');
+        const category = inferExpenseCategoryV2(itemLabels[0].display, kb.inferredCategory);
+        return [
+          {
+            intent: 'record_expense',
+            entities: {
+              item_name: display,
+              canonical_item: canonical,
+              amount_paise: Math.round(totalAmount * 100),
+              currency: kb.inferredCurrency || defaultCurrency,
+              category,
+            },
+            source_span: span.trim(),
+            confidence: 0.95,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ];
+      }
+    }
+  }
+
+  const commaClauses = cleanedGroupSpan
     .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
     .split(/(?:\s*,\s*(?:aur|and|और|এবং|আর|మరియు|ಮತ್ತು)?\s*|\s+\b(?:aur|and)\b\s+|\s+(?:और|এবং|আর|మరియు|ಮತ್ತು)\s+)/iu)
     .map((c) => c.replace(/__DEC__/g, '.').trim())
     .filter(Boolean);
 
+  const subClauses: string[] = [];
+  for (const cc of commaClauses) {
+    const isUnitPrice =
+      /\b\d+(?:\.\d+)?\s*(?:kg|g|l|ltr|litres?|pcs?|pieces?|packets?|packs?|dozens?|cups?)\s+[a-z\u0900-\u0D7F ]{2,24}\s+(?:at|@|for)?\s*(?:₹|rs\.?|inr|\$)?\s*\d+(?:\.\d+)?\s*(?:per\s+\w+|each|apiece)\b/i.test(
+        cc
+      );
+    const numCount = [
+      ...cc.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu),
+    ].length;
+    if (!isUnitPrice && numCount >= 2) {
+      subClauses.push(...splitRunOnExpenseClauseByAmounts(cc));
+    } else {
+      subClauses.push(cc);
+    }
+  }
+
   const wholeHasExpenseVerb =
-    /(?:\b(?:liya|li|liye|kharid[ai]|kharch|spent|spend|paid|bought|purchased|tha|thi|rupaye|rupees?|rs\.?|inr)\b|₹|\$|लिया|ली|खर्च|खरीदा|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
-      span
+    hasExplicitExpenseDirective ||
+    /(?:\b(?:liya|li|liye|kharid(?:a|i|e)?|kharch(?:a)?|spent|spend|paid|bought|purchased|tha|thi|the|rupaye|rupees?|rs\.?|inr)\b|₹|\$|लिया|ली|लिए|खर्च|खर्चा|खरीदा|खरीदे|টাকা|খরচ|কিনেছি|రూపాయలు|ఖర్చు|కొన్నాను|ರೂಪಾಯಿ|ಖರ್ಚು|ಕೊಂಡೆ)/iu.test(
+      normSpan
     );
-  const groupIsYesterday = /(?:\b(?:yesterday)\b|बीता\s*कल)/i.test(span);
-  const inheritedDateYmd = groupIsYesterday ? shiftLocalYmd(todayYmd, -1) : todayYmd;
 
   const actions: SunioV2Action[] = [];
   for (const sub of subClauses) {
@@ -1984,6 +2326,16 @@ export function convertV2ActionsToOperations(params: {
         } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawNeed)) {
           neededDate = rawNeed;
         }
+      }
+      if (e.target_record_id) {
+        ops.push({
+          type: 'grocery_update',
+          targetId: Number(e.target_record_id),
+          item,
+          ...(qtyDisplay ? { quantity: qtyDisplay } : {}),
+          ...(neededDate ? { needed_date: neededDate } : {}),
+        });
+        continue;
       }
       ops.push({
         type: 'grocery_add',
@@ -2227,7 +2579,7 @@ function parseContextualEditOrDeleteSpan(params: {
     };
   }
 
-  // Day/weekday reschedule for recent reminder (e.g. "Actually kal nahi, Sunday ko.")
+  // Day/weekday reschedule for recent reminder or grocery item (e.g. "Actually kal nahi, Sunday ko.")
   const hasDayPivot =
     /\b(?:actually|nahi|nai|na|instead|not)\b/i.test(lower);
   const namedWeekdayMatch = hasDayPivot
@@ -2242,8 +2594,10 @@ function parseContextualEditOrDeleteSpan(params: {
     : null;
   const dayToken = (namedWeekdayMatch?.[1] || postNegationDayMatch?.[1] || '').toLowerCase();
   if (dayToken) {
-    const remTarget = recentActions.find((a) => a.section === 'reminders');
-    if (remTarget) {
+    const schedulableTarget = recentActions.find(
+      (a) => a.section === 'reminders' || a.section === 'grocery'
+    );
+    if (schedulableTarget) {
       const weekdayMap: Record<string, number> = {
         sunday: 0,
         ravivar: 0,
@@ -2274,25 +2628,47 @@ function parseContextualEditOrDeleteSpan(params: {
         if (diff === 0) diff = 7;
         targetYmd = shiftLocalYmd(todayYmd, diff);
       }
-      let hourStr = '09';
-      let minStr = '00';
-      if (remTarget.dueAt && !Number.isNaN(Date.parse(remTarget.dueAt))) {
-        const prevLocal = new Date(Date.parse(remTarget.dueAt) - timezoneOffsetMinutes * 60 * 1000);
-        hourStr = String(prevLocal.getUTCHours()).padStart(2, '0');
-        minStr = String(prevLocal.getUTCMinutes()).padStart(2, '0');
+
+      if (schedulableTarget.section === 'reminders') {
+        let hourStr = '09';
+        let minStr = '00';
+        if (schedulableTarget.dueAt && !Number.isNaN(Date.parse(schedulableTarget.dueAt))) {
+          const prevLocal = new Date(
+            Date.parse(schedulableTarget.dueAt) - timezoneOffsetMinutes * 60 * 1000
+          );
+          hourStr = String(prevLocal.getUTCHours()).padStart(2, '0');
+          minStr = String(prevLocal.getUTCMinutes()).padStart(2, '0');
+        }
+        return {
+          intent: 'create_reminder',
+          entities: {
+            title: schedulableTarget.label,
+            due_at_local: `${targetYmd} ${hourStr}:${minStr}`,
+            target_record_id: String(schedulableTarget.id),
+          },
+          source_span: span.trim(),
+          confidence: 0.92,
+          needs_clarification: false,
+          clarification_question: null,
+        };
       }
-      return {
-        intent: 'create_reminder',
-        entities: {
-          title: remTarget.label,
-          due_at_local: `${targetYmd} ${hourStr}:${minStr}`,
-          target_record_id: String(remTarget.id),
-        },
-        source_span: span.trim(),
-        confidence: 0.92,
-        needs_clarification: false,
-        clarification_question: null,
-      };
+
+      if (schedulableTarget.section === 'grocery') {
+        return {
+          intent: 'add_grocery_item',
+          entities: {
+            item_name: schedulableTarget.label,
+            canonical_item: schedulableTarget.label.toLowerCase(),
+            needed_on_local_date: targetYmd,
+            category: 'Groceries',
+            target_record_id: String(schedulableTarget.id),
+          },
+          source_span: span.trim(),
+          confidence: 0.92,
+          needs_clarification: false,
+          clarification_question: null,
+        };
+      }
     }
   }
 
@@ -2320,8 +2696,19 @@ function tryResolvePendingClarificationSpan(params: {
     );
     const candidate = candidateMatch?.[1]?.trim();
     const invalidNames =
-      /^(?:i|me|my|you|he|she|it|they|we|someone|anyone|rupaye|rupees|rs|inr|usd|money|amount|expense|grocery|reminder)$/i;
-    if (candidate && candidate.length >= 2 && !invalidNames.test(candidate) && !/\d/.test(candidate)) {
+      /^(?:i|me|my|you|he|she|it|they|we|someone|anyone|usko|usse|unko|unhe|isko|isse|actually|nahi|nai|na|kal|aaj|tomorrow|today|yaad|remind|reminder|potato|milk|rupaye|rupees|rs|inr|usd|money|amount|expense|grocery|add|kar)$/i;
+    const isCommandPhrase =
+      /\b(?:actually|nahi|nai|kal|aaj|tomorrow|today|yaad|remind|reminder|kilo|kg|gram|add|kar|hata|delete|cancel|change|update)\b/i.test(
+        cleaned
+      );
+    if (
+      candidate &&
+      candidate.length >= 2 &&
+      candidate.split(/\s+/).length <= 3 &&
+      !isCommandPhrase &&
+      !invalidNames.test(candidate) &&
+      !/\d/.test(candidate)
+    ) {
       return {
         intent: 'lend_money',
         entities: {
@@ -2362,7 +2749,14 @@ function tryResolvePendingClarificationSpan(params: {
 
   // Case 3: Pending reminder clarification waiting for task title
   if (pendingClarification.dueAtLocal && !pendingClarification.title) {
-    if (cleaned.length >= 2 && cleaned.length <= 120) {
+    const looksLikeNewCommand =
+      /\b(?:rupaye|rupees|rs|inr|kharch|spent|liya|liye|udhaar|udhar|lent|kilo|kg|add\s+kar|actually|nahi)\b|\d+\s*(?:baje|am|pm)\b/i.test(
+        cleaned
+      );
+    const looksLikeGibberish =
+      /[bcdfghjklmnpqrstvwxyz]{5,}/i.test(cleaned) ||
+      (/\b[a-z]{6,}\b/i.test(cleaned) && !/[aeiou]/i.test(cleaned));
+    if (!looksLikeNewCommand && !looksLikeGibberish && cleaned.length >= 2 && cleaned.length <= 120) {
       return {
         intent: 'create_reminder',
         entities: {
@@ -2399,11 +2793,20 @@ export function parseUtteranceV2Deterministically(params: {
 
   // Defer explicit open-ended workspace questions & ambiguous multi-record edits when not cleanly matched
   if (raw.includes('?')) return null;
-  if (/\b(?:total|kitna|kitne|how much|what|who|kaun|kya)\b/i.test(raw)) {
+  if (/\b(?:kitna|kitne|how\s+much|what|who|kaun|kya)\b/i.test(raw)) {
+    return null;
+  }
+  if (
+    /\btotal\b/i.test(raw) &&
+    (/\btotal\s+(?:expense|expenses|spending|kharch|kharcha|batao|bata|check|show)\b/i.test(raw) ||
+      !/\b(?:total|in\s+total|sab\s+mila(?:ke|kar)|kul)\s+(?:rs\.?|inr|₹|\$)?\s*\d+(?:\.\d+)?/i.test(
+        normalizeAsrCurrencyTerms(replaceNumberWords(raw))
+      ))
+  ) {
     return null;
   }
 
-  // Follow-up resolution for a preceding pending clarification turn (e.g. "Who did you lend INR 500 to?" -> "Rahul ko")
+  // Follow-up resolution for a preceding pending clarification turn (e.g. "Who did you lend INR 500 to?" -> "Rajeyo ko")
   const followUpAction = tryResolvePendingClarificationSpan({
     raw,
     pendingClarification: params.pendingClarification,
@@ -2501,7 +2904,13 @@ export function parseUtteranceV2Deterministically(params: {
     }
 
     // 3) Reminder span
-    const rem = parseReminderSpan(span, params.timezoneOffsetMinutes, nowMs);
+    const rem = parseReminderSpan(
+      span,
+      params.timezoneOffsetMinutes,
+      nowMs,
+      params.recentActions,
+      params.pendingClarification
+    );
     if (rem) {
       actions.push(rem);
       resolvedSpanCount += 1;
@@ -2509,15 +2918,21 @@ export function parseUtteranceV2Deterministically(params: {
     }
 
     // 4) Lending / repayment / ambiguous transfer span
-    const lentOrClarify = parseLendingOrAmbiguousSpan(
-      span,
-      params.defaultCurrency,
-      params.kb
-    );
-    if (lentOrClarify) {
-      actions.push(lentOrClarify);
-      resolvedSpanCount += 1;
-      continue;
+    const hasCorrectionCueOnSpan =
+      /(?:\b(?:actually|sorry|i\s*mean|wait|nahi|nai|na|not|instead|matlab)\b|नहीं|আসলে|না|నిజానికి|కాదు|ನಿಜವಾಗಿಯೂ|ಅಲ್ಲ)/iu.test(
+        span
+      );
+    if (!hasCorrectionCueOnSpan) {
+      const lentOrClarify = parseLendingOrAmbiguousSpan(
+        span,
+        params.defaultCurrency,
+        params.kb
+      );
+      if (lentOrClarify) {
+        actions.push(lentOrClarify);
+        resolvedSpanCount += 1;
+        continue;
+      }
     }
 
     // 5) Grocery add / remove / complete span
@@ -2536,6 +2951,7 @@ export function parseUtteranceV2Deterministically(params: {
       defaultCurrency: params.defaultCurrency,
       todayYmd: params.todayYmd,
       recentActions: params.recentActions,
+      pendingClarification: params.pendingClarification,
     });
     if (expActions && expActions.length > 0) {
       actions.push(...expActions);

@@ -265,6 +265,9 @@ export interface ElevenLabsStatusInfo {
   voiceIdConfigured?: boolean;
   voiceId: string;
   missingFields: string[];
+  cacheReady?: boolean;
+  cacheHits?: number;
+  cacheMisses?: number;
 }
 
 export interface ElevenLabsSessionInfo {
@@ -272,6 +275,23 @@ export interface ElevenLabsSessionInfo {
   conversationToken?: string;
   voiceId: string;
   expiresInSeconds: number;
+  cacheHit?: boolean;
+}
+
+export interface ElevenLabsToolResponse {
+  ok: boolean;
+  conversationId: number;
+  userMessageId?: number;
+  assistantMessageId: number;
+  transcript: string;
+  replyText: string;
+  speechResponse: string;
+  needsClarification: boolean;
+  clarificationQuestion: string | null;
+  actions: ExecutedActionRecord[];
+  v2Actions?: ProcessCommandResponse['v2Actions'];
+  data?: Record<string, unknown>;
+  timings?: ProcessCommandResponse['timings'];
 }
 
 export interface ElevenLabsMessageItem {
@@ -328,6 +348,12 @@ export interface ProcessCommandResponse {
     intentParsingMs: number;
     actionPersistenceMs: number;
     totalMs: number;
+    cacheHits?: {
+      conversationContext: boolean;
+      workspaceSnapshot: boolean;
+      geminiContext: boolean;
+      learningMemoryHits: number;
+    };
   };
   structuredActions?: Array<{
     action_id: string;

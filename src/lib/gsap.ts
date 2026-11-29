@@ -1,4 +1,4 @@
-/* Safe typed wrappers around Two26's GSAP 3.15.0 + Plugins loaded in index.html */
+/* Safe typed wrappers around Sunio's GSAP 3.15.0 + Plugins loaded in index.html */
 
 interface GSAPInstance {
   registerPlugin: (...plugins: unknown[]) => void;

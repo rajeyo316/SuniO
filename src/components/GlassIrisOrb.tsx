@@ -11,6 +11,7 @@ interface GlassIrisOrbProps {
   dockedOffsetY: number;
   onClick: () => void;
   disabled?: boolean;
+  agentConnected?: boolean;
 }
 
 const DOCKED_SCALE = 0.44;
@@ -23,6 +24,7 @@ export function GlassIrisOrb({
   dockedOffsetY,
   onClick,
   disabled,
+  agentConnected,
 }: GlassIrisOrbProps) {
   const wrapperRef = useRef<HTMLButtonElement>(null);
   const ringRef = useRef<SVGCircleElement>(null);
@@ -109,12 +111,13 @@ export function GlassIrisOrb({
     };
   }, [state]);
 
-  const ariaLabel =
-    state === 'listening'
-      ? 'Stop listening'
-      : state === 'understanding'
-      ? 'Processing your request'
-      : 'Tap to speak to SuniO';
+  const ariaLabel = agentConnected
+    ? 'Toggle agent microphone'
+    : state === 'listening'
+    ? 'Stop listening'
+    : state === 'understanding'
+    ? 'Processing your request'
+    : 'Speak with Agent';
 
   const activeAudioBoost =
     state === 'listening'
@@ -131,7 +134,7 @@ export function GlassIrisOrb({
       disabled={disabled || state === 'understanding'}
       aria-label={ariaLabel}
       style={{ position: 'absolute', left: '50%', top: '50%' }}
-      className="group flex items-center justify-center w-[192px] h-[192px] sm:w-[228px] sm:h-[228px] rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 disabled:cursor-wait select-none will-change-transform"
+      className="pointer-events-auto group flex items-center justify-center w-[192px] h-[192px] sm:w-[228px] sm:h-[228px] rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 disabled:cursor-wait select-none will-change-transform"
     >
       <div className="relative w-full h-full pointer-events-none">
         <CrystalizedBall

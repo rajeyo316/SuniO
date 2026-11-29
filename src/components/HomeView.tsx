@@ -18,7 +18,7 @@ import type {
   UserProfile,
   WorkspaceSection,
 } from '../types';
-import { SplitHeading } from './Two26Motion';
+import { SplitHeading } from './SunioMotion';
 import { GreetingText } from './GreetingText';
 import MagicBento, { type MagicBentoItem } from './MagicBento';
 

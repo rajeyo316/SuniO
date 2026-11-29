@@ -10,7 +10,7 @@ import {
   type UserProfile,
   type WhatsAppStatusInfo,
 } from '../types';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import { MagneticButton, SplitHeading } from './SunioMotion';
 
 const COMMON_TIMEZONES = [
   'Asia/Kolkata',
@@ -363,7 +363,7 @@ export function SettingsView({
             </div>
           )}
           <p className="text-[13px] text-[#b4b4b4]">
-            Powers the left &ldquo;Speak with Agent&rdquo; two-way voice conversation mode using short-lived backend-signed WebSocket sessions. Your API key stays exclusively on the server.
+            Powers the orb &ldquo;Speak with Agent&rdquo; two-way voice conversation mode using short-lived backend-signed WebSocket sessions. Your API key stays exclusively on the server.
           </p>
         </div>
       </div>
@@ -401,7 +401,7 @@ export function SettingsView({
             No learned phrases yet. Confirmed commands and corrections will appear here automatically.
           </div>
         ) : (
-          <div className="divide-y divide-[#383838] bg-[#212121] rounded-xl border border-white/[0.06] max-h-[380px] overflow-y-auto">
+          <div className="divide-y divide-[#383838] bg-[#212121] rounded-xl border border-white/[0.06] max-h-[380px] scroll-fade scrollbar-none overflow-y-auto">
             {memoryItems.map((entry) => (
               <div
                 key={entry.id}

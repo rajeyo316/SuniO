@@ -18,6 +18,7 @@ import type {
   WhatsAppStatusInfo,
   ElevenLabsStatusInfo,
   ElevenLabsSessionInfo,
+  ElevenLabsToolResponse,
 } from '../types';
 
 async function requestJson<T>(url: string, init?: RequestInit, retryOnHtml = true): Promise<T> {
@@ -329,9 +330,33 @@ export const api = {
   getWhatsAppStatus: () => requestJson<WhatsAppStatusInfo>('/api/whatsapp/status'),
 
   getElevenLabsStatus: () => requestJson<ElevenLabsStatusInfo>('/api/elevenlabs/status'),
-  createElevenLabsSession: () =>
+  createElevenLabsSession: (forceRefresh = false) =>
     requestJson<ElevenLabsSessionInfo>('/api/elevenlabs/session', {
       method: 'POST',
+      body: JSON.stringify({ forceRefresh }),
+    }),
+  executeElevenLabsTool: (payload: {
+    toolName?: string;
+    arguments?: Record<string, unknown>;
+    transcript?: string;
+    conversationId?: number | null;
+    language?: AppLanguage;
+    timezone?: string;
+    timezoneOffsetMinutes?: number;
+    idempotencyKey?: string;
+  }) =>
+    requestJson<ElevenLabsToolResponse>('/api/elevenlabs/tool', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        timezone:
+          payload.timezone ||
+          (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC'),
+        timezoneOffsetMinutes:
+          typeof payload.timezoneOffsetMinutes === 'number'
+            ? payload.timezoneOffsetMinutes
+            : new Date().getTimezoneOffset(),
+      }),
     }),
 
   listLearningMemory: () =>

@@ -18,7 +18,7 @@ import type {
   UserProfile,
   WorkspaceSection,
 } from '../types';
-import { SunioLogo, MorphSidebarToggle } from './Two26Motion';
+import { SunioLogo, MorphSidebarToggle } from './SunioMotion';
 
 interface SidebarProps {
   activeSection: WorkspaceSection;
@@ -196,7 +196,7 @@ export function Sidebar({
         </div>
 
         {/* Scrollable Middle Area: Workspace Options + Visible Recent Conversations Panel */}
-        <div className="sidebar-navigation py-1 space-y-4 pr-0.5">
+        <div className="sidebar-navigation scroll-fade scrollbar-none py-1 space-y-4 pr-0.5">
           <nav className="space-y-0.5" aria-label="Workspace sections">
             {SCROLLABLE_NAV_ITEMS.map((item) =>
               renderNavButton(item.id, item.label, item.icon, isCompact)

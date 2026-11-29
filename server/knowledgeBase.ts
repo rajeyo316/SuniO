@@ -833,8 +833,8 @@ const SPEECH_EXAMPLES_SEED: Array<{
   },
   {
     language: 'English',
-    phrase: 'Lent Rahul 500 for lunch',
-    intent_summary: 'money_lent_add(person=Rahul, amount=500)',
+    phrase: 'Lent Rajeyo 500 for lunch',
+    intent_summary: 'money_lent_add(person=Rajeyo, amount=500)',
     intent_tags: 'money_lent_add',
     is_mixed: 0,
   },
@@ -848,8 +848,8 @@ const SPEECH_EXAMPLES_SEED: Array<{
   // Hinglish
   {
     language: 'Hinglish',
-    phrase: 'Aaj 60 rupaye aloo par kharch hue. Rahul ko 500 udhaar diye. Kal 8 baje dawai yaad dilana. Aur bread grocery mein add kar do.',
-    intent_summary: '4 actions: expense_add(Aloo, 60), money_lent_add(Rahul, 500), reminder_add(Dawai, tomorrow 08:00), grocery_add(Bread)',
+    phrase: 'Aaj 60 rupaye aloo par kharch hue. Rajeyo ko 500 udhaar diye. Kal 8 baje dawai yaad dilana. Aur bread grocery mein add kar do.',
+    intent_summary: '4 actions: expense_add(Aloo, 60), money_lent_add(Rajeyo, 500), reminder_add(Dawai, tomorrow 08:00), grocery_add(Bread)',
     intent_tags: 'expense_add,money_lent_add,reminder_add,grocery_add',
     is_mixed: 1,
   },
@@ -883,8 +883,8 @@ const SPEECH_EXAMPLES_SEED: Array<{
   },
   {
     language: 'Hinglish',
-    phrase: 'Rahul ne 500 wapas de diye',
-    intent_summary: 'money_lent_repaid(person=Rahul)',
+    phrase: 'Rajeyo ne 500 wapas de diye',
+    intent_summary: 'money_lent_repaid(person=Rajeyo)',
     intent_tags: 'money_lent_repaid',
     is_mixed: 0,
   },
@@ -912,8 +912,8 @@ const SPEECH_EXAMPLES_SEED: Array<{
   },
   {
     language: 'Hindi',
-    phrase: 'राहुल को 500 रुपये उधार दिए',
-    intent_summary: 'money_lent_add(person=राहुल, amount=500)',
+    phrase: 'राजेयो को 500 रुपये उधार दिए',
+    intent_summary: 'money_lent_add(person=राजेयो, amount=500)',
     intent_tags: 'money_lent_add',
     is_mixed: 0,
   },
@@ -976,15 +976,15 @@ const CORRECTION_PATTERNS_SEED: Array<[string, string, string, string]> = [
 const AMBIGUITY_RULES_SEED: AmbiguityRuleRow[] = [
   {
     rule_key: 'missing_amount_expense_or_lent',
-    condition_summary: 'User mentions spending or lending money without an amount (e.g. "Aloo kharida", "Rahul ko paise diye") and it is not a grocery list request.',
+    condition_summary: 'User mentions spending or lending money without an amount (e.g. "Aloo kharida", "Rajeyo ko paise diye") and it is not a grocery list request.',
     action_policy: 'ask_clarification',
     example_prompt: 'How much did you spend on Aloo?',
   },
   {
     rule_key: 'ambiguous_person_amount',
-    condition_summary: 'User states only a person name and a number (e.g. "Rahul 500") with no verb indicating lent, repaid, or spent.',
+    condition_summary: 'User states only a person name and a number (e.g. "Rajeyo 500") with no verb indicating lent, repaid, or spent.',
     action_policy: 'ask_clarification',
-    example_prompt: 'Did you lend 500 to Rahul, or did Rahul repay you 500?',
+    example_prompt: 'Did you lend 500 to Rajeyo, or did Rajeyo repay you 500?',
   },
   {
     rule_key: 'vague_edit_without_target',

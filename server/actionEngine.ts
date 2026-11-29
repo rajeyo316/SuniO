@@ -6,6 +6,8 @@ import {
 } from './knowledgeBase.ts';
 import {
   getConfiguredIntentModel,
+  getRelevantContextFromDb,
+  invalidateWorkspaceContextCache,
   transcribeAudioWithGemini,
   understandConversationWithGemini,
   type StructuredConversationAction,
@@ -212,7 +214,23 @@ interface GeminiParsedPayload {
   intentParsingMs?: number;
 }
 
-export function buildWorkspaceSnapshot(defaultCurrency: string): string {
+const WORKSPACE_SNAPSHOT_CACHE_TTL_MS = 30_000;
+const workspaceSnapshotCache = new Map<string, { snapshot: string; loadedAt: number }>();
+
+export function invalidateWorkspaceSnapshotCache(): void {
+  workspaceSnapshotCache.clear();
+}
+
+export function getWorkspaceSnapshotWithCache(defaultCurrency: string): {
+  snapshot: string;
+  cacheHit: boolean;
+} {
+  const cached = workspaceSnapshotCache.get(defaultCurrency);
+  const now = Date.now();
+  if (cached && now - cached.loadedAt < WORKSPACE_SNAPSHOT_CACHE_TTL_MS) {
+    return { snapshot: cached.snapshot, cacheHit: true };
+  }
+
   const expenses = db
     .prepare(
       `SELECT id, item, amount, currency, category, date FROM expenses ORDER BY id DESC LIMIT 4`
@@ -278,7 +296,7 @@ export function buildWorkspaceSnapshot(defaultCurrency: string): string {
     )
     .all() as Array<{ original_text: string; corrected_text: string; target_section: string }>;
 
-  return JSON.stringify({
+  const snapshot = JSON.stringify({
     expenseTotal: `${defaultCurrency} ${Number(expenseTotalRow?.total || 0).toFixed(2)}`,
     recentExpenses: expenses,
     recentReminders: reminders,
@@ -289,6 +307,13 @@ export function buildWorkspaceSnapshot(defaultCurrency: string): string {
     vocabulary,
     corrections: recentCorrections,
   });
+
+  workspaceSnapshotCache.set(defaultCurrency, { snapshot, loadedAt: now });
+  return { snapshot, cacheHit: false };
+}
+
+export function buildWorkspaceSnapshot(defaultCurrency: string): string {
+  return getWorkspaceSnapshotWithCache(defaultCurrency).snapshot;
 }
 
 export async function transcribeAudioWithGemini35(params: {
@@ -888,19 +913,24 @@ function executeOperationsInTx(params: {
       } else if (op.type === 'grocery_update') {
         const id = findRecordId('groceries', op.targetId, op.matchQuery || op.item);
         if (id) {
-          const existing = db.prepare(`SELECT item, quantity FROM groceries WHERE id = ?`).get(id) as {
+          const existing = db
+            .prepare(`SELECT item, quantity, needed_date FROM groceries WHERE id = ?`)
+            .get(id) as {
             item: string;
             quantity: string;
+            needed_date: string | null;
           };
           const nextItem = op.item?.trim() || existing.item;
           const nextQty = op.quantity !== undefined ? op.quantity.trim() : existing.quantity;
-          db.prepare(`UPDATE groceries SET item = ?, quantity = ?, updated_at = ? WHERE id = ?`).run(
-            nextItem,
-            nextQty,
-            now,
-            id
-          );
-          const summary = nextQty ? `Updated: ${nextItem} (${nextQty})` : `Updated: ${nextItem}`;
+          const nextNeededDate =
+            op.needed_date !== undefined ? op.needed_date : existing.needed_date;
+          db.prepare(
+            `UPDATE groceries SET item = ?, quantity = ?, needed_date = ?, updated_at = ? WHERE id = ?`
+          ).run(nextItem, nextQty, nextNeededDate, now, id);
+          const summaryParts = [nextItem];
+          if (nextQty) summaryParts.push(`(${nextQty})`);
+          if (nextNeededDate) summaryParts.push(`for ${nextNeededDate}`);
+          const summary = `Updated: ${summaryParts.join(' ')}`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
              VALUES (?, 'grocery_update', 'grocery', ?, ?, ?)`
@@ -920,7 +950,11 @@ function executeOperationsInTx(params: {
             targetSection: 'grocery',
             recordId: id,
             summary,
-            editableFields: { item: nextItem, quantity: nextQty },
+            editableFields: {
+              item: nextItem,
+              quantity: nextQty,
+              ...(nextNeededDate ? { needed_date: nextNeededDate } : {}),
+            },
           });
         }
       } else if (op.type === 'grocery_complete' && (op.item || op.targetId || op.matchQuery)) {
@@ -1054,11 +1088,12 @@ function executeOperationsInTx(params: {
           const nextPerson = op.person?.trim() || existing.person;
           const nextAmount =
             typeof op.amount === 'number' && op.amount > 0 ? Number(op.amount) : existing.amount;
+          const nextAmountPaise = Math.round(nextAmount * 100);
           const nextCurrency = (op.currency || existing.currency).toUpperCase();
           const nextDate = validateAndNormalizeDate(op.date, existing.date);
           db.prepare(
-            `UPDATE money_lent SET person = ?, amount = ?, currency = ?, date = ?, updated_at = ? WHERE id = ?`
-          ).run(nextPerson, nextAmount, nextCurrency, nextDate, now, id);
+            `UPDATE money_lent SET person = ?, amount = ?, amount_paise = ?, currency = ?, date = ?, updated_at = ? WHERE id = ?`
+          ).run(nextPerson, nextAmount, nextAmountPaise, nextCurrency, nextDate, now, id);
           const summary = `Updated: ${nextPerson} (${nextCurrency} ${nextAmount.toFixed(2)})`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1256,11 +1291,28 @@ function executeOperationsInTx(params: {
 
   runTx();
 
+  invalidateWorkspaceContextCache();
+  invalidateWorkspaceSnapshotCache();
+
   for (const r of scheduledReminders) {
     scheduleReminderNotification(r.id, r.dueAt);
   }
 
   return executed;
+}
+
+const GENERIC_GREETING_REPLY_RE =
+  /^(?:hi|hello|hey)[\s!.,-]*(?:tell me|i can help|what would you like|you can tell me|how can i help|ask me|whenever you are ready).*(?:expense|reminder|grocery|calculation|ready)/i;
+
+function isDisallowedGenericGreeting(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    GENERIC_GREETING_REPLY_RE.test(trimmed) ||
+    /tell me an expense,\s*reminder,\s*grocery item,\s*or calculation whenever you are ready/i.test(
+      trimmed
+    )
+  );
 }
 
 function buildConfirmedReplyText(params: {
@@ -1271,18 +1323,28 @@ function buildConfirmedReplyText(params: {
   mathEquation?: string | null;
   needsClarification?: boolean;
   clarificationQuestion?: string | null;
+  rawUserText?: string;
+  allowGreeting?: boolean;
 }): string {
   const {
     executedActions,
-    defaultCurrency,
     geminiReply,
     language,
     mathEquation,
     needsClarification,
     clarificationQuestion,
+    rawUserText,
+    allowGreeting,
   } = params;
+  const sanitizedModelReply =
+    !allowGreeting && isDisallowedGenericGreeting(geminiReply) ? '' : geminiReply;
+
   if (needsClarification) {
-    const q = (clarificationQuestion || '').trim() || 'Could you share a bit more detail so I save that accurately?';
+    const q =
+      (clarificationQuestion || '').trim() ||
+      (rawUserText
+        ? `I heard "${rawUserText}", could you clarify which expense, reminder, grocery item, or person you meant?`
+        : 'Could you share a bit more detail so I save that accurately?');
     if (executedActions.length === 1 && executedActions[0].actionType === 'expense_add') {
       const label = executedActions[0].editableFields.item || 'Expense';
       return `${label} expense saved. ${q}`;
@@ -1293,13 +1355,15 @@ function buildConfirmedReplyText(params: {
     return q;
   }
   if (executedActions.length === 0) {
-    if (geminiReply && geminiReply.trim()) return geminiReply.trim();
+    if (sanitizedModelReply && sanitizedModelReply.trim()) return sanitizedModelReply.trim();
     if (mathEquation) return `Result: ${mathEquation}`;
-    return 'Could you tell me a bit more about what you would like to log or ask?';
+    return rawUserText
+      ? `I heard "${rawUserText}", but I wasn't sure which action to save. Should I log it as an expense, reminder, grocery item, money lent, or thought?`
+      : 'Could you share a bit more detail about what you would like to log or ask?';
   }
 
-  if (language !== 'English' && language !== 'Hinglish' && geminiReply) {
-    return geminiReply;
+  if (language !== 'English' && language !== 'Hinglish' && sanitizedModelReply) {
+    return sanitizedModelReply;
   }
 
   const count = executedActions.length;
@@ -1401,139 +1465,194 @@ function tryDeterministicCurrencyQuery(
 function getRecentActionHintsForConversation(
   conversationId: number | null
 ): RecentConversationActionHint[] {
-  const hints: Array<RecentConversationActionHint & { createdAt: string }> = [];
+  if (!conversationId) return [];
 
-  const expRows = conversationId
-    ? (db
-        .prepare(
-          `SELECT id, item, amount_paise, amount, date, created_at FROM expenses
-           WHERE conversation_id = ?
-           ORDER BY id DESC LIMIT 5`
-        )
-        .all(conversationId) as Array<{
-        id: number;
-        item: string;
-        amount_paise: number | null;
-        amount: number;
-        date: string;
-        created_at: string;
-      }>)
-    : (db
-        .prepare(
-          `SELECT id, item, amount_paise, amount, date, created_at FROM expenses
-           ORDER BY id DESC LIMIT 3`
-        )
-        .all() as Array<{
-        id: number;
-        item: string;
-        amount_paise: number | null;
-        amount: number;
-        date: string;
-        created_at: string;
-      }>);
+  const hints: Array<RecentConversationActionHint & { sortTime: string }> = [];
+  const seenKeys = new Set<string>();
+  const pushHint = (h: RecentConversationActionHint & { sortTime: string }) => {
+    const key = `${h.section}:${h.id}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    hints.push(h);
+  };
+
+  const expRows = db
+    .prepare(
+      `SELECT id, item, amount_paise, amount, date, COALESCE(updated_at, created_at) AS sort_time FROM expenses
+       WHERE conversation_id = ?
+       ORDER BY id DESC LIMIT 5`
+    )
+    .all(conversationId) as Array<{
+    id: number;
+    item: string;
+    amount_paise: number | null;
+    amount: number;
+    date: string;
+    sort_time: string;
+  }>;
 
   for (const r of expRows) {
-    hints.push({
+    pushHint({
       id: r.id,
       section: 'expenses',
       label: r.item,
       amountPaise: r.amount_paise ?? Math.round((r.amount || 0) * 100),
       date: r.date,
-      createdAt: r.created_at,
+      sortTime: r.sort_time,
     });
   }
 
-  const lentRows = conversationId
-    ? (db
-        .prepare(
-          `SELECT id, person, amount_paise, amount, date, created_at FROM money_lent
-           WHERE conversation_id = ?
-           ORDER BY id DESC LIMIT 3`
-        )
-        .all(conversationId) as Array<{
-        id: number;
-        person: string;
-        amount_paise: number | null;
-        amount: number;
-        date: string;
-        created_at: string;
-      }>)
-    : (db
-        .prepare(
-          `SELECT id, person, amount_paise, amount, date, created_at FROM money_lent
-           ORDER BY id DESC LIMIT 2`
-        )
-        .all() as Array<{
-        id: number;
-        person: string;
-        amount_paise: number | null;
-        amount: number;
-        date: string;
-        created_at: string;
-      }>);
+  const lentRows = db
+    .prepare(
+      `SELECT id, person, amount_paise, amount, date, COALESCE(updated_at, created_at) AS sort_time FROM money_lent
+       WHERE conversation_id = ?
+       ORDER BY id DESC LIMIT 4`
+    )
+    .all(conversationId) as Array<{
+    id: number;
+    person: string;
+    amount_paise: number | null;
+    amount: number;
+    date: string;
+    sort_time: string;
+  }>;
 
   for (const r of lentRows) {
-    hints.push({
+    pushHint({
       id: r.id,
       section: 'money_lent',
       label: r.person,
       amountPaise: r.amount_paise ?? Math.round((r.amount || 0) * 100),
       date: r.date,
-      createdAt: r.created_at,
+      sortTime: r.sort_time,
     });
   }
 
-  const grocRows = conversationId
-    ? (db
-        .prepare(
-          `SELECT id, item, created_at FROM groceries
-           WHERE conversation_id = ?
-           ORDER BY id DESC LIMIT 3`
-        )
-        .all(conversationId) as Array<{ id: number; item: string; created_at: string }>)
-    : (db
-        .prepare(
-          `SELECT id, item, created_at FROM groceries
-           ORDER BY id DESC LIMIT 2`
-        )
-        .all() as Array<{ id: number; item: string; created_at: string }>);
+  const grocRows = db
+    .prepare(
+      `SELECT id, item, COALESCE(updated_at, created_at) AS sort_time FROM groceries
+       WHERE conversation_id = ?
+       ORDER BY id DESC LIMIT 4`
+    )
+    .all(conversationId) as Array<{ id: number; item: string; sort_time: string }>;
 
   for (const r of grocRows) {
-    hints.push({
+    pushHint({
       id: r.id,
       section: 'grocery',
       label: r.item,
-      createdAt: r.created_at,
+      sortTime: r.sort_time,
     });
   }
 
-  const remRows = conversationId
-    ? (db
-        .prepare(
-          `SELECT id, title, due_at, created_at FROM reminders
-           WHERE conversation_id = ?
-           ORDER BY id DESC LIMIT 3`
-        )
-        .all(conversationId) as Array<{ id: number; title: string; due_at: string; created_at: string }>)
-    : (db
-        .prepare(
-          `SELECT id, title, due_at, created_at FROM reminders
-           ORDER BY id DESC LIMIT 2`
-        )
-        .all() as Array<{ id: number; title: string; due_at: string; created_at: string }>);
+  const remRows = db
+    .prepare(
+      `SELECT id, title, due_at, COALESCE(updated_at, created_at) AS sort_time FROM reminders
+       WHERE conversation_id = ?
+       ORDER BY id DESC LIMIT 4`
+    )
+    .all(conversationId) as Array<{ id: number; title: string; due_at: string; sort_time: string }>;
 
   for (const r of remRows) {
-    hints.push({
+    pushHint({
       id: r.id,
       section: 'reminders',
       label: r.title,
       dueAt: r.due_at,
-      createdAt: r.created_at,
+      sortTime: r.sort_time,
     });
   }
 
-  hints.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id - a.id));
-  return hints.map(({ createdAt: _createdAt, ...rest }) => rest);
+  // Also check recognized_intents in this conversation in case duplicate-guard reused an existing row
+  const intentRows = db
+    .prepare(
+      `SELECT intent_type, entities_json, created_at
+       FROM recognized_intents
+       WHERE conversation_id = ? AND intent_type != 'unknown_or_clarify'
+       ORDER BY id DESC LIMIT 6`
+    )
+    .all(conversationId) as Array<{
+    intent_type: string;
+    entities_json: string;
+    created_at: string;
+  }>;
+
+  for (const ir of intentRows) {
+    try {
+      const ent = JSON.parse(ir.entities_json || '{}') as Record<string, unknown>;
+      if (ir.intent_type === 'lend_money' || ir.intent_type === 'money_lent_add' || ir.intent_type === 'money_lent_update') {
+        const person = typeof ent.person === 'string' ? ent.person.trim() : '';
+        if (person) {
+          const row = db
+            .prepare(`SELECT id, person, amount_paise, amount, date FROM money_lent WHERE LOWER(person) = LOWER(?) ORDER BY id DESC LIMIT 1`)
+            .get(person) as { id: number; person: string; amount_paise: number | null; amount: number; date: string } | undefined;
+          if (row) {
+            pushHint({
+              id: row.id,
+              section: 'money_lent',
+              label: row.person,
+              amountPaise: row.amount_paise ?? Math.round((row.amount || 0) * 100),
+              date: row.date,
+              sortTime: ir.created_at,
+            });
+          }
+        }
+      } else if (ir.intent_type === 'add_grocery_item' || ir.intent_type === 'grocery_add') {
+        const item = typeof (ent.item_name ?? ent.item) === 'string' ? String(ent.item_name ?? ent.item).trim() : '';
+        if (item) {
+          const row = db
+            .prepare(`SELECT id, item FROM groceries WHERE LOWER(item) = LOWER(?) ORDER BY id DESC LIMIT 1`)
+            .get(item) as { id: number; item: string } | undefined;
+          if (row) {
+            pushHint({
+              id: row.id,
+              section: 'grocery',
+              label: row.item,
+              sortTime: ir.created_at,
+            });
+          }
+        }
+      } else if (ir.intent_type === 'create_reminder' || ir.intent_type === 'reminder_add') {
+        const title = typeof ent.title === 'string' ? ent.title.trim() : '';
+        if (title) {
+          const row = db
+            .prepare(`SELECT id, title, due_at FROM reminders WHERE LOWER(title) = LOWER(?) ORDER BY id DESC LIMIT 1`)
+            .get(title) as { id: number; title: string; due_at: string } | undefined;
+          if (row) {
+            pushHint({
+              id: row.id,
+              section: 'reminders',
+              label: row.title,
+              dueAt: row.due_at,
+              sortTime: ir.created_at,
+            });
+          }
+        }
+      } else if (ir.intent_type === 'record_expense' || ir.intent_type === 'expense_add' || ir.intent_type === 'update_expense') {
+        const item = typeof (ent.item_name ?? ent.item) === 'string' ? String(ent.item_name ?? ent.item).trim() : '';
+        if (item) {
+          const row = db
+            .prepare(`SELECT id, item, amount_paise, amount, date FROM expenses WHERE LOWER(item) = LOWER(?) ORDER BY id DESC LIMIT 1`)
+            .get(item) as { id: number; item: string; amount_paise: number | null; amount: number; date: string } | undefined;
+          if (row) {
+            pushHint({
+              id: row.id,
+              section: 'expenses',
+              label: row.item,
+              amountPaise: row.amount_paise ?? Math.round((row.amount || 0) * 100),
+              date: row.date,
+              sortTime: ir.created_at,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+
+  hints.sort((a, b) => (a.sortTime < b.sortTime ? 1 : a.sortTime > b.sortTime ? -1 : b.id - a.id));
+  return hints.map(({ sortTime: _sortTime, ...rest }) => rest);
 }
 
 function getPendingClarificationForConversation(
@@ -1615,7 +1734,7 @@ function tryDeterministicWorkspaceQuery(
     /(?:\b(?:how much|total|kitna|kitne|show|list|what|who|kaun|kya|pending|balance|summary|spent)\b)/i.test(lower);
   if (!asksQuestion) return null;
 
-  // Avoid catching genuine add commands like "Spent 120 on metro" or "Who? No, Rahul 500"
+  // Avoid catching genuine add commands like "Spent 120 on metro" or "Who? No, Rajeyo 500"
   if (/\d+/.test(lower) && !/\b(?:today|week|month|all|total)\b/i.test(lower)) return null;
 
   if (/\b(?:lent|owes|owe|udhaar|udhar|wapas|loan|money lent|pending)\b/i.test(lower)) {
@@ -1796,7 +1915,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
   const queryHit = tryDeterministicWorkspaceQuery(raw, params.defaultCurrency);
   if (queryHit) return queryHit;
 
-  // B) Repayment cue ("Rahul ne 500 wapas de diye", "Rahul repaid")
+  // B) Repayment cue ("Rajeyo ne 500 wapas de diye", "Rajeyo repaid")
   if (/\b(?:repaid|returned|wapas|vapas|settled|paid\s+back)\b/i.test(raw)) {
     const firstWord = raw.split(/\s+/)[0]?.replace(/[^A-Za-z\u0900-\u0D7F]/g, '');
     const match = firstWord
@@ -1843,14 +1962,44 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
     }
   }
 
-  // C) Cross-turn record update / correction ("Actually coffee was 150 not 120", "Auto ka kiraya 40 nahi 45 tha")
+  // C) Full v2 segmented parser pass (runs BEFORE generic correction fallback so inline corrections & money_lent updates preserve exact semantics)
+  const v2Retry = parseUtteranceV2Deterministically({
+    rawText: raw,
+    kb: params.kb,
+    defaultCurrency: params.defaultCurrency,
+    todayYmd: params.todayYmd,
+    localTimeHm: params.localTimeHm,
+    timezoneOffsetMinutes: params.timezoneOffsetMinutes,
+    language: params.language,
+    recentActions: params.recentActions,
+    pendingClarification: params.pendingClarification,
+  });
+  if (v2Retry) {
+    return {
+      ruleLabel: v2Retry.ruleLabel,
+      parsed: {
+        transcript: v2Retry.transcript,
+        reasoning: v2Retry.reasoning,
+        needsClarification: v2Retry.needsClarification,
+        clarificationQuestion: v2Retry.clarificationQuestion,
+        replyText: v2Retry.replyText,
+        conversationTitle: v2Retry.conversationTitle,
+        operations: v2Retry.operations,
+        v2Output: v2Retry.v2Output,
+      },
+    };
+  }
+
+  // D) Cross-turn record update / correction ("Actually coffee was 150 not 120", "Auto ka kiraya 40 nahi 45 tha")
   if (
     (params.kb.hasCorrectionCue || /\b(?:update|change|instead|nahi|not)\b/i.test(raw)) &&
     !/\b(?:plus|minus|jod|jodo|ghata|ghatao|multiply|divide)\b|[+\-*/=]/i.test(raw)
   ) {
-    const numbers = [...params.kb.numberNormalizedText.matchAll(/(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu)].map(
-      (m) => Number(m[1])
-    );
+    const numbers = [
+      ...params.kb.numberNormalizedText.matchAll(
+        /(?<![\p{L}\p{M}\p{N}])(\d+(?:\.\d+)?)(?![\p{L}\p{M}\p{N}])/gu
+      ),
+    ].map((m) => Number(m[1]));
     const nahiPair = params.kb.numberNormalizedText.match(
       /(\d+(?:\.\d+)?)\s+(?:nahi|na)\s+(\d+(?:\.\d+)?)/i
     );
@@ -1862,17 +2011,66 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
       : notPair
       ? Number(notPair[1])
       : numbers.length > 0
-      ? numbers[0]
+      ? numbers[numbers.length - 1]
       : null;
 
-    if (newAmount && Number.isFinite(newAmount) && newAmount > 0) {
+    const hasTransferVerb = /\b(?:diye|diya|given|gave|udhaar|udhar|lent|loaned)\b/i.test(raw);
+    if (newAmount && Number.isFinite(newAmount) && newAmount > 0 && !hasTransferVerb) {
+      const lowerRaw = raw.toLowerCase();
+      const recentLentFromConv = params.recentActions?.find((a) => a.section === 'money_lent');
+      const recentExpFromConv = params.recentActions?.find(
+        (a) => a.section === 'expenses' && lowerRaw.includes(a.label.toLowerCase())
+      ) || params.recentActions?.find((a) => a.section === 'expenses');
+
+      if (recentLentFromConv && (!recentExpFromConv || lowerRaw.includes(recentLentFromConv.label.toLowerCase()))) {
+        return {
+          ruleLabel: 'kb_correction_lent_update',
+          parsed: {
+            transcript: raw,
+            reasoning: `Updated existing "${recentLentFromConv.label}" money lent record in place to ${newAmount}.`,
+            needsClarification: false,
+            clarificationQuestion: '',
+            replyText: `Updated ${recentLentFromConv.label} to ${params.defaultCurrency} ${newAmount.toFixed(2)}.`,
+            conversationTitle: `Updated ${recentLentFromConv.label}`,
+            operations: [
+              {
+                type: 'money_lent_update',
+                targetId: recentLentFromConv.id,
+                person: recentLentFromConv.label,
+                amount: newAmount,
+                amountPaise: Math.round(newAmount * 100),
+              },
+            ],
+            v2Output: {
+              actions: [
+                {
+                  intent: 'lend_money',
+                  entities: {
+                    person: recentLentFromConv.label,
+                    amount_paise: Math.round(newAmount * 100),
+                    currency: params.defaultCurrency,
+                    target_record_id: String(recentLentFromConv.id),
+                  },
+                  source_span: raw,
+                  confidence: 0.92,
+                  needs_clarification: false,
+                  clarification_question: null,
+                },
+              ],
+              needs_clarification: false,
+              clarification_question: null,
+            },
+          },
+        };
+      }
+
       const recentExpenses = db
         .prepare(`SELECT id, item, amount FROM expenses ORDER BY id DESC LIMIT 6`)
         .all() as Array<{ id: number; item: string; amount: number }>;
-      const lowerRaw = raw.toLowerCase();
-      const matchedExp =
-        recentExpenses.find((e) => lowerRaw.includes(e.item.toLowerCase())) ||
-        recentExpenses[0];
+      const namedMatch = recentExpenses.find((e) => lowerRaw.includes(e.item.toLowerCase()));
+      const matchedExp = recentExpFromConv
+        ? { id: recentExpFromConv.id, item: recentExpFromConv.label, amount: (recentExpFromConv.amountPaise || 0) / 100 }
+        : namedMatch;
       if (matchedExp) {
         return {
           ruleLabel: 'kb_correction_update',
@@ -1918,7 +2116,7 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
     }
   }
 
-  // D) Ambiguity guardrail ("Rahul 500")
+  // E) Ambiguity guardrail ("Rajeyo 500")
   const tokens = raw.split(/\s+/).filter(Boolean);
   if (tokens.length === 2 && /^[A-Za-z\u0900-\u0D7F]+$/u.test(tokens[0]) && /^\d+(?:\.\d+)?$/.test(tokens[1])) {
     const firstLower = tokens[0].toLowerCase();
@@ -1958,34 +2156,6 @@ function tryKnowledgeBaseMultiOrCorrectionFallback(params: {
         },
       };
     }
-  }
-
-  // E) Full v2 segmented parser pass (fallback for multi-action utterances)
-  const v2Retry = parseUtteranceV2Deterministically({
-    rawText: raw,
-    kb: params.kb,
-    defaultCurrency: params.defaultCurrency,
-    todayYmd: params.todayYmd,
-    localTimeHm: params.localTimeHm,
-    timezoneOffsetMinutes: params.timezoneOffsetMinutes,
-    language: params.language,
-    recentActions: params.recentActions,
-    pendingClarification: params.pendingClarification,
-  });
-  if (v2Retry) {
-    return {
-      ruleLabel: v2Retry.ruleLabel,
-      parsed: {
-        transcript: v2Retry.transcript,
-        reasoning: v2Retry.reasoning,
-        needsClarification: v2Retry.needsClarification,
-        clarificationQuestion: v2Retry.clarificationQuestion,
-        replyText: v2Retry.replyText,
-        conversationTitle: v2Retry.conversationTitle,
-        operations: v2Retry.operations,
-        v2Output: v2Retry.v2Output,
-      },
-    };
   }
 
   // F) Offline phone/contact/info note fallback (never treat phone/OTP/address notes as expense or math)
@@ -2128,10 +2298,16 @@ export async function processAssistantCommand(params: {
   }
 
   let recentContext = '';
+  let conversationContextCacheHit = false;
   if (conversationId) {
     const ctx = getRecentConversationContext(conversationId);
     recentContext = ctx.contextText;
+    conversationContextCacheHit = ctx.cacheHit;
   }
+
+  let snapshotCacheHit = false;
+  let geminiContextCacheHit = false;
+  const validationWarnings: string[] = [];
 
   const preCalc =
     !passAudioToParser && effectiveText
@@ -2145,9 +2321,25 @@ export async function processAssistantCommand(params: {
 
   const isPureOpeningGreeting =
     Boolean(effectiveText) &&
+    !conversationId &&
     !pendingClarification &&
     !recentContext &&
     /^(?:hi|hello|hey|namaste|hii+|good\s+(?:morning|afternoon|evening))[!. ]*$/i.test(
+      effectiveText
+    );
+
+  const isFollowUpGreeting =
+    Boolean(effectiveText) &&
+    Boolean(conversationId || recentContext) &&
+    !pendingClarification &&
+    /^(?:hi|hello|hey|namaste|hii+|good\s+(?:morning|afternoon|evening))[!. ]*$/i.test(
+      effectiveText
+    );
+
+  const isSmallTalkQuestion =
+    Boolean(effectiveText) &&
+    !pendingClarification &&
+    /^(?:how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|kaise\s+ho|kya\s+haal\s+hai|kya\s+kar\s+sakte\s+ho|help)[?!. ]*$/i.test(
       effectiveText
     );
 
@@ -2185,7 +2377,7 @@ export async function processAssistantCommand(params: {
       !FAST_MATH_BLOCK_RE.test(effectiveText)
   );
 
-  // Fast deterministic parser for crystal-clear unambiguous commands; complex/ambiguous/contextual/learned-correction turns go to Gemini
+  // Fast deterministic parser for crystal-clear unambiguous commands, inline corrections, and contextual follow-ups
   const runDeterministicUtteranceMatch = (minConfidence = 0.85) => {
     if (passAudioToParser || currencyOnlyMatch || useFastMathPath || !effectiveText) {
       return null;
@@ -2212,24 +2404,27 @@ export async function processAssistantCommand(params: {
     return null;
   };
 
-  const hasComplexOrContextualCue =
-    Boolean(pendingClarification) ||
-    isPureOpeningGreeting ||
-    isStandaloneAckOrThanks ||
-    looksLikePhoneOrDateInput ||
-    learningMemoryHints.some((m) => m.is_user_correction) ||
-    /\b(?:kitna|kitne|what|how\s+much|total|kya|kaun|kab|show|list|pending|nahi|actually|instead|change|update|edit|delete|remove|cancel|hata|badal|fix|note|thought|idea|yaad\s+rakhna)\b|\?/i.test(
-      effectiveText
-    );
+  const deterministicPrecheck =
+    !isPureOpeningGreeting &&
+    !isFollowUpGreeting &&
+    !isSmallTalkQuestion &&
+    !isPendingClarificationAck &&
+    !isStandaloneAckOrThanks &&
+    !looksLikePhoneOrDateInput
+      ? runDeterministicUtteranceMatch(hasGeminiKey ? 0.91 : 0.85)
+      : null;
 
-  const fastDeterministicMatch = !hasGeminiKey
-    ? runDeterministicUtteranceMatch(0.85)
-    : !hasComplexOrContextualCue
-    ? (() => {
-        const fastCandidate = runDeterministicUtteranceMatch(0.94);
-        return fastCandidate && !fastCandidate.needsClarification ? fastCandidate : null;
-      })()
-    : null;
+  const isSafeDeterministicFastPath = Boolean(
+    deterministicPrecheck &&
+      (!hasGeminiKey ||
+        (!deterministicPrecheck.needsClarification && deterministicPrecheck.operations.length > 0) ||
+        (deterministicPrecheck.needsClarification &&
+          /^(?:v2_unknown_or_clarify|inline_correction|lend_clarify|remind)/i.test(
+            deterministicPrecheck.ruleLabel
+          )))
+  );
+
+  const fastDeterministicMatch = isSafeDeterministicFastPath ? deterministicPrecheck : null;
 
   const isMathRequest = Boolean(
     useFastMathPath ||
@@ -2303,6 +2498,34 @@ export async function processAssistantCommand(params: {
   const offlineFallbackMatch =
     !hasGeminiKey && !fastDeterministicMatch ? runOfflineKbFallback() : null;
 
+  const buildClarificationFallbackPayload = (reasonNote: string): GeminiParsedPayload => {
+    const question = `I heard "${effectiveText}", could you clarify whether this is an expense, reminder, grocery item, money lent, or note?`;
+    validationWarnings.push(reasonNote);
+    return {
+      transcript: effectiveText,
+      reasoning: reasonNote,
+      needsClarification: true,
+      clarificationQuestion: question,
+      replyText: question,
+      conversationTitle: effectiveText.slice(0, 40) || 'Clarification',
+      operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'unknown_or_clarify',
+            entities: {},
+            source_span: effectiveText,
+            confidence: 0.4,
+            needs_clarification: true,
+            clarification_question: question,
+          },
+        ],
+        needs_clarification: true,
+        clarification_question: question,
+      },
+    };
+  };
+
   let parsed: GeminiParsedPayload;
   let fastMathEquationOverride: string | null =
     accumulatedCalcOverride?.equation ?? fastDeterministicMatch?.mathEquation ?? null;
@@ -2355,11 +2578,11 @@ export async function processAssistantCommand(params: {
     modelUsed = 'conversational-greeting';
     parsed = {
       transcript: effectiveText,
-      reasoning: 'Conversation-opening greeting with no action requested.',
+      reasoning: 'New conversation greeting with no action requested.',
       needsClarification: false,
       clarificationQuestion: '',
       replyText:
-        'Hi! You can tell me an expense, reminder, grocery item, money lent, note, or calculation anytime.',
+        'Hi! Ready whenever you want to log an expense, reminder, grocery item, money lent, or calculation.',
       conversationTitle: 'Greeting',
       operations: [],
       v2Output: {
@@ -2369,6 +2592,59 @@ export async function processAssistantCommand(params: {
             entities: {},
             source_span: effectiveText,
             confidence: 0.96,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ],
+        needs_clarification: false,
+        clarification_question: null,
+      },
+    };
+  } else if (isFollowUpGreeting) {
+    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'conversational-followup';
+    parsed = {
+      transcript: effectiveText,
+      reasoning: 'Mid-conversation greeting; keeping active conversation context without repeating onboarding prompt.',
+      needsClarification: false,
+      clarificationQuestion: '',
+      replyText: 'Yes, I am listening — go ahead.',
+      conversationTitle: 'Conversation',
+      operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'general_chat',
+            entities: {},
+            source_span: effectiveText,
+            confidence: 0.95,
+            needs_clarification: false,
+            clarification_question: null,
+          },
+        ],
+        needs_clarification: false,
+        clarification_question: null,
+      },
+    };
+  } else if (isSmallTalkQuestion) {
+    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'conversational-chat';
+    parsed = {
+      transcript: effectiveText,
+      reasoning: 'Conversational question with no workspace mutation required.',
+      needsClarification: false,
+      clarificationQuestion: '',
+      replyText:
+        'Doing well! Go ahead whenever you want to track an expense, reminder, grocery item, lending note, or quick math.',
+      conversationTitle: 'Conversation',
+      operations: [],
+      v2Output: {
+        actions: [
+          {
+            intent: 'general_chat',
+            entities: {},
+            source_span: effectiveText,
+            confidence: 0.95,
             needs_clarification: false,
             clarification_question: null,
           },
@@ -2471,7 +2747,8 @@ export async function processAssistantCommand(params: {
       v2Output: fastDeterministicMatch.v2Output,
     };
   } else if (hasGeminiKey) {
-    const workspaceSnapshot = buildWorkspaceSnapshot(defaultCurrency);
+    const snap = getWorkspaceSnapshotWithCache(defaultCurrency);
+    snapshotCacheHit = snap.cacheHit;
     modelUsed = getConfiguredIntentModel();
 
     try {
@@ -2484,7 +2761,7 @@ export async function processAssistantCommand(params: {
         language: activeLanguage,
         currency: defaultCurrency,
         recentContext,
-        workspaceSnapshot,
+        workspaceSnapshot: snap.snapshot,
         knowledgeContext,
         learningMemoryHints,
         timezone: activeTimezone,
@@ -2492,6 +2769,7 @@ export async function processAssistantCommand(params: {
       });
       intentParsingMs = geminiResult.intentParsingMs;
       modelUsed = geminiResult.modelUsed;
+      geminiContextCacheHit = Boolean(geminiResult.contextCacheHit);
       parsed = {
         transcript: geminiResult.transcript,
         reasoning: geminiResult.reasoning,
@@ -2506,6 +2784,41 @@ export async function processAssistantCommand(params: {
         intentParsingMs: geminiResult.intentParsingMs,
       };
 
+      // Guard against Gemini returning a generic greeting loop or empty fallback instead of intent routing
+      if (
+        parsed.operations.length === 0 &&
+        (isDisallowedGenericGreeting(parsed.replyText) ||
+          (!parsed.needsClarification &&
+            parsed.v2Output.actions.every(
+              (a) => a.intent === 'unknown_or_clarify' || a.intent === 'general_chat'
+            )))
+      ) {
+        const rescuedDet = runDeterministicUtteranceMatch(0.8);
+        const rescuedKb = !rescuedDet ? runOfflineKbFallback() : null;
+        if (rescuedDet) {
+          validationWarnings.push('Rescued generic/empty Gemini response via deterministic parser.');
+          modelUsed = `${modelUsed}+deterministic-rescue`;
+          parsed = {
+            transcript: rescuedDet.transcript,
+            reasoning: rescuedDet.reasoning,
+            needsClarification: rescuedDet.needsClarification,
+            clarificationQuestion: rescuedDet.clarificationQuestion,
+            replyText: rescuedDet.replyText,
+            conversationTitle: rescuedDet.conversationTitle,
+            operations: rescuedDet.operations,
+            v2Output: rescuedDet.v2Output,
+          };
+        } else if (rescuedKb) {
+          validationWarnings.push('Rescued generic/empty Gemini response via offline KB fallback.');
+          modelUsed = `${modelUsed}+kb-rescue`;
+          parsed = rescuedKb.parsed;
+        } else if (isDisallowedGenericGreeting(parsed.replyText) || !parsed.replyText.trim()) {
+          parsed = buildClarificationFallbackPayload(
+            'Replaced disallowed generic greeting from model with transcript-preserving clarification.'
+          );
+        }
+      }
+
       processSteps.push({
         content:
           parsed.reasoning ||
@@ -2514,42 +2827,45 @@ export async function processAssistantCommand(params: {
       });
     } catch (geminiErr: unknown) {
       const msg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      const isTransient = /\b(?:503|429|502|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|retry shortly/i.test(
-        msg
-      );
-      const transientDeterministic = isTransient ? runDeterministicUtteranceMatch(0.85) : null;
-      const transientKbFallback =
-        isTransient && !transientDeterministic ? runOfflineKbFallback() : null;
-      if (transientDeterministic) {
-        console.warn('[Gemini Transient Fallback] Using deterministic parser due to:', msg);
+      const rescuedDeterministic = runDeterministicUtteranceMatch(0.8);
+      const rescuedKbFallback = !rescuedDeterministic ? runOfflineKbFallback() : null;
+      if (rescuedDeterministic) {
+        console.warn('[Gemini Fallback] Using deterministic parser due to:', msg);
         intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
         modelUsed = 'deterministic-fallback';
         processSteps.push({
-          content: `Segmented ${transientDeterministic.v2Output.actions.length} action(s) (${transientDeterministic.ruleLabel})`,
+          content: `Segmented ${rescuedDeterministic.v2Output.actions.length} action(s) (${rescuedDeterministic.ruleLabel})`,
           status: 'completed',
         });
         parsed = {
-          transcript: transientDeterministic.transcript,
-          reasoning: transientDeterministic.reasoning,
-          needsClarification: transientDeterministic.needsClarification,
-          clarificationQuestion: transientDeterministic.clarificationQuestion,
+          transcript: rescuedDeterministic.transcript,
+          reasoning: rescuedDeterministic.reasoning,
+          needsClarification: rescuedDeterministic.needsClarification,
+          clarificationQuestion: rescuedDeterministic.clarificationQuestion,
           replyText:
-            accumulatedCalcOverride?.equation || transientDeterministic.replyText,
-          conversationTitle: transientDeterministic.conversationTitle,
-          operations: transientDeterministic.operations,
-          v2Output: transientDeterministic.v2Output,
+            accumulatedCalcOverride?.equation || rescuedDeterministic.replyText,
+          conversationTitle: rescuedDeterministic.conversationTitle,
+          operations: rescuedDeterministic.operations,
+          v2Output: rescuedDeterministic.v2Output,
         };
-      } else if (transientKbFallback) {
-        console.warn('[Gemini Transient Fallback] Using offline KB fallback due to:', msg);
+      } else if (rescuedKbFallback) {
+        console.warn('[Gemini Fallback] Using offline KB fallback due to:', msg);
         intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
         modelUsed = 'offline-kb-fallback';
         processSteps.push({
-          content: `Matched offline rule (${transientKbFallback.ruleLabel})`,
+          content: `Matched offline rule (${rescuedKbFallback.ruleLabel})`,
           status: 'completed',
         });
-        parsed = transientKbFallback.parsed;
+        parsed = rescuedKbFallback.parsed;
       } else {
-        throw geminiErr;
+        console.error('[Gemini Intent Failure] Preserving transcript & asking clarification:', msg);
+        intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+        modelUsed = 'clarify-fallback';
+        parsed = buildClarificationFallbackPayload(`Intent parsing fallback after error: ${msg}`);
+        processSteps.push({
+          content: 'Preserved transcript and asked for clarification after parser failure',
+          status: 'completed',
+        });
       }
     }
   } else if (offlineFallbackMatch) {
@@ -2561,9 +2877,15 @@ export async function processAssistantCommand(params: {
     });
     parsed = offlineFallbackMatch.parsed;
   } else {
-    throw new Error(
-      'AI intent parsing service is unavailable: GEMINI_API_KEY is not configured in Settings > Secrets.'
+    intentParsingMs = Math.max(1, Date.now() - intentStartedAt);
+    modelUsed = 'clarify-fallback';
+    parsed = buildClarificationFallbackPayload(
+      'Utterance did not match a deterministic rule and GEMINI_API_KEY is not configured; preserved transcript for clarification.'
     );
+    processSteps.push({
+      content: 'Preserved transcript and asked for clarification',
+      status: 'completed',
+    });
   }
 
   const persistStartedAt = Date.now();
@@ -2742,6 +3064,8 @@ export async function processAssistantCommand(params: {
       (deterministicCalc.mathSteps.length > 0 ? deterministicCalc.mathEquation : null),
     needsClarification,
     clarificationQuestion,
+    rawUserText: finalUserTranscript,
+    allowGreeting: isPureOpeningGreeting,
   });
 
   const thinkingMs = Math.max(15, Date.now() - startedAt);
@@ -2792,33 +3116,38 @@ export async function processAssistantCommand(params: {
       const act = executedActions[i];
       const matchedV2 = v2Acts[i] || v2Acts.find((v) => !v.needs_clarification);
       const confidence = matchedV2?.confidence ?? 0.92;
-      const isCorrectionAction =
-        act.actionType.endsWith('_update') ||
-        act.actionType.endsWith('_delete') ||
-        act.actionType === 'money_lent_repaid';
+      const phraseText = (matchedV2?.source_span || finalUserTranscript).trim();
       const shorthand =
         (act.editableFields.item || act.editableFields.person || act.editableFields.title || '')
           .trim()
           .toLowerCase();
 
-      recordConfirmedLearningMemory({
-        userKey: activeUserKey,
-        originalPhrase: matchedV2?.source_span || finalUserTranscript,
-        normalizedMeaning: act.summary,
-        detectedIntent: matchedV2?.intent || act.actionType,
-        extractedEntities: {
-          ...act.editableFields,
-          actionType: act.actionType,
-        },
-        userShorthand: shorthand,
-        languagePreference: activeLanguage,
-        confirmedAction: act.summary,
-        targetSection: act.targetSection,
-        category: act.editableFields.category || '',
-        confidenceScore: isCorrectionAction ? Math.max(0.95, confidence) : confidence,
-        isUserCorrection: isCorrectionAction,
-        isConfirmed: true,
-      });
+      // Only persist clean confirmed vocabulary/patterns; never pollute learning_memory with bare contextual corrections
+      const isBareCorrectionPhrase =
+        act.actionType.endsWith('_update') &&
+        /\b(?:actually|nahi|nai|instead|not)\b/i.test(phraseText) &&
+        (!shorthand || !phraseText.toLowerCase().includes(shorthand));
+
+      if (!isBareCorrectionPhrase && confidence >= 0.8) {
+        recordConfirmedLearningMemory({
+          userKey: activeUserKey,
+          originalPhrase: phraseText,
+          normalizedMeaning: act.summary,
+          detectedIntent: matchedV2?.intent || act.actionType,
+          extractedEntities: {
+            ...act.editableFields,
+            actionType: act.actionType,
+          },
+          userShorthand: shorthand,
+          languagePreference: activeLanguage,
+          confirmedAction: act.summary,
+          targetSection: act.targetSection,
+          category: act.editableFields.category || '',
+          confidenceScore: confidence,
+          isUserCorrection: false,
+          isConfirmed: true,
+        });
+      }
     }
   }
 
@@ -2827,7 +3156,18 @@ export async function processAssistantCommand(params: {
     intentParsingMs,
     actionPersistenceMs,
     totalMs: thinkingMs,
+    cacheHits: {
+      conversationContext: conversationContextCacheHit,
+      workspaceSnapshot: snapshotCacheHit,
+      geminiContext: geminiContextCacheHit,
+      learningMemoryHits: learningMemoryHints.length,
+    },
   };
+
+  const allValidationErrors = [
+    ...validationWarnings,
+    ...(needsClarification && clarificationQuestion ? [clarificationQuestion] : []),
+  ];
 
   logIntelligencePipelineRun({
     turnId: cleanIdempotencyKey || `turn-${conversationId}-${assistantMessageId}`,
@@ -2840,7 +3180,7 @@ export async function processAssistantCommand(params: {
       needs_clarification: a.needs_clarification,
     })),
     extractedEntities: (parsed.v2Output?.actions || []).map((a) => a.entities),
-    validationErrors: needsClarification && clarificationQuestion ? [clarificationQuestion] : [],
+    validationErrors: allValidationErrors,
     executionResults: executedActions.map((a) => ({
       actionType: a.actionType,
       targetSection: a.targetSection,
@@ -3093,6 +3433,8 @@ export function updateExistingActionRecord(params: {
   });
 
   runTx();
+  invalidateWorkspaceContextCache();
+  invalidateWorkspaceSnapshotCache();
   return { updatedSummary, updatedFields };
 }
 
@@ -3187,6 +3529,8 @@ export function executeLiveToolOperations(params: {
     defaultCurrency,
     geminiReply: params.replyText || '',
     language: activeLanguage,
+    rawUserText: params.userText,
+    allowGreeting: false,
   });
 
   db.prepare(`UPDATE messages SET raw_text = ?, actions_json = ? WHERE id = ?`).run(
@@ -3211,5 +3555,264 @@ export function executeLiveToolOperations(params: {
     assistantMessageId,
     executedActions,
     confirmationText,
+  };
+}
+
+export async function executeElevenLabsToolCommand(params: {
+  toolName?: string;
+  arguments?: Record<string, unknown>;
+  transcript?: string;
+  conversationId?: number | null;
+  language?: AppLanguage;
+  timezone?: string;
+  timezoneOffsetMinutes?: number;
+  idempotencyKey?: string;
+}): Promise<{
+  ok: boolean;
+  conversationId: number;
+  userMessageId?: number;
+  assistantMessageId: number;
+  transcript: string;
+  replyText: string;
+  speechResponse: string;
+  needsClarification: boolean;
+  clarificationQuestion: string | null;
+  actions: ExecutedActionRecord[];
+  v2Actions?: ProcessCommandResponse['v2Actions'];
+  data?: Record<string, unknown>;
+  timings?: ProcessCommandResponse['timings'];
+}> {
+  const args = params.arguments || {};
+  const tool = (params.toolName || '').trim().toLowerCase();
+  const profile = getProfile();
+  const defaultCurrency = profile.currency || 'INR';
+  const tzCtx = resolveTimezoneContext({
+    requestedTimezone: params.timezone,
+    requestedOffsetMinutes: params.timezoneOffsetMinutes,
+    profileTimezone: profile.timezone,
+  });
+
+  const rawTranscript = (
+    params.transcript ||
+    (typeof args.transcript === 'string' ? args.transcript : '') ||
+    (typeof args.text === 'string' ? args.text : '') ||
+    (typeof args.command === 'string' ? args.command : '') ||
+    (typeof args.utterance === 'string' ? args.utterance : '') ||
+    (typeof args.query === 'string' ? args.query : '')
+  ).trim();
+
+  // 1) Workspace read tool from ElevenLabs agent
+  if (tool === 'get_relevant_context' || tool === 'query_workspace') {
+    const context = getRelevantContextFromDb({
+      section: typeof args.section === 'string' ? args.section : 'all',
+      searchQuery: typeof args.search_query === 'string' ? args.search_query : rawTranscript || undefined,
+      conversationId: params.conversationId ?? null,
+      limit: typeof args.limit === 'number' ? args.limit : 6,
+      defaultCurrency,
+    });
+    if (rawTranscript && !args.section) {
+      const processed = await processAssistantCommand({
+        text: rawTranscript,
+        source: 'voice',
+        conversationId: params.conversationId ?? null,
+        language: params.language,
+        timezone: tzCtx.timezone,
+        timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+        idempotencyKey: params.idempotencyKey,
+      });
+      return {
+        ok: true,
+        conversationId: processed.conversationId,
+        userMessageId: processed.userMessageId,
+        assistantMessageId: processed.assistantMessageId,
+        transcript: processed.transcript,
+        replyText: processed.replyText,
+        speechResponse: processed.replyText,
+        needsClarification: processed.needsClarification,
+        clarificationQuestion: processed.clarificationQuestion,
+        actions: processed.actions,
+        v2Actions: processed.v2Actions,
+        data: context,
+        timings: processed.timings,
+      };
+    }
+
+    const summaryReply = `Expense total: ${String(context.expenseTotal || `${defaultCurrency} 0`)}. Pending lent: ${String(context.pendingLentTotal || `${defaultCurrency} 0`)}.`;
+    return {
+      ok: true,
+      conversationId: params.conversationId || 0,
+      assistantMessageId: 0,
+      transcript: rawTranscript || 'workspace_context',
+      replyText: summaryReply,
+      speechResponse: summaryReply,
+      needsClarification: false,
+      clarificationQuestion: null,
+      actions: [],
+      data: context,
+    };
+  }
+
+  // 2) Structured direct tool invocation when ElevenLabs calls entity-level SuniO tools
+  if (
+    tool === 'create_expense' ||
+    tool === 'create_reminder' ||
+    tool === 'add_grocery_item' ||
+    tool === 'record_money_lent' ||
+    tool === 'record_repayment' ||
+    tool === 'save_thought' ||
+    tool === 'correct_existing_action'
+  ) {
+    const ops: ParsedOperation[] = [];
+    if (tool === 'create_expense') {
+      const item = typeof args.item_name === 'string' ? args.item_name.trim() : typeof args.item === 'string' ? args.item.trim() : '';
+      const amount = Number(args.amount);
+      if (item && Number.isFinite(amount) && amount > 0) {
+        ops.push({
+          type: 'expense_add',
+          item,
+          amount,
+          amountPaise: Math.round(amount * 100),
+          currency: typeof args.currency === 'string' ? args.currency.toUpperCase() : defaultCurrency,
+          category: typeof args.category === 'string' ? args.category : 'Other',
+          date: tzCtx.todayYmd,
+          expense_time: tzCtx.localTimeHm,
+        });
+      }
+    } else if (tool === 'create_reminder') {
+      const title = typeof args.title === 'string' ? args.title.trim() : '';
+      const dueRaw =
+        (typeof args.scheduled_at === 'string' && args.scheduled_at) ||
+        (typeof args.due_at === 'string' && args.due_at) ||
+        '';
+      const smart = parseSmartReminderTime(dueRaw || rawTranscript || title, tzCtx.timezoneOffsetMinutes);
+      if (title) {
+        ops.push({
+          type: 'reminder_add',
+          title,
+          due_at:
+            dueRaw && !Number.isNaN(Date.parse(dueRaw))
+              ? new Date(dueRaw).toISOString()
+              : smart || new Date(Date.now() + 3600000).toISOString(),
+        });
+      }
+    } else if (tool === 'add_grocery_item') {
+      const item = typeof args.item_name === 'string' ? args.item_name.trim() : typeof args.item === 'string' ? args.item.trim() : '';
+      const qtyNum = args.quantity !== undefined && args.quantity !== null ? String(args.quantity).trim() : '';
+      const unitStr = typeof args.unit === 'string' ? args.unit.trim() : '';
+      const qtyDisplay = qtyNum && unitStr ? `${qtyNum} ${unitStr}` : qtyNum || unitStr;
+      if (item) {
+        ops.push({
+          type: 'grocery_add',
+          item,
+          quantity: qtyDisplay,
+          quantityValue: typeof args.quantity === 'number' ? args.quantity : undefined,
+          unit: unitStr || undefined,
+          needed_date:
+            typeof args.needed_on_local_date === 'string' ? args.needed_on_local_date : undefined,
+          category: 'Groceries',
+        });
+      }
+    } else if (tool === 'record_money_lent') {
+      const person = typeof args.person_name === 'string' ? args.person_name.trim() : typeof args.person === 'string' ? args.person.trim() : '';
+      const amount = Number(args.amount);
+      if (person && Number.isFinite(amount) && amount > 0) {
+        ops.push({
+          type: 'money_lent_add',
+          person,
+          amount,
+          amountPaise: Math.round(amount * 100),
+          currency: typeof args.currency === 'string' ? args.currency.toUpperCase() : defaultCurrency,
+          date: tzCtx.todayYmd,
+        });
+      }
+    } else if (tool === 'record_repayment') {
+      const person = typeof args.person_name === 'string' ? args.person_name.trim() : typeof args.person === 'string' ? args.person.trim() : '';
+      if (person) {
+        ops.push({
+          type: 'money_lent_repaid',
+          person,
+          matchQuery: person,
+        });
+      }
+    } else if (tool === 'save_thought') {
+      const content = typeof args.content === 'string' ? args.content.trim() : typeof args.notes === 'string' ? args.notes.trim() : '';
+      if (content) {
+        ops.push({
+          type: 'thought_add',
+          content,
+          topic: typeof args.topic === 'string' ? args.topic : 'General',
+        });
+      }
+    }
+
+    if (ops.length > 0) {
+      const started = Date.now();
+      const liveRes = executeLiveToolOperations({
+        operations: ops,
+        conversationId: params.conversationId ?? null,
+        userText: rawTranscript || undefined,
+        language: params.language,
+        timezone: tzCtx.timezone,
+        timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+      });
+      const totalMs = Math.max(1, Date.now() - started);
+      return {
+        ok: true,
+        conversationId: liveRes.conversationId,
+        assistantMessageId: liveRes.assistantMessageId,
+        transcript: rawTranscript || liveRes.confirmationText,
+        replyText: liveRes.confirmationText,
+        speechResponse: liveRes.confirmationText,
+        needsClarification: false,
+        clarificationQuestion: null,
+        actions: liveRes.executedActions,
+        timings: {
+          transcriptionMs: 0,
+          intentParsingMs: 0,
+          actionPersistenceMs: totalMs,
+          totalMs,
+        },
+      };
+    }
+  }
+
+  // 3) Default / full NLP path: route any transcript/utterance through the unified SuniO backend action engine
+  if (!rawTranscript) {
+    return {
+      ok: false,
+      conversationId: params.conversationId || 0,
+      assistantMessageId: 0,
+      transcript: '',
+      replyText: 'I did not receive a transcript or action details to process.',
+      speechResponse: 'Could you please repeat that?',
+      needsClarification: true,
+      clarificationQuestion: 'Could you please repeat what you wanted me to do?',
+      actions: [],
+    };
+  }
+
+  const processed = await processAssistantCommand({
+    text: rawTranscript,
+    source: 'voice',
+    conversationId: params.conversationId ?? null,
+    language: params.language,
+    timezone: tzCtx.timezone,
+    timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+    idempotencyKey: params.idempotencyKey,
+  });
+
+  return {
+    ok: true,
+    conversationId: processed.conversationId,
+    userMessageId: processed.userMessageId,
+    assistantMessageId: processed.assistantMessageId,
+    transcript: processed.transcript,
+    replyText: processed.replyText,
+    speechResponse: processed.replyText,
+    needsClarification: processed.needsClarification,
+    clarificationQuestion: processed.clarificationQuestion,
+    actions: processed.actions,
+    v2Actions: processed.v2Actions,
+    timings: processed.timings,
   };
 }

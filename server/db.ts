@@ -429,8 +429,8 @@ export function initDatabase(): void {
     );
     insertEx.run(
       'Hinglish',
-      'Aaj 60 rupaye aloo par kharch hue. Rahul ko 500 udhaar diye. Kal 8 baje dawai yaad dilana. Aur bread grocery mein add kar do.',
-      'Emit 4 actions: expense_add(Aloo, 60), money_lent_add(Rahul, 500), reminder_add(Dawai / Take medicine, tomorrow 08:00 local), grocery_add(Bread).',
+      'Aaj 60 rupaye aloo par kharch hue. Rajeyo ko 500 udhaar diye. Kal 8 baje dawai yaad dilana. Aur bread grocery mein add kar do.',
+      'Emit 4 actions: expense_add(Aloo, 60), money_lent_add(Rajeyo, 500), reminder_add(Dawai / Take medicine, tomorrow 08:00 local), grocery_add(Bread).',
       now
     );
     insertEx.run(

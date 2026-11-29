@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowRight, Bell, Check, CheckCheck, Clock, Inbox } from 'lucide-react';
 import type { InboxEventRecord, WorkspaceSection } from '../types';
-import { SplitHeading } from './Two26Motion';
+import { SplitHeading } from './SunioMotion';
 
 interface InboxViewProps {
   items: InboxEventRecord[];

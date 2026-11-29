@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Verified Two26 Reference Fonts */
+/* Verified Sunio Typography */
 @font-face {
   font-family: 'Mdnichrometest';
   src: url('https://cdn.prod.website-files.com/6aaad679fdb9d914f7f52049/6aaad679fdb9d914f7f52051_MDNichromeTest-Bold.woff') format('woff');
@@ -65,6 +65,13 @@ body {
   font-weight: 400;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar {
+  display: none;
 }
 
 .app-sidebar {
@@ -103,11 +110,12 @@ body {
 .main-workspace {
   position: relative;
   isolation: isolate;
+  z-index: 1;
   margin-left: var(--sidebar-width);
   min-height: 100dvh;
   height: 100dvh;
   overflow-y: auto;
-  background: var(--main-bg);
+  background: transparent;
   transition: margin-left 220ms ease;
 }
 
@@ -160,7 +168,7 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* SplitText line overflow mask from Two26 design DNA */
+/* SplitText line overflow mask for Sunio display headings */
 .split-mask-line {
   overflow: hidden;
   display: block;
@@ -183,6 +191,135 @@ body {
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.24);
+}
+
+/* Scrollbar hiding + dynamic edge fade for scrollable containers */
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+@property --scroll-fade-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --scroll-fade-bottom {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --scroll-fade-left {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --scroll-fade-right {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes scroll-fade-y {
+  0% {
+    --scroll-fade-top: 0px;
+    --scroll-fade-bottom: var(--scroll-fade-size, 28px);
+  }
+  5%,
+  95% {
+    --scroll-fade-top: var(--scroll-fade-size, 28px);
+    --scroll-fade-bottom: var(--scroll-fade-size, 28px);
+  }
+  100% {
+    --scroll-fade-top: var(--scroll-fade-size, 28px);
+    --scroll-fade-bottom: 0px;
+  }
+}
+
+@keyframes scroll-fade-x {
+  0% {
+    --scroll-fade-left: 0px;
+    --scroll-fade-right: var(--scroll-fade-size, 24px);
+  }
+  5%,
+  95% {
+    --scroll-fade-left: var(--scroll-fade-size, 24px);
+    --scroll-fade-right: var(--scroll-fade-size, 24px);
+  }
+  100% {
+    --scroll-fade-left: var(--scroll-fade-size, 24px);
+    --scroll-fade-right: 0px;
+  }
+}
+
+.scroll-fade {
+  --scroll-fade-size: 28px;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--scroll-fade-top),
+    #000 calc(100% - var(--scroll-fade-bottom)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--scroll-fade-top),
+    #000 calc(100% - var(--scroll-fade-bottom)),
+    transparent 100%
+  );
+}
+
+.scroll-fade-x,
+.scroll-fade.overflow-x-auto {
+  --scroll-fade-size: 24px;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--scroll-fade-left),
+    #000 calc(100% - var(--scroll-fade-right)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--scroll-fade-left),
+    #000 calc(100% - var(--scroll-fade-right)),
+    transparent 100%
+  );
+}
+
+@supports (animation-timeline: scroll()) {
+  .scroll-fade {
+    animation: scroll-fade-y linear both;
+    animation-timeline: scroll(self y);
+  }
+
+  .scroll-fade-x,
+  .scroll-fade.overflow-x-auto {
+    animation: scroll-fade-x linear both;
+    animation-timeline: scroll(self x);
+  }
+}
+
+@supports not (animation-timeline: scroll()) {
+  .scroll-fade {
+    --scroll-fade-top: 16px;
+    --scroll-fade-bottom: 16px;
+  }
+
+  .scroll-fade-x,
+  .scroll-fade.overflow-x-auto {
+    --scroll-fade-left: 16px;
+    --scroll-fade-right: 16px;
+  }
 }
 
 /* Thinking shimmer sweep for MarkerContent */
@@ -538,8 +675,211 @@ body {
   border: 0;
 }
 
+/* VoicePill styles */
+.voice-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: var(--vp-size, 28px);
+  height: var(--vp-size, 28px);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vp-icon, #a1a1aa);
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  flex-shrink: 0;
+  transform: translateX(var(--vp-slide, 0px)) scale(1);
+  transition:
+    width var(--vp-open, 200ms) cubic-bezier(0.23, 1, 0.32, 1),
+    transform 140ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 150ms ease;
+}
+
+.voice-pill::after {
+  content: '';
+  position: absolute;
+  inset: calc(var(--vp-hit, 0px) * -1);
+}
+
+.voice-pill[data-state='listening'] {
+  width: calc(var(--vp-size, 28px) + var(--vp-extra, 0px) + var(--vp-reach, 8px));
+}
+
+.voice-pill[data-pressed] {
+  transform: translateX(var(--vp-slide, 0px)) scale(var(--vp-press, 0.95));
+}
+
+.voice-pill[data-sliding] {
+  transition: width var(--vp-open, 200ms) cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.voice-pill:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.voice-pill:focus {
+  outline: none;
+}
+
+.voice-pill__capsule {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--vp-radius, 9999px);
+  background: var(--vp-bg, #27272a);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+  transition:
+    background-color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.voice-pill:not(:disabled):hover .voice-pill__capsule {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.voice-pill:focus-visible .voice-pill__capsule {
+  box-shadow:
+    0 0 0 2px rgba(47, 107, 255, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.voice-pill[data-state='listening'] .voice-pill__capsule {
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 4px 16px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.voice-pill[data-sliding] .voice-pill__capsule {
+  border-color: color-mix(in srgb, #ef4444 calc(var(--vp-cancel, 0) * 75%), rgba(255, 255, 255, 0.22));
+}
+
+.voice-pill__wave {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: var(--vp-wave-w, 53px);
+  height: calc(var(--vp-size, 28px) - 8px);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 1;
+  transition: opacity 140ms ease;
+}
+
+.voice-pill[data-state='listening'] .voice-pill__wave {
+  opacity: 1;
+}
+
+.voice-pill[data-sliding] .voice-pill__wave {
+  opacity: calc(1 - var(--vp-cancel, 0) * 0.9);
+}
+
+.voice-pill__cancel {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--vp-time-size, 10px);
+  font-weight: 500;
+  color: #f87171;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.voice-pill[data-sliding] .voice-pill__cancel {
+  opacity: max(0.4, var(--vp-cancel, 0));
+}
+
+.voice-pill__time {
+  position: relative;
+  z-index: 1;
+  width: 0;
+  overflow: hidden;
+  text-align: right;
+  font-size: var(--vp-time-size, 10px);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--vp-accent, #f5f5f5);
+  opacity: 0;
+  margin-right: 0;
+  pointer-events: none;
+  transition:
+    width var(--vp-open, 200ms) cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 140ms ease,
+    margin-right var(--vp-open, 200ms) cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.voice-pill[data-state='listening'][data-time] .voice-pill__time {
+  width: var(--vp-clock-w, 29px);
+  opacity: 0.9;
+  margin-right: 2px;
+}
+
+.voice-pill[data-sliding] .voice-pill__time {
+  opacity: calc(1 - var(--vp-cancel, 0));
+}
+
+.voice-pill__glyph {
+  position: relative;
+  z-index: 2;
+  width: var(--vp-size, 28px);
+  height: var(--vp-size, 28px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.voice-pill__mic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--vp-icon, #a1a1aa);
+  transition: opacity 140ms ease, transform 160ms ease, color 140ms ease;
+}
+
+.voice-pill:not(:disabled):hover .voice-pill__mic {
+  color: var(--vp-accent, #f5f5f5);
+}
+
+.voice-pill[data-state='listening'] .voice-pill__mic {
+  opacity: 0;
+  transform: scale(0.5);
+}
+
+.voice-pill__stop {
+  position: absolute;
+  width: var(--vp-stop, 9px);
+  height: var(--vp-stop, 9px);
+  border-radius: 2.5px;
+  background: var(--vp-accent, #f5f5f5);
+  opacity: 0;
+  transform: scale(0.5);
+  transition: opacity 140ms ease, transform 160ms ease;
+}
+
+.voice-pill[data-state='listening'] .voice-pill__stop {
+  opacity: 1;
+  transform: scale(1);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *,
+  *:not(.scroll-fade):not(.scroll-fade-x),
   *::before,
   *::after {
     animation-duration: 0.01ms !important;

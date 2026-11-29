@@ -100,7 +100,7 @@ export function DialogContent({
     >
       <div
         ref={contentRef}
-        className={`relative w-full max-w-[520px] rounded-2xl bg-[#303030] border border-[#383838] p-5 text-white shadow-2xl ${className}`}
+        className={`relative w-full max-w-[520px] max-h-[90dvh] scroll-fade scrollbar-none overflow-y-auto rounded-2xl bg-[#303030] border border-[#383838] p-5 text-white shadow-2xl ${className}`}
       >
         <button
           type="button"

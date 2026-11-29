@@ -108,12 +108,12 @@
   {
     "test_id": "T006",
     "language": "hi-Latn",
-    "utterance": "Rahul ko 500 rupaye udhaar diye",
+    "utterance": "Rajeyo ko 500 rupaye udhaar diye",
     "expected_actions": [
       {
         "intent": "lend_money",
         "entities": {
-          "person": "Rahul",
+          "person": "Rajeyo",
           "amount_paise": 50000
         }
       }

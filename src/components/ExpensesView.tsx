@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { ExpenseRecord } from '../types';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import { MagneticButton, SplitHeading } from './SunioMotion';
 
 interface ExpensesViewProps {
   items: ExpenseRecord[];
@@ -204,7 +204,7 @@ export function ExpensesView({
 
       {/* Category Filter Tabs */}
       {items.length > 0 && (
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <div className="flex items-center gap-1.5 scroll-fade scrollbar-none overflow-x-auto pb-1">
           {CATEGORIES.filter((cat) => cat === 'All' || byCategory[cat]).map((cat) => (
             <button
               key={cat}

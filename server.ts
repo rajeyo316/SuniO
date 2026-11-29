@@ -23,11 +23,14 @@ import {
   updateProfile,
 } from './server/db.ts';
 import {
+  executeElevenLabsToolCommand,
   invalidateConversationContextCache,
+  invalidateWorkspaceSnapshotCache,
   processAssistantCommand,
   transcribeAudioWithGemini35,
   updateExistingActionRecord,
 } from './server/actionEngine.ts';
+import { invalidateWorkspaceContextCache } from './server/conversationIntelligence.ts';
 import { getKnowledgeBaseStats, initKnowledgeBase } from './server/knowledgeBase.ts';
 import {
   clearLearningMemoryForUser,
@@ -59,6 +62,7 @@ import {
   ElevenLabsConfigError,
   createElevenLabsSignedSession,
   getElevenLabsStatus,
+  prewarmElevenLabsSession,
 } from './server/elevenlabs.ts';
 import type { ActionTargetSection, AppLanguage } from './src/types.ts';
 
@@ -79,6 +83,7 @@ async function startServer(): Promise<void> {
   initDatabase();
   initKnowledgeBase();
   startReminderScheduler();
+  prewarmElevenLabsSession();
 
   const app = express();
   app.use(
@@ -443,6 +448,8 @@ async function startServer(): Promise<void> {
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'expense_add', 'expenses', ?, ?, ?)`
     ).run(id, `${item.trim()} (${cur} ${amount.toFixed(2)})`, now);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
 
     res.status(201).json(listExpenses());
   });
@@ -473,6 +480,8 @@ async function startServer(): Promise<void> {
       return;
     }
     db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.json(listExpenses());
   });
 
@@ -511,6 +520,8 @@ async function startServer(): Promise<void> {
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'reminder_add', 'reminders', ?, ?, ?)`
     ).run(id, title.trim(), now);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.status(201).json(listReminders());
   });
 
@@ -536,6 +547,8 @@ async function startServer(): Promise<void> {
           | undefined;
         if (row) scheduleReminderNotification(id, row.due_at);
       }
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
     }
     if (title !== undefined || due_at !== undefined) {
       updateExistingActionRecord({
@@ -558,6 +571,8 @@ async function startServer(): Promise<void> {
     }
     clearScheduledReminderTimer(id);
     db.prepare(`DELETE FROM reminders WHERE id = ?`).run(id);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.json(listReminders());
   });
 
@@ -596,6 +611,8 @@ async function startServer(): Promise<void> {
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'grocery_add', 'grocery', ?, ?, ?)`
     ).run(id, quantity?.trim() ? `${item.trim()} (${quantity.trim()})` : item.trim(), now);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.status(201).json(listGroceries());
   });
 
@@ -619,6 +636,8 @@ async function startServer(): Promise<void> {
         now,
         id
       );
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
     }
     if (
       item !== undefined ||
@@ -642,6 +661,8 @@ async function startServer(): Promise<void> {
       return;
     }
     db.prepare(`DELETE FROM groceries WHERE id = ?`).run(id);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.json(listGroceries());
   });
 
@@ -675,6 +696,8 @@ async function startServer(): Promise<void> {
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'money_lent_add', 'money_lent', ?, ?, ?)`
     ).run(id, `${person.trim()} (${cur} ${amount.toFixed(2)})`, now);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.status(201).json(listMoneyLent());
   });
 
@@ -698,6 +721,8 @@ async function startServer(): Promise<void> {
         now,
         id
       );
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
     }
     if (person !== undefined || amount !== undefined || date !== undefined) {
       updateExistingActionRecord({
@@ -716,6 +741,8 @@ async function startServer(): Promise<void> {
       return;
     }
     db.prepare(`DELETE FROM money_lent WHERE id = ?`).run(id);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.json(listMoneyLent());
   });
 
@@ -739,6 +766,8 @@ async function startServer(): Promise<void> {
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'thought_add', 'thoughts', ?, ?, ?)`
     ).run(id, content.trim(), now);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.status(201).json(listThoughts());
   });
 
@@ -768,6 +797,8 @@ async function startServer(): Promise<void> {
       return;
     }
     db.prepare(`DELETE FROM thoughts WHERE id = ?`).run(id);
+    invalidateWorkspaceContextCache();
+    invalidateWorkspaceSnapshotCache();
     res.json(listThoughts());
   });
 
@@ -883,10 +914,11 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/elevenlabs/session', async (_req: Request, res: Response) => {
+  app.post('/api/elevenlabs/session', async (req: Request, res: Response) => {
     res.type('application/json');
     try {
-      const session = await createElevenLabsSignedSession();
+      const forceRefresh = Boolean((req.body as { forceRefresh?: boolean } | undefined)?.forceRefresh);
+      const session = await createElevenLabsSignedSession({ forceRefresh });
       res.json(session);
     } catch (err: unknown) {
       if (err instanceof ElevenLabsConfigError) {
@@ -899,6 +931,61 @@ async function startServer(): Promise<void> {
       const message =
         err instanceof Error ? err.message : 'Unable to start ElevenLabs session.';
       res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/elevenlabs/tool', async (req: Request, res: Response) => {
+    res.type('application/json');
+    try {
+      const body = (req.body || {}) as {
+        toolName?: string;
+        tool_name?: string;
+        arguments?: Record<string, unknown>;
+        parameters?: Record<string, unknown>;
+        transcript?: string;
+        text?: string;
+        command?: string;
+        utterance?: string;
+        query?: string;
+        conversationId?: number | string | null;
+        conversation_id?: number | string | null;
+        language?: AppLanguage;
+        timezone?: string;
+        timezoneOffsetMinutes?: number;
+        idempotencyKey?: string;
+      };
+
+      const language = body.language;
+      if (language && !VALID_LANGUAGES.includes(language)) {
+        res.status(400).json({ error: 'Unsupported language.' });
+        return;
+      }
+
+      const rawConvId = body.conversationId ?? body.conversation_id;
+      const conversationId =
+        typeof rawConvId === 'number' && Number.isFinite(rawConvId)
+          ? rawConvId
+          : typeof rawConvId === 'string' && /^\d+$/.test(rawConvId.trim())
+          ? Number(rawConvId.trim())
+          : null;
+
+      const result = await executeElevenLabsToolCommand({
+        toolName: body.toolName || body.tool_name,
+        arguments: body.arguments || body.parameters || (req.body as Record<string, unknown>),
+        transcript: body.transcript || body.text || body.command || body.utterance || body.query,
+        conversationId,
+        language,
+        timezone: body.timezone?.trim() || getProfile().timezone || 'Asia/Kolkata',
+        timezoneOffsetMinutes:
+          typeof body.timezoneOffsetMinutes === 'number' ? body.timezoneOffsetMinutes : undefined,
+        idempotencyKey: body.idempotencyKey,
+      });
+
+      res.json(result);
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to execute ElevenLabs tool command.';
+      res.status(500).json({ ok: false, error: message });
     }
   });
 

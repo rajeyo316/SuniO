@@ -12,7 +12,7 @@ import { RemindersView } from './components/RemindersView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { ThoughtsView } from './components/ThoughtsView';
-import { SunioLogo, MorphSidebarToggle } from './components/Two26Motion';
+import { SunioLogo, MorphSidebarToggle } from './components/SunioMotion';
 import type {
   AppLanguage,
   Conversation,
@@ -40,7 +40,7 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 
 export default function App() {
   const [showHelloLoader, setShowHelloLoader] = useState(true);
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>('home');
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('conversation');
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -398,8 +398,33 @@ export default function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
+      {activeSection !== 'settings' && (
+        <div
+          aria-hidden="true"
+          className={`aurora-workspace-layer ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}
+        >
+          <Aurora
+            colorStops={['#1e40af', '#296cff', '#5A4CF5', '#38bdf8']}
+            amplitude={0.85}
+            blend={0.55}
+            height={0.48}
+            speed={0.7}
+            glow={0.55}
+            scale={1.05}
+            brightness={0.9}
+            layers={2}
+            direction="top"
+            opacity={0.45}
+            mouseInteraction
+            intro
+            lightMode={false}
+            dpr={1.25}
+          />
+        </div>
+      )}
+
       <main
-        className={`main-workspace min-w-0 bg-[#000000] ${
+        className={`main-workspace scroll-fade scrollbar-none min-w-0 bg-transparent ${
           sidebarCollapsed ? 'is-sidebar-collapsed' : ''
         }`}
       >
@@ -509,30 +534,6 @@ export default function App() {
           />
         )}
 
-        {activeSection !== 'settings' && (
-          <div
-            aria-hidden="true"
-            className={`aurora-workspace-layer ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}
-          >
-            <Aurora
-              colorStops={['#1e40af', '#296cff', '#5A4CF5', '#38bdf8']}
-              amplitude={0.85}
-              blend={0.55}
-              height={0.48}
-              speed={0.7}
-              glow={0.55}
-              scale={1.05}
-              brightness={0.9}
-              layers={2}
-              direction="top"
-              opacity={0.45}
-              mouseInteraction
-              intro
-              lightMode={false}
-              dpr={1.25}
-            />
-          </div>
-        )}
       </main>
     </div>
   );

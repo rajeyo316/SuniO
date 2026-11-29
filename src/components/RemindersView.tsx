@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, Check, Plus, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import type { NotificationStatusInfo, ReminderRecord } from '../types';
-import { MagneticButton, SplitHeading } from './Two26Motion';
+import { MagneticButton, SplitHeading } from './SunioMotion';
 
 interface RemindersViewProps {
   items: ReminderRecord[];
@@ -177,7 +177,7 @@ export function RemindersView({
       )}
 
       {/* Segmented Tabs: Upcoming / Overdue / Completed */}
-      <div className="flex items-center gap-2 border-b border-[#383838] pb-3">
+      <div className="flex items-center gap-2 border-b border-[#383838] pb-3 scroll-fade scrollbar-none overflow-x-auto">
         {(
           [
             { id: 'upcoming', label: 'Upcoming', count: upcoming.length },

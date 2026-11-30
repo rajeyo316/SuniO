@@ -8,6 +8,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import {
   db,
+  getActiveDatabase,
   getBackgroundJob,
   getConversationMessages,
   getProfile,
@@ -28,6 +29,7 @@ import {
   updateProfile,
 } from './server/db.ts';
 import {
+  assertDurablePersistenceConfigured,
   confirmReviewedDocumentActions,
   discardPendingDraftActions,
   executeElevenLabsToolCommand,
@@ -90,7 +92,11 @@ import {
 } from './server/jobWorker.ts';
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TURN } from './server/documentSecurity.ts';
 import { flushCloudSnapshotIfDirty } from './server/dbSnapshotSync.ts';
-import { getDatabasePersistenceMode, isServerlessRuntime } from './server/runtimeEnv.ts';
+import {
+  getDatabasePersistenceMode,
+  isPersistentDatabaseConfigured,
+  isServerlessRuntime,
+} from './server/runtimeEnv.ts';
 import type {
   ActionTargetSection,
   AppLanguage,
@@ -122,7 +128,23 @@ const documentUploadMiddleware = multer({
 let appSingletonPromise: Promise<express.Express> | null = null;
 
 export async function flushDatabaseSnapshotIfNeeded(): Promise<void> {
-  await flushCloudSnapshotIfDirty(db);
+  await flushCloudSnapshotIfDirty(getActiveDatabase());
+}
+
+function isPersistenceConfigError(message: string): boolean {
+  return /not configured for serverless|persistence is not configured/i.test(message);
+}
+
+function handlePersistenceCheck(res: Response): boolean {
+  try {
+    assertDurablePersistenceConfigured();
+    return true;
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error ? err.message : 'Database persistence is not configured.';
+    res.status(503).json({ ok: false, error: sanitizeUserFacingText(message) });
+    return false;
+  }
 }
 
 export async function createApp(): Promise<express.Express> {
@@ -181,11 +203,20 @@ export async function createApp(): Promise<express.Express> {
 
     app.get('/api/health', (_req: Request, res: Response) => {
       const elevenLabs = getElevenLabsStatus();
+      const dbPersistence = getDatabasePersistenceMode();
+      const persistentStorageConfigured = isPersistentDatabaseConfigured();
       res.json({
         ok: true,
         runtime: isServerlessRuntime() ? 'serverless' : 'node-server',
         websocketSupported: !isServerlessRuntime(),
-        dbPersistence: getDatabasePersistenceMode(),
+        dbPersistence,
+        persistentStorageConfigured,
+        ...(dbPersistence === 'tmp-ephemeral'
+          ? {
+              persistenceWarning:
+                'Serverless ephemeral /tmp storage active without cloud snapshot env vars (BLOB_READ_WRITE_TOKEN, UPSTASH_REDIS_REST_*, KV_REST_API_*, or FIREBASE_DATABASE_URL).',
+            }
+          : {}),
         geminiConfigured: hasConfiguredGeminiApiKey(),
         elevenLabsConfigured: elevenLabs.configured,
         timestamp: new Date().toISOString(),
@@ -390,7 +421,14 @@ export async function createApp(): Promise<express.Express> {
         /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit|Settings > Secrets/i.test(
           rawMessage
         );
-      res.status(isValidationError ? 400 : isUnavailable ? 424 : 500).json({ error: message });
+      const statusCode = isPersistenceConfigError(rawMessage)
+        ? 503
+        : isValidationError
+        ? 400
+        : isUnavailable
+        ? 424
+        : 500;
+      res.status(statusCode).json({ error: message });
     }
   });
 
@@ -447,7 +485,9 @@ export async function createApp(): Promise<express.Express> {
       res.json(confirmed);
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : 'Unable to confirm items.';
-      const status = /not found/i.test(rawMessage)
+      const status = isPersistenceConfigError(rawMessage)
+        ? 503
+        : /not found/i.test(rawMessage)
         ? 404
         : /discarded|already confirmed/i.test(rawMessage)
         ? 409
@@ -682,6 +722,7 @@ export async function createApp(): Promise<express.Express> {
     }
 
     try {
+      assertDurablePersistenceConfigured();
       const { assistantMessageId, updates } = req.body as {
         assistantMessageId?: number;
         updates: Record<string, unknown>;
@@ -697,7 +738,7 @@ export async function createApp(): Promise<express.Express> {
       res.json({ ok: true, ...result });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to update record.';
-      res.status(404).json({ error: message });
+      res.status(isPersistenceConfigError(message) ? 503 : 404).json({ error: message });
     }
   });
 
@@ -707,6 +748,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/expenses', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const {
       item,
       amount,
@@ -784,6 +826,13 @@ export async function createApp(): Promise<express.Express> {
         now
       );
     const id = Number(info.lastInsertRowid);
+    const verified = db.prepare(`SELECT id FROM expenses WHERE id = ?`).get(id) as
+      | { id: number }
+      | undefined;
+    if (!verified) {
+      res.status(500).json({ error: 'Expense could not be verified in database after save.' });
+      return;
+    }
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'expense_add', 'expenses', ?, ?, ?)`
@@ -795,6 +844,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.patch('/api/expenses/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid expense ID.' });
@@ -814,6 +864,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/expenses/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid expense ID.' });
@@ -831,6 +882,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/reminders', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const { title, due_at, timezone, timezoneOffsetMinutes } = req.body as {
       title?: string;
       due_at?: string;
@@ -855,7 +907,21 @@ export async function createApp(): Promise<express.Express> {
       )
       .run(title.trim(), dueIso, tzCtx.timezone, tzCtx.timezoneOffsetMinutes, now, now);
     const id = Number(info.lastInsertRowid);
+    const verified = db.prepare(`SELECT id FROM reminders WHERE id = ?`).get(id) as
+      | { id: number }
+      | undefined;
+    if (!verified) {
+      res.status(500).json({ error: 'Reminder could not be verified in database after save.' });
+      return;
+    }
     scheduleReminderNotification(id, dueIso);
+    const verifiedSched = db
+      .prepare(`SELECT id FROM notification_schedules WHERE reminder_id = ? LIMIT 1`)
+      .get(id) as { id: number } | undefined;
+    if (!verifiedSched) {
+      res.status(500).json({ error: 'Reminder schedule could not be verified after save.' });
+      return;
+    }
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'reminder_add', 'reminders', ?, ?, ?)`
@@ -866,6 +932,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.patch('/api/reminders/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid reminder ID.' });
@@ -904,6 +971,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/reminders/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid reminder ID.' });
@@ -922,6 +990,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/grocery', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const { item, quantity, needed_date, category } = req.body as {
       item?: string;
       quantity?: string;
@@ -947,6 +1016,13 @@ export async function createApp(): Promise<express.Express> {
         now
       );
     const id = Number(info.lastInsertRowid);
+    const verified = db.prepare(`SELECT id FROM groceries WHERE id = ?`).get(id) as
+      | { id: number }
+      | undefined;
+    if (!verified) {
+      res.status(500).json({ error: 'Grocery item could not be verified in database after save.' });
+      return;
+    }
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'grocery_add', 'grocery', ?, ?, ?)`
@@ -957,6 +1033,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.patch('/api/grocery/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid grocery ID.' });
@@ -995,6 +1072,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/grocery/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid grocery ID.' });
@@ -1012,6 +1090,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/money-lent', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const { person, amount, currency, date, note } = req.body as {
       person?: string;
       amount?: number;
@@ -1032,6 +1111,13 @@ export async function createApp(): Promise<express.Express> {
       )
       .run(person.trim(), amount, cur, date?.trim() || now.slice(0, 10), note?.trim() || '', now, now);
     const id = Number(info.lastInsertRowid);
+    const verified = db.prepare(`SELECT id FROM money_lent WHERE id = ?`).get(id) as
+      | { id: number }
+      | undefined;
+    if (!verified) {
+      res.status(500).json({ error: 'Money lent record could not be verified in database after save.' });
+      return;
+    }
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'money_lent_add', 'money_lent', ?, ?, ?)`
@@ -1042,6 +1128,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.patch('/api/money-lent/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid record ID.' });
@@ -1075,6 +1162,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/money-lent/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid record ID.' });
@@ -1092,6 +1180,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/thoughts', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const { content, topic } = req.body as { content?: string; topic?: string };
     if (!content?.trim()) {
       res.status(400).json({ error: 'Thought content is required.' });
@@ -1102,6 +1191,13 @@ export async function createApp(): Promise<express.Express> {
       .prepare(`INSERT INTO thoughts (content, topic, created_at, updated_at) VALUES (?, ?, ?, ?)`)
       .run(content.trim(), topic?.trim() || 'General', now, now);
     const id = Number(info.lastInsertRowid);
+    const verified = db.prepare(`SELECT id FROM thoughts WHERE id = ?`).get(id) as
+      | { id: number }
+      | undefined;
+    if (!verified) {
+      res.status(500).json({ error: 'Thought could not be verified in database after save.' });
+      return;
+    }
     db.prepare(
       `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
        VALUES ('text', 'thought_add', 'thoughts', ?, ?, ?)`
@@ -1112,6 +1208,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.patch('/api/thoughts/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid thought ID.' });
@@ -1131,6 +1228,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.delete('/api/thoughts/:id', (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid thought ID.' });
@@ -1344,7 +1442,9 @@ export async function createApp(): Promise<express.Express> {
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : 'Unable to execute ElevenLabs tool command.';
-      res.status(500).json({ ok: false, error: message });
+      res
+        .status(isPersistenceConfigError(message) ? 503 : 500)
+        .json({ ok: false, error: sanitizeUserFacingText(message) });
     }
   });
 

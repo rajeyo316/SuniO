@@ -123,7 +123,45 @@ function openDatabaseSafely(targetPath: string): Database.Database {
   }
 }
 
-export const db = openDatabaseSafely(resolvedDbPath);
+let activeDb: Database.Database = openDatabaseSafely(resolvedDbPath);
+(globalThis as Record<string, unknown>).__sunioDbModuleLoaded = true;
+
+export function getActiveDatabase(): Database.Database {
+  return activeDb;
+}
+
+export function closeActiveDatabase(): void {
+  try {
+    if (activeDb && activeDb.open) {
+      activeDb.close();
+    }
+  } catch {
+    // ignore close error on previous handle
+  }
+}
+
+export function reopenDatabase(targetPath = resolvedDbPath): Database.Database {
+  closeActiveDatabase();
+  activeDb = openDatabaseSafely(targetPath);
+  initDatabase();
+  return activeDb;
+}
+
+export const db: Database.Database = new Proxy({} as Database.Database, {
+  get(_target, prop) {
+    const value = Reflect.get(activeDb, prop, activeDb);
+    if (typeof value === 'function') {
+      return value.bind(activeDb);
+    }
+    return value;
+  },
+  set(_target, prop, value) {
+    return Reflect.set(activeDb, prop, value, activeDb);
+  },
+  has(_target, prop) {
+    return prop in activeDb;
+  },
+});
 
 export function initDatabase(): void {
   db.exec(`

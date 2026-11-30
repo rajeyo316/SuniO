@@ -48,7 +48,7 @@ import {
   retrieveRelevantLearningMemory,
 } from './learningMemory.ts';
 import { resolveExpenseQuantityAndPrice, type PriceMode } from './quantityPriceResolver.ts';
-import { isServerlessRuntime } from './runtimeEnv.ts';
+import { isPersistentDatabaseConfigured, isServerlessRuntime } from './runtimeEnv.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -539,18 +539,63 @@ function executeOperationsInTx(params: {
     ).run(`${params.idempotencyPrefix}::${idx}`, section, recordId, now);
   };
 
-  const isAlreadyCommitted = (idx: number): boolean => {
-    if (!params.idempotencyPrefix) return false;
+  const getCommittedRecord = (
+    idx: number,
+    op: ParsedOperation
+  ): ExecutedActionRecord | null => {
+    if (!params.idempotencyPrefix) return null;
     const hit = db
-      .prepare(`SELECT record_id FROM action_idempotency WHERE action_key = ?`)
-      .get(`${params.idempotencyPrefix}::${idx}`) as { record_id: number } | undefined;
-    return Boolean(hit);
+      .prepare(`SELECT target_section, record_id FROM action_idempotency WHERE action_key = ?`)
+      .get(`${params.idempotencyPrefix}::${idx}`) as
+      | { target_section: ActionTargetSection; record_id: number }
+      | undefined;
+    if (!hit) return null;
+    const tableMap: Record<ActionTargetSection, string> = {
+      expenses: 'expenses',
+      reminders: 'reminders',
+      grocery: 'groceries',
+      money_lent: 'money_lent',
+      thoughts: 'thoughts',
+    };
+    const tbl = tableMap[hit.target_section];
+    if (!tbl) return null;
+    const row = db.prepare(`SELECT * FROM ${tbl} WHERE id = ?`).get(hit.record_id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const label = String(row.item ?? row.title ?? row.person ?? row.content ?? op.item ?? op.title ?? 'Item');
+    const summary =
+      typeof row.amount === 'number'
+        ? `${label} (${formatCurrencyForSummary(String(row.currency || params.defaultCurrency))} ${Number(row.amount).toFixed(2)})`
+        : label;
+    return {
+      id: `act-${params.assistantMessageId}-${idx}`,
+      actionType: op.type,
+      targetSection: hit.target_section,
+      recordId: hit.record_id,
+      summary,
+      editableFields: {
+        ...(typeof row.item === 'string' ? { item: row.item } : {}),
+        ...(typeof row.title === 'string' ? { title: row.title } : {}),
+        ...(typeof row.person === 'string' ? { person: row.person } : {}),
+        ...(typeof row.content === 'string' ? { content: row.content } : {}),
+        ...(typeof row.amount === 'number' ? { amount: row.amount } : {}),
+        ...(typeof row.currency === 'string' ? { currency: row.currency } : {}),
+        ...(typeof row.category === 'string' ? { category: row.category } : {}),
+        ...(typeof row.date === 'string' ? { date: row.date } : {}),
+        ...(typeof row.due_at === 'string' ? { due_at: row.due_at } : {}),
+      },
+    };
   };
 
   const runTx = db.transaction(() => {
     for (let idx = 0; idx < params.operations.length; idx++) {
-      if (isAlreadyCommitted(idx)) continue;
       const op = params.operations[idx];
+      const existingCommitted = getCommittedRecord(idx, op);
+      if (existingCommitted) {
+        executed.push(existingCommitted);
+        continue;
+      }
 
       if (op.type === 'expense_add' && op.item && op.amount) {
         const currency = (op.currency || params.defaultCurrency || 'INR').toUpperCase();
@@ -2678,6 +2723,172 @@ export async function processAssistantCommand(params: {
       ? parseLiveUtteranceDeterministically(effectiveText)
       : null;
 
+  // Handle voice/text confirmation or discard of an active pending preview in this conversation
+  if (!hasAttachments && effectiveText && conversationId && !pendingClarification) {
+    const latestPendingMsg = db
+      .prepare(
+        `SELECT id, review_items_json, review_status, needs_clarification
+         FROM messages
+         WHERE conversation_id = ? AND role = 'assistant'
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(conversationId) as
+      | {
+          id: number;
+          review_items_json: string;
+          review_status: PendingReviewStatus | null;
+          needs_clarification: number;
+        }
+      | undefined;
+
+    if (latestPendingMsg && latestPendingMsg.review_status === 'pending' && !latestPendingMsg.needs_clarification) {
+      let pendingDraftList: ReviewActionDraft[] = [];
+      try {
+        pendingDraftList = JSON.parse(latestPendingMsg.review_items_json || '[]') as ReviewActionDraft[];
+      } catch {
+        pendingDraftList = [];
+      }
+      const readyPendingDrafts = pendingDraftList.filter((d) => !d.needsClarification);
+      const allPendingReady =
+        readyPendingDrafts.length > 0 && readyPendingDrafts.length === pendingDraftList.length;
+
+      const CONFIRM_PENDING_VOICE_RE =
+        /^(?:confirm(?:\s+(?:it|all|please|and\s+save|kar\s*do|karo))?|save(?:\s+(?:it|all|please|kar\s*do|karo))?|add(?:\s+(?:it|all|them|kar\s*do|karo))?|yes(?:\s+(?:confirm|save(?:\s+it)?|add(?:\s+it)?|please|do\s+it|kar\s*do))?|haan(?:\s+(?:confirm|save|add)?(?:\s*kar\s*do|\s*karo)?)?|ha(?:\s+(?:confirm|save|kar\s*do))?|ji\s+haan|ok(?:ay)?\s+(?:confirm|save(?:\s+it)?|add(?:\s+it)?|kar\s*do)|theek\s+hai(?:\s+(?:confirm|save|add))?(?:\s*kar\s*do|\s*karo)?|kar\s*do|go\s+ahead|done)[!. ]*$/i;
+      const DISCARD_PENDING_VOICE_RE =
+        /^(?:discard(?:\s+(?:it|all))?|cancel(?:\s+(?:it|all))?|mat\s+(?:save|add)\s*(?:karo|karna)?|rehne\s+do|nahi(?:\s+(?:save|confirm))?|no(?:\s+(?:thanks|cancel|discard|don'?t\s+save))?|don'?t\s+save)[!. ]*$/i;
+
+      if (allPendingReady && CONFIRM_PENDING_VOICE_RE.test(effectiveText)) {
+        const confirmed = confirmReviewedDocumentActions({
+          messageId: latestPendingMsg.id,
+          conversationId,
+          approvedItems: readyPendingDrafts,
+          language: activeLanguage,
+          timezone: activeTimezone,
+          timezoneOffsetMinutes: activeOffsetMin,
+          idempotencyKey: cleanIdempotencyKey ? `voice-confirm:${cleanIdempotencyKey}` : undefined,
+        });
+
+        let userMessageId = existingUserMessageId;
+        if (!userMessageId) {
+          const uInfo = db
+            .prepare(
+              `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, created_at)
+               VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', ?)`
+            )
+            .run(conversationId, params.source, effectiveText, activeLanguage, now);
+          userMessageId = Number(uInfo.lastInsertRowid);
+        }
+
+        const thinkingMs = Math.max(10, Date.now() - startedAt);
+        const confirmSteps: ProcessTraceStep[] = [
+          { content: `Confirmed ${confirmed.actions.length} pending item(s) via ${params.source}`, status: 'completed' },
+          { content: 'Verified saved database record(s)', status: 'completed' },
+        ];
+        const aInfo = db
+          .prepare(
+            `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, reasoning, thinking_ms, review_items_json, review_status, created_at)
+             VALUES (?, 'assistant', ?, ?, ?, 0, NULL, ?, ?, ?, ?, '[]', 'confirmed', ?)`
+          )
+          .run(
+            conversationId,
+            params.source,
+            confirmed.replyText,
+            activeLanguage,
+            JSON.stringify(confirmed.actions),
+            JSON.stringify(confirmSteps),
+            'Executed pending actions after explicit confirmation and verified records in SQLite.',
+            thinkingMs,
+            now
+          );
+        const assistantMessageId = Number(aInfo.lastInsertRowid);
+        appendConversationContextCache(conversationId, [
+          { role: 'user', raw_text: effectiveText, actions_json: '[]' },
+          { role: 'assistant', raw_text: confirmed.replyText, actions_json: JSON.stringify(confirmed.actions) },
+        ]);
+
+        const confirmResp: ProcessCommandResponse = {
+          conversationId,
+          userMessageId,
+          assistantMessageId,
+          transcript: effectiveText,
+          replyText: confirmed.replyText,
+          needsClarification: false,
+          clarificationQuestion: null,
+          actions: confirmed.actions,
+          processSteps: confirmSteps,
+          reasoning: 'Executed pending actions after explicit confirmation and verified records in SQLite.',
+          thinkingMs,
+          reviewStatus: 'confirmed',
+        };
+        if (cleanIdempotencyKey) {
+          db.prepare(
+            `INSERT OR REPLACE INTO idempotency_keys (key, response_json, created_at) VALUES (?, ?, ?)`
+          ).run(cleanIdempotencyKey, JSON.stringify(confirmResp), now);
+          pruneOldIdempotencyKeys();
+        }
+        return confirmResp;
+      }
+
+      if (pendingDraftList.length > 0 && DISCARD_PENDING_VOICE_RE.test(effectiveText)) {
+        const discarded = discardPendingDraftActions({
+          messageId: latestPendingMsg.id,
+          conversationId,
+        });
+        let userMessageId = existingUserMessageId;
+        if (!userMessageId) {
+          const uInfo = db
+            .prepare(
+              `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, created_at)
+               VALUES (?, 'user', ?, ?, ?, 0, NULL, '[]', '[]', ?)`
+            )
+            .run(conversationId, params.source, effectiveText, activeLanguage, now);
+          userMessageId = Number(uInfo.lastInsertRowid);
+        }
+        const thinkingMs = Math.max(10, Date.now() - startedAt);
+        const discardSteps: ProcessTraceStep[] = [
+          { content: 'Discarded pending preview items without saving', status: 'completed' },
+        ];
+        const aInfo = db
+          .prepare(
+            `INSERT INTO messages (conversation_id, role, source, raw_text, transcript_language, needs_clarification, clarification_question, actions_json, trace_steps_json, reasoning, thinking_ms, review_items_json, review_status, created_at)
+             VALUES (?, 'assistant', ?, ?, ?, 0, NULL, '[]', ?, ?, ?, '[]', 'discarded', ?)`
+          )
+          .run(
+            conversationId,
+            params.source,
+            discarded.replyText,
+            activeLanguage,
+            JSON.stringify(discardSteps),
+            'Discarded pending items on user request.',
+            thinkingMs,
+            now
+          );
+        const assistantMessageId = Number(aInfo.lastInsertRowid);
+        const discardResp: ProcessCommandResponse = {
+          conversationId,
+          userMessageId,
+          assistantMessageId,
+          transcript: effectiveText,
+          replyText: discarded.replyText,
+          needsClarification: false,
+          clarificationQuestion: null,
+          actions: [],
+          processSteps: discardSteps,
+          reasoning: 'Discarded pending items on user request.',
+          thinkingMs,
+          reviewStatus: 'discarded',
+        };
+        if (cleanIdempotencyKey) {
+          db.prepare(
+            `INSERT OR REPLACE INTO idempotency_keys (key, response_json, created_at) VALUES (?, ?, ?)`
+          ).run(cleanIdempotencyKey, JSON.stringify(discardResp), now);
+          pruneOldIdempotencyKeys();
+        }
+        return discardResp;
+      }
+    }
+  }
+
   const currencyOnlyMatch =
     !passAudioToParser && !hasAttachments && effectiveText && knowledgeContext
       ? tryDeterministicCurrencyQuery(knowledgeContext.numberNormalizedText, defaultCurrency)
@@ -4017,7 +4228,7 @@ function buildPendingSpeechPrompt(
     drafts.some((d) => d.needsClarification) && clarificationQuestion
       ? ` ${clarificationQuestion}`
       : '';
-  return `I understood: ${parts.join(', ')}. Nothing is saved yet — please tap Confirm, Edit, or Discard in the app.${suffix}`;
+  return `I understood: ${parts.join(', ')}. Nothing is saved yet — say Confirm or tap Confirm & Save to save it.${suffix}`;
 }
 
 function validateAndSanitizePendingDraft(
@@ -4679,6 +4890,14 @@ export function discardPendingDraftActions(params: {
   };
 }
 
+export function assertDurablePersistenceConfigured(): void {
+  if (isServerlessRuntime() && !isPersistentDatabaseConfigured()) {
+    throw new Error(
+      'Database persistence is not configured for serverless production. Add BLOB_READ_WRITE_TOKEN, UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (or KV_REST_API_URL + KV_REST_API_TOKEN), or FIREBASE_DATABASE_URL in Vercel Environment Variables. Nothing was saved.'
+    );
+  }
+}
+
 export function confirmReviewedDocumentActions(params: {
   messageId: number;
   conversationId?: number;
@@ -4700,6 +4919,8 @@ export function confirmReviewedDocumentActions(params: {
   documentStatus: DocumentProcessingStatus;
   reviewStatus: PendingReviewStatus;
 } {
+  assertDurablePersistenceConfigured();
+
   const cleanIdempotencyKey = params.idempotencyKey?.trim();
   if (cleanIdempotencyKey) {
     const existingIdem = db
@@ -5556,15 +5777,32 @@ export async function executeElevenLabsToolCommand(params: {
         (typeof args.scheduled_at === 'string' && args.scheduled_at) ||
         (typeof args.due_at === 'string' && args.due_at) ||
         '';
+      const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(dueRaw.trim());
+      const naiveIsoMatch = dueRaw
+        .trim()
+        .match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?$/);
+      let resolvedDueIso: string | null = null;
+      if (hasExplicitTz && !Number.isNaN(Date.parse(dueRaw))) {
+        resolvedDueIso = new Date(dueRaw).toISOString();
+      } else if (naiveIsoMatch) {
+        const utcMs = Date.parse(
+          `${naiveIsoMatch[1]}T${naiveIsoMatch[2]}:${naiveIsoMatch[3] || '00'}.000Z`
+        );
+        if (!Number.isNaN(utcMs)) {
+          resolvedDueIso = new Date(utcMs + tzCtx.timezoneOffsetMinutes * 60 * 1000).toISOString();
+        }
+      }
       const smart = parseSmartReminderTime(dueRaw || rawTranscript || title, tzCtx.timezoneOffsetMinutes);
       if (title) {
         ops.push({
           type: 'reminder_add',
           title,
           due_at:
-            dueRaw && !Number.isNaN(Date.parse(dueRaw))
+            resolvedDueIso ||
+            smart ||
+            (dueRaw && !Number.isNaN(Date.parse(dueRaw))
               ? new Date(dueRaw).toISOString()
-              : smart || new Date(Date.now() + 3600000).toISOString(),
+              : new Date(Date.now() + 3600000).toISOString()),
         });
       }
     } else if (tool === 'add_grocery_item') {
@@ -5650,6 +5888,128 @@ export async function executeElevenLabsToolCommand(params: {
           actionPersistenceMs: totalMs,
           totalMs,
         },
+      };
+    }
+  }
+
+  // 2b) Explicit confirmation / discard tools when ElevenLabs confirms or discards pending actions
+  if (
+    (tool === 'confirm_pending_action' ||
+      tool === 'confirm_pending_actions' ||
+      tool === 'confirm_action' ||
+      tool === 'discard_pending_action' ||
+      tool === 'discard_pending_actions' ||
+      tool === 'cancel_action') &&
+    params.conversationId
+  ) {
+    const latestPendingMsg = db
+      .prepare(
+        `SELECT id, raw_text, actions_json, review_items_json, review_status, needs_clarification
+         FROM messages
+         WHERE conversation_id = ? AND role = 'assistant'
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(params.conversationId) as
+      | {
+          id: number;
+          raw_text: string;
+          actions_json: string;
+          review_items_json: string;
+          review_status: PendingReviewStatus | null;
+          needs_clarification: number;
+        }
+      | undefined;
+
+    const isDiscardTool =
+      tool === 'discard_pending_action' ||
+      tool === 'discard_pending_actions' ||
+      tool === 'cancel_action';
+
+    if (latestPendingMsg && latestPendingMsg.review_status === 'confirmed' && !isDiscardTool) {
+      let existingActions: ExecutedActionRecord[] = [];
+      try {
+        existingActions = JSON.parse(latestPendingMsg.actions_json || '[]') as ExecutedActionRecord[];
+      } catch {
+        existingActions = [];
+      }
+      return {
+        ok: true,
+        conversationId: params.conversationId,
+        assistantMessageId: latestPendingMsg.id,
+        transcript: rawTranscript || 'Confirm pending action',
+        replyText: latestPendingMsg.raw_text,
+        speechResponse: latestPendingMsg.raw_text,
+        needsClarification: false,
+        clarificationQuestion: null,
+        actions: existingActions,
+        reviewItems: [],
+        reviewStatus: 'confirmed',
+      };
+    }
+
+    if (latestPendingMsg && latestPendingMsg.review_status === 'pending') {
+      if (isDiscardTool) {
+        const discarded = discardPendingDraftActions({
+          messageId: latestPendingMsg.id,
+          conversationId: params.conversationId,
+        });
+        return {
+          ok: true,
+          conversationId: discarded.conversationId,
+          assistantMessageId: discarded.assistantMessageId,
+          transcript: rawTranscript || 'Discard pending action',
+          replyText: discarded.replyText,
+          speechResponse: discarded.replyText,
+          needsClarification: false,
+          clarificationQuestion: null,
+          actions: [],
+          reviewItems: [],
+          reviewStatus: 'discarded',
+        };
+      }
+
+      let pendingDrafts: ReviewActionDraft[] = [];
+      try {
+        pendingDrafts = JSON.parse(latestPendingMsg.review_items_json || '[]') as ReviewActionDraft[];
+      } catch {
+        pendingDrafts = [];
+      }
+      const ready = pendingDrafts.filter((d) => !d.needsClarification);
+      if (ready.length > 0) {
+        const confirmed = confirmReviewedDocumentActions({
+          messageId: latestPendingMsg.id,
+          conversationId: params.conversationId,
+          approvedItems: ready,
+          language: params.language,
+          timezone: tzCtx.timezone,
+          timezoneOffsetMinutes: tzCtx.timezoneOffsetMinutes,
+          idempotencyKey: params.idempotencyKey,
+        });
+        return {
+          ok: true,
+          conversationId: confirmed.conversationId,
+          assistantMessageId: confirmed.assistantMessageId,
+          transcript: rawTranscript || 'Confirm pending action',
+          replyText: confirmed.replyText,
+          speechResponse: confirmed.replyText,
+          needsClarification: false,
+          clarificationQuestion: null,
+          actions: confirmed.actions,
+          reviewItems: [],
+          reviewStatus: confirmed.reviewStatus,
+        };
+      }
+    } else if (!rawTranscript) {
+      return {
+        ok: false,
+        conversationId: params.conversationId,
+        assistantMessageId: 0,
+        transcript: '',
+        replyText: 'There is no pending action to confirm or discard.',
+        speechResponse: 'There is no pending action waiting to be confirmed.',
+        needsClarification: false,
+        clarificationQuestion: null,
+        actions: [],
       };
     }
   }

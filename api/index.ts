@@ -58,9 +58,31 @@ export default async function handler(
           return origEnd(...args);
         }
         endFlushed = true;
+        // Skip flushing when the route already failed with >= 400
+        if (res.statusCode >= 400) {
+          return origEnd(...args);
+        }
         void flushDatabaseSnapshotIfNeeded()
-          .catch(() => {})
-          .finally(() => {
+          .then(() => {
+            origEnd(...args);
+          })
+          .catch((flushErr: unknown) => {
+            console.error('[SuniO Vercel Handler] Snapshot persistence failed:', flushErr);
+            const errMsg =
+              flushErr instanceof Error
+                ? flushErr.message
+                : 'Unable to persist database changes to cloud storage.';
+            if (!res.headersSent) {
+              res.statusCode = 503;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              const body = JSON.stringify({
+                ok: false,
+                error: `Database save could not be persisted to cloud storage (${errMsg}). Nothing was confirmed as saved.`,
+              });
+              res.setHeader('Content-Length', Buffer.byteLength(body));
+              origEnd(body);
+              return;
+            }
             origEnd(...args);
           });
         return res;

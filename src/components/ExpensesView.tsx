@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { AlertCircle, Check, Loader2, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatCurrencyLabel } from '../lib/utils';
 import type { ExpenseRecord } from '../types';
@@ -11,6 +11,9 @@ interface ExpensesViewProps {
   byCategory: Record<string, number>;
   defaultCurrency: string;
   highlightId?: number | null;
+  isLoading?: boolean;
+  loadError?: string | null;
+  onRefresh?: () => Promise<void>;
   onUpdated: (data: { items: ExpenseRecord[]; total: number; byCategory: Record<string, number> }) => void;
 }
 
@@ -32,6 +35,9 @@ export function ExpensesView({
   byCategory,
   defaultCurrency,
   highlightId,
+  isLoading = false,
+  loadError = null,
+  onRefresh,
   onUpdated,
 }: ExpensesViewProps) {
   const [selectedCategory, setSelectedCategory] = useState('All');
@@ -59,7 +65,17 @@ export function ExpensesView({
     date: '',
   });
   const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+
+  useEffect(() => {
+    if (onRefreshRef.current) {
+      void onRefreshRef.current();
+    }
+  }, []);
 
   useEffect(() => {
     if (!highlightId) return;
@@ -111,6 +127,7 @@ export function ExpensesView({
     const amt = Number(newAmount);
     if (!newItem.trim() || !Number.isFinite(amt) || amt <= 0) return;
     setSubmitting(true);
+    setActionError(null);
     try {
       const updated = await api.addExpense({
         item: newItem.trim(),
@@ -123,6 +140,8 @@ export function ExpensesView({
       setNewItem('');
       setNewAmount('');
       setShowAdd(false);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save expense.');
     } finally {
       setSubmitting(false);
     }
@@ -155,23 +174,33 @@ export function ExpensesView({
       ? Number((Math.round(qtyNum! * Math.round(unitPriceNum! * 100)) / 100).toFixed(2))
       : Number(editForm.amount);
     if (!editForm.item.trim() || !Number.isFinite(amt) || amt <= 0) return;
-    const updated = await api.updateExpense(id, {
-      item: editForm.item.trim(),
-      amount: amt,
-      quantity: qtyNum && Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : null,
-      unit: editForm.unit.trim() || '',
-      unit_price: hasUnitMode ? unitPriceNum : null,
-      price_mode: hasUnitMode ? 'unit' : 'total',
-      category: editForm.category,
-      date: editForm.date,
-    });
-    onUpdated(updated);
-    setEditingId(null);
+    setActionError(null);
+    try {
+      const updated = await api.updateExpense(id, {
+        item: editForm.item.trim(),
+        amount: amt,
+        quantity: qtyNum && Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : null,
+        unit: editForm.unit.trim() || '',
+        unit_price: hasUnitMode ? unitPriceNum : null,
+        price_mode: hasUnitMode ? 'unit' : 'total',
+        category: editForm.category,
+        date: editForm.date,
+      });
+      onUpdated(updated);
+      setEditingId(null);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update expense.');
+    }
   };
 
   const handleDelete = async (id: number) => {
-    const updated = await api.deleteExpense(id);
-    onUpdated(updated);
+    setActionError(null);
+    try {
+      const updated = await api.deleteExpense(id);
+      onUpdated(updated);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to delete expense.');
+    }
   };
 
   return (
@@ -277,8 +306,40 @@ export function ExpensesView({
         </div>
       )}
 
-      {/* Table / Empty State */}
-      {filtered.length === 0 ? (
+      {(loadError || actionError) && (
+        <div className="bg-red-950/35 border border-red-500/35 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-[13.5px] text-red-200">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span className="truncate">{actionError || loadError}</span>
+          </div>
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={() => {
+                setActionError(null);
+                void onRefresh();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-[12.5px] font-medium cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Table / Loading / Error / Empty State */}
+      {isLoading && items.length === 0 ? (
+        <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center flex flex-col items-center gap-3">
+          <Loader2 className="w-5 h-5 text-[#2F6BFF] animate-spin" />
+          <p className="text-[14.5px] text-[#9ea3b0]">Loading expenses...</p>
+        </div>
+      ) : loadError && items.length === 0 ? (
+        <div className="bg-[#030304] border border-red-500/25 rounded-2xl p-10 text-center">
+          <p className="text-[16px] text-white font-medium">Could not load expenses.</p>
+          <p className="mt-1.5 text-[14px] text-[#9ea3b0]">{loadError}</p>
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No expenses recorded yet.</p>
           <p className="mt-1.5 text-[14px] text-[#686c76]">

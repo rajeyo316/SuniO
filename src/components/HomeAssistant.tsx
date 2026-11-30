@@ -508,6 +508,66 @@ function HomeAssistantStage({
     return false;
   }, []);
 
+  const notifyExecutedActions = useCallback(
+    (actions: ExecutedActionRecord[], results?: PendingConfirmResultItem[]) => {
+      const savedActions = (actions || []).filter(
+        (a) => !a.actionType.endsWith('_delete') && a.actionType !== 'grocery_remove'
+      );
+      if (savedActions.length > 0) {
+        const groupedBySection = new Map<ActionTargetSection, ExecutedActionRecord[]>();
+        for (const action of savedActions) {
+          const existing = groupedBySection.get(action.targetSection) || [];
+          existing.push(action);
+          groupedBySection.set(action.targetSection, existing);
+        }
+
+        for (const [section, sectionActions] of groupedBySection.entries()) {
+          const categoryLabel = SECTION_LABELS[section] || section;
+          const summaryList = sectionActions
+            .map((a) => a.summary)
+            .filter(Boolean)
+            .slice(0, 3)
+            .join(' · ');
+          const extraCount = sectionActions.length > 3 ? ` +${sectionActions.length - 3} more` : '';
+          const firstRecordId = sectionActions[0]?.recordId;
+
+          const toastId = toast.add({
+            category: categoryLabel,
+            title: `${categoryLabel} set`,
+            description: summaryList ? `${summaryList}${extraCount}` : `Saved to ${categoryLabel}.`,
+            actionProps: {
+              children: 'View',
+              onClick() {
+                toast.close(toastId);
+                onNavigateSection(section, firstRecordId);
+              },
+            },
+          });
+        }
+      } else if (results && results.some((r) => r.status === 'saved')) {
+        const savedResults = results.filter((r) => r.status === 'saved');
+        const toastId = toast.add({
+          title: 'Changes saved',
+          description: savedResults.map((r) => r.summary).filter(Boolean).join(' · '),
+          actionProps: {
+            children: 'Undo',
+            onClick() {
+              toast.close(toastId);
+            },
+          },
+        });
+      }
+
+      const createdReminder = (actions || []).some(
+        (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
+      );
+      if (createdReminder && latestNotifPermRef.current === 'default') {
+        void onRequestNotificationPermission().catch(() => {});
+      }
+    },
+    [onNavigateSection, onRequestNotificationPermission]
+  );
+
   const processAgentUserTranscript = useCallback(
     async (opts: { turnMsgId: string; text: string; idempotencyKey: string }) => {
       const { turnMsgId, text, idempotencyKey } = opts;
@@ -562,24 +622,53 @@ function HomeAssistantStage({
         };
 
         skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
-        await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+          await onConversationUpdated(res.conversationId);
+        } else {
+          await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+        }
+
+        if (res.actions.length > 0) {
+          try {
+            await onDataMutated();
+          } catch (refreshErr: unknown) {
+            const refreshMsg =
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : 'Saved record, but failed to refresh section lists.';
+            setAgentError(refreshMsg);
+          }
+          notifyExecutedActions(res.actions);
+        }
 
         setAgentMessages((prev) =>
-          prev.map((m) =>
-            m.id === turnMsgId
-              ? {
-                  ...m,
-                  processing: false,
-                  actions: res.actions,
-                  reviewItems: res.reviewItems,
-                  reviewStatus: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
-                  needsClarification: res.needsClarification,
-                  clarificationQuestion: res.clarificationQuestion,
-                  assistantMessageId: res.assistantMessageId,
-                  conversationId: res.conversationId,
-                }
-              : m
-          )
+          prev.map((m) => {
+            if (m.id === turnMsgId) {
+              return {
+                ...m,
+                processing: false,
+                actions: res.actions,
+                reviewItems: res.reviewItems,
+                reviewStatus: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
+                needsClarification: res.needsClarification,
+                clarificationQuestion: res.clarificationQuestion,
+                assistantMessageId: res.assistantMessageId,
+                conversationId: res.conversationId,
+              };
+            }
+            if (
+              (res.actions.length > 0 || res.reviewStatus === 'discarded') &&
+              m.reviewStatus === 'pending' &&
+              m.conversationId === res.conversationId
+            ) {
+              return {
+                ...m,
+                reviewItems: [],
+                reviewStatus: res.actions.length > 0 ? 'confirmed' : 'discarded',
+              };
+            }
+            return m;
+          })
         );
 
         lastAgentTurnResultRef.current = {
@@ -595,7 +684,12 @@ function HomeAssistantStage({
         // Keep live ElevenLabs agent informed about EVERY outcome so it never falls back to a generic greeting or claims an unconfirmed save
         if (isAgentConnectedRef.current && conversationApiRef.current) {
           try {
-            if (res.reviewItems && res.reviewItems.length > 0) {
+            if (res.actions.length > 0) {
+              const savedSummary = res.actions.map((a) => a.summary).join(', ');
+              conversationApiRef.current.sendContextualUpdate(
+                `Sunio verified and saved to the database: ${savedSummary}. Confirm concisely to the user that it is now saved.`
+              );
+            } else if (res.reviewItems && res.reviewItems.length > 0) {
               const summaryList = res.reviewItems
                 .map((d) => `${SECTION_LABELS[d.targetSection]}: ${d.label || 'Needs details'}`)
                 .join('; ');
@@ -604,7 +698,7 @@ function HomeAssistantStage({
                   ? ` Also ask: ${res.clarificationQuestion}`
                   : '';
               conversationApiRef.current.sendContextualUpdate(
-                `Sunio prepared a confirmation preview (${summaryList}). Nothing is saved to the database yet. Read back what you understood concisely and ask the user to tap Confirm & Save, Edit, or Discard in the app.${clarifyPart}`
+                `STAGED PREVIEW ONLY (savedToDatabase=false): ${summaryList}. Nothing is saved to the database yet — do NOT say Expense added, Reminder created, or Saved yet. Read back what you understood concisely and ask the user to say Confirm or tap Confirm & Save in the app.${clarifyPart}`
               );
             } else if (res.needsClarification && res.clarificationQuestion) {
               conversationApiRef.current.sendContextualUpdate(
@@ -625,9 +719,18 @@ function HomeAssistantStage({
           prev.map((m) => (m.id === turnMsgId ? { ...m, processing: false } : m))
         );
         setAgentError(msg);
+        if (isAgentConnectedRef.current && conversationApiRef.current) {
+          try {
+            conversationApiRef.current.sendContextualUpdate(
+              `Sunio failed to save or process that request: "${msg}". Tell the user it was NOT saved and explain briefly.`
+            );
+          } catch {
+            // ignore
+          }
+        }
       }
     },
-    [onConversationUpdated]
+    [notifyExecutedActions, onConversationUpdated, onDataMutated]
   );
 
   const invokeElevenLabsClientTool = useCallback(
@@ -648,8 +751,15 @@ function HomeAssistantStage({
         const norm = normalizeEchoText(candidateTranscript);
         const recent = lastAgentTurnResultRef.current;
         if (recent && recent.normText === norm && Date.now() - recent.at < 4500) {
+          const savedToDatabase = recent.actions.length > 0;
           return JSON.stringify({
             ok: true,
+            savedToDatabase,
+            status: savedToDatabase
+              ? 'SAVED_TO_DATABASE'
+              : recent.reviewItems?.length
+              ? 'PENDING_CONFIRMATION_NOT_SAVED_YET'
+              : 'NO_ACTION_SAVED',
             pendingConfirmation: Boolean(recent.reviewItems && recent.reviewItems.length > 0),
             speechResponse: recent.speechResponse,
             needsClarification: recent.needsClarification,
@@ -669,121 +779,172 @@ function HomeAssistantStage({
       }
 
       const activeLang = latestLanguageRef.current;
-      const res = await api.executeElevenLabsTool({
-        toolName,
-        arguments: args,
-        transcript: candidateTranscript || undefined,
-        conversationId: agentLinkedConvIdRef.current,
-        language: activeLang,
-        idempotencyKey: `el-tool-${agentSessionUuidRef.current || 'sess'}-${toolName}-${Math.floor(Date.now() / 4000)}`,
-      });
-
-      if (res.conversationId) {
-        agentLinkedConvIdRef.current = res.conversationId;
-      }
-
-      if (res.conversationId && res.assistantMessageId) {
-        const nowIso = new Date().toISOString();
-        const syncedMsgs: ConversationMessage[] = [];
-        if (res.userMessageId && res.transcript) {
-          skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
-          syncedMsgs.push({
-            id: res.userMessageId,
-            conversation_id: res.conversationId,
-            role: 'user',
-            source: 'voice',
-            raw_text: res.transcript,
-            transcript_language: activeLang,
-            needs_clarification: false,
-            clarification_question: null,
-            actions: [],
-            created_at: nowIso,
-          });
-        }
-        syncedMsgs.push({
-          id: res.assistantMessageId,
-          conversation_id: res.conversationId,
-          role: 'assistant',
-          source: 'voice',
-          raw_text: res.replyText,
-          transcript_language: activeLang,
-          needs_clarification: res.needsClarification,
-          clarification_question: res.clarificationQuestion,
-          actions: res.actions,
-          review_items: res.reviewItems,
-          review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
-          feedback: null,
-          created_at: nowIso,
+      try {
+        const res = await api.executeElevenLabsTool({
+          toolName,
+          arguments: args,
+          transcript: candidateTranscript || undefined,
+          conversationId: agentLinkedConvIdRef.current,
+          language: activeLang,
+          idempotencyKey: `el-tool-${agentSessionUuidRef.current || 'sess'}-${toolName}-${Math.floor(Date.now() / 4000)}`,
         });
-        await onConversationUpdated(res.conversationId, syncedMsgs);
 
-        if (res.reviewItems && res.reviewItems.length > 0) {
-          setAgentMessages((prev) => {
-            const hasTurn = prev.some((m) => m.assistantMessageId === res.assistantMessageId);
-            if (hasTurn) {
-              return prev.map((m) =>
-                m.assistantMessageId === res.assistantMessageId
+        if (res.conversationId) {
+          agentLinkedConvIdRef.current = res.conversationId;
+        }
+
+        if (res.conversationId && res.assistantMessageId) {
+          const nowIso = new Date().toISOString();
+          if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+            await onConversationUpdated(res.conversationId);
+            setAgentMessages((prev) =>
+              prev.map((m) =>
+                m.assistantMessageId === res.assistantMessageId ||
+                (m.reviewStatus === 'pending' && m.conversationId === res.conversationId)
                   ? {
                       ...m,
-                      reviewItems: res.reviewItems,
-                      reviewStatus: res.reviewStatus ?? 'pending',
-                      needsClarification: res.needsClarification,
-                      clarificationQuestion: res.clarificationQuestion,
+                      actions: res.actions.length > 0 ? res.actions : m.actions,
+                      reviewItems: [],
+                      reviewStatus: res.actions.length > 0 ? 'confirmed' : 'discarded',
+                      needsClarification: false,
+                      clarificationQuestion: null,
                     }
                   : m
-              );
-            }
-            return [
-              ...prev,
-              {
-                id: `el-tool-${res.assistantMessageId}`,
+              )
+            );
+          } else {
+            const syncedMsgs: ConversationMessage[] = [];
+            if (res.userMessageId && res.transcript) {
+              skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
+              syncedMsgs.push({
+                id: res.userMessageId,
+                conversation_id: res.conversationId,
                 role: 'user',
-                text: res.transcript || candidateTranscript || 'Voice action',
-                createdAt: nowIso,
-                reviewItems: res.reviewItems,
-                reviewStatus: res.reviewStatus ?? 'pending',
-                needsClarification: res.needsClarification,
-                clarificationQuestion: res.clarificationQuestion,
-                assistantMessageId: res.assistantMessageId,
-                conversationId: res.conversationId,
-              },
-            ];
-          });
-        }
-      }
+                source: 'voice',
+                raw_text: res.transcript,
+                transcript_language: activeLang,
+                needs_clarification: false,
+                clarification_question: null,
+                actions: [],
+                created_at: nowIso,
+              });
+            }
+            syncedMsgs.push({
+              id: res.assistantMessageId,
+              conversation_id: res.conversationId,
+              role: 'assistant',
+              source: 'voice',
+              raw_text: res.replyText,
+              transcript_language: activeLang,
+              needs_clarification: res.needsClarification,
+              clarification_question: res.clarificationQuestion,
+              actions: res.actions,
+              review_items: res.reviewItems,
+              review_status: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
+              feedback: null,
+              created_at: nowIso,
+            });
+            await onConversationUpdated(res.conversationId, syncedMsgs);
 
-      if (candidateTranscript) {
-        lastAgentTurnResultRef.current = {
-          normText: normalizeEchoText(candidateTranscript),
-          at: Date.now(),
+            if (res.reviewItems && res.reviewItems.length > 0) {
+              setAgentMessages((prev) => {
+                const hasTurn = prev.some((m) => m.assistantMessageId === res.assistantMessageId);
+                if (hasTurn) {
+                  return prev.map((m) =>
+                    m.assistantMessageId === res.assistantMessageId
+                      ? {
+                          ...m,
+                          reviewItems: res.reviewItems,
+                          reviewStatus: res.reviewStatus ?? 'pending',
+                          needsClarification: res.needsClarification,
+                          clarificationQuestion: res.clarificationQuestion,
+                        }
+                      : m
+                  );
+                }
+                return [
+                  ...prev,
+                  {
+                    id: `el-tool-${res.assistantMessageId}`,
+                    role: 'user',
+                    text: res.transcript || candidateTranscript || 'Voice action',
+                    createdAt: nowIso,
+                    reviewItems: res.reviewItems,
+                    reviewStatus: res.reviewStatus ?? 'pending',
+                    needsClarification: res.needsClarification,
+                    clarificationQuestion: res.clarificationQuestion,
+                    assistantMessageId: res.assistantMessageId,
+                    conversationId: res.conversationId,
+                  },
+                ];
+              });
+            }
+          }
+        }
+
+        if (res.actions.length > 0) {
+          try {
+            await onDataMutated();
+          } catch (refreshErr: unknown) {
+            const refreshMsg =
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : 'Saved record, but failed to refresh section lists.';
+            setAgentError(refreshMsg);
+          }
+          notifyExecutedActions(res.actions);
+        }
+
+        if (candidateTranscript) {
+          lastAgentTurnResultRef.current = {
+            normText: normalizeEchoText(candidateTranscript),
+            at: Date.now(),
+            speechResponse: res.speechResponse || res.replyText,
+            actions: res.actions,
+            reviewItems: res.reviewItems,
+            needsClarification: res.needsClarification,
+            clarificationQuestion: res.clarificationQuestion,
+          };
+        }
+
+        const savedToDatabase = res.actions.length > 0;
+        return JSON.stringify({
+          ok: res.ok,
+          savedToDatabase,
+          status: savedToDatabase
+            ? 'SAVED_TO_DATABASE'
+            : res.reviewItems?.length
+            ? 'PENDING_CONFIRMATION_NOT_SAVED_YET'
+            : 'NO_ACTION_SAVED',
+          pendingConfirmation: Boolean(res.reviewItems && res.reviewItems.length > 0),
           speechResponse: res.speechResponse || res.replyText,
-          actions: res.actions,
-          reviewItems: res.reviewItems,
           needsClarification: res.needsClarification,
           clarificationQuestion: res.clarificationQuestion,
-        };
+          pendingItems: (res.reviewItems || []).map((d) => ({
+            section: d.targetSection,
+            label: d.label,
+            amount: d.amount ?? null,
+            quantity: d.quantity ?? null,
+          })),
+          actions: res.actions.map((a) => ({
+            section: a.targetSection,
+            summary: a.summary,
+          })),
+          data: res.data,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Unable to execute action.';
+        setAgentError(msg);
+        return JSON.stringify({
+          ok: false,
+          savedToDatabase: false,
+          status: 'FAILED',
+          error: msg,
+          speechResponse: `I could not complete that action: ${msg}`,
+        });
       }
-
-      return JSON.stringify({
-        ok: res.ok,
-        pendingConfirmation: Boolean(res.reviewItems && res.reviewItems.length > 0),
-        speechResponse: res.speechResponse || res.replyText,
-        needsClarification: res.needsClarification,
-        clarificationQuestion: res.clarificationQuestion,
-        pendingItems: (res.reviewItems || []).map((d) => ({
-          section: d.targetSection,
-          label: d.label,
-          amount: d.amount ?? null,
-          quantity: d.quantity ?? null,
-        })),
-        actions: res.actions.map((a) => ({
-          section: a.targetSection,
-          summary: a.summary,
-        })),
-        data: res.data,
-      });
     },
-    [onConversationUpdated]
+    [notifyExecutedActions, onConversationUpdated, onDataMutated]
   );
 
   const agentClientTools = useMemo(
@@ -806,6 +967,18 @@ function HomeAssistantStage({
         invokeElevenLabsClientTool('save_thought', params),
       correct_existing_action: (params: unknown) =>
         invokeElevenLabsClientTool('correct_existing_action', params),
+      confirm_pending_action: (params: unknown) =>
+        invokeElevenLabsClientTool('confirm_pending_action', params),
+      confirm_pending_actions: (params: unknown) =>
+        invokeElevenLabsClientTool('confirm_pending_actions', params),
+      confirm_action: (params: unknown) =>
+        invokeElevenLabsClientTool('confirm_action', params),
+      discard_pending_action: (params: unknown) =>
+        invokeElevenLabsClientTool('discard_pending_action', params),
+      discard_pending_actions: (params: unknown) =>
+        invokeElevenLabsClientTool('discard_pending_actions', params),
+      cancel_action: (params: unknown) =>
+        invokeElevenLabsClientTool('cancel_action', params),
       get_relevant_context: (params: unknown) =>
         invokeElevenLabsClientTool('get_relevant_context', params),
     }),
@@ -1397,9 +1570,22 @@ function HomeAssistantStage({
           skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
         }
 
-        await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+          await onConversationUpdated(res.conversationId);
+        } else {
+          await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+        }
         if (res.actions.length > 0) {
-          void onDataMutated().catch(() => {});
+          try {
+            await onDataMutated();
+          } catch (refreshErr: unknown) {
+            const refreshMsg =
+              refreshErr instanceof Error
+                ? refreshErr.message
+                : 'Saved record, but failed to refresh workspace lists.';
+            setErrorMessage(refreshMsg);
+          }
+          notifyExecutedActions(res.actions);
         }
         setPendingUserTurn(null);
         setOrbState('completed');
@@ -1418,6 +1604,7 @@ function HomeAssistantStage({
     [
       conversationId,
       language,
+      notifyExecutedActions,
       onConversationUpdated,
       onDataMutated,
     ]
@@ -2670,61 +2857,7 @@ function HomeAssistantStage({
         },
       });
       await onDataMutated();
-
-      const savedActions = (res.actions || []).filter(
-        (a) => !a.actionType.endsWith('_delete') && a.actionType !== 'grocery_remove'
-      );
-      if (savedActions.length > 0) {
-        const groupedBySection = new Map<ActionTargetSection, ExecutedActionRecord[]>();
-        for (const action of savedActions) {
-          const existing = groupedBySection.get(action.targetSection) || [];
-          existing.push(action);
-          groupedBySection.set(action.targetSection, existing);
-        }
-
-        for (const [section, sectionActions] of groupedBySection.entries()) {
-          const categoryLabel = SECTION_LABELS[section] || section;
-          const summaryList = sectionActions
-            .map((a) => a.summary)
-            .filter(Boolean)
-            .slice(0, 3)
-            .join(' · ');
-          const extraCount = sectionActions.length > 3 ? ` +${sectionActions.length - 3} more` : '';
-          const firstRecordId = sectionActions[0]?.recordId;
-
-          const toastId = toast.add({
-            category: categoryLabel,
-            title: `${categoryLabel} set`,
-            description: summaryList ? `${summaryList}${extraCount}` : `Saved to ${categoryLabel}.`,
-            actionProps: {
-              children: 'View',
-              onClick() {
-                toast.close(toastId);
-                onNavigateSection(section, firstRecordId);
-              },
-            },
-          });
-        }
-      } else if (res.results && res.results.some((r) => r.status === 'saved')) {
-        const savedResults = res.results.filter((r) => r.status === 'saved');
-        const toastId = toast.add({
-          title: 'Changes saved',
-          description: savedResults.map((r) => r.summary).filter(Boolean).join(' · '),
-          actionProps: {
-            children: 'Undo',
-            onClick() {
-              toast.close(toastId);
-            },
-          },
-        });
-      }
-
-      const createdReminder = res.actions.some(
-        (a) => a.actionType === 'reminder_add' || a.actionType === 'reminder_update'
-      );
-      if (createdReminder && latestNotifPermRef.current === 'default') {
-        void onRequestNotificationPermission().catch(() => {});
-      }
+      notifyExecutedActions(res.actions, res.results);
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to confirm selected items.');
     } finally {

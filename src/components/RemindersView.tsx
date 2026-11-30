@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, Check, Plus, Trash2 } from 'lucide-react';
+import { AlertCircle, Bell, Check, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import type { NotificationStatusInfo, ReminderRecord } from '../types';
 import { MagneticButton, SplitHeading } from './SunioMotion';
@@ -9,6 +9,9 @@ interface RemindersViewProps {
   highlightId?: number | null;
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotificationPermission: () => Promise<void>;
+  isLoading?: boolean;
+  loadError?: string | null;
+  onRefresh?: () => Promise<void>;
   onUpdated: (items: ReminderRecord[]) => void;
 }
 
@@ -19,14 +22,28 @@ export function RemindersView({
   highlightId,
   notificationPermission,
   onRequestNotificationPermission,
+  isLoading = false,
+  loadError = null,
+  onRefresh,
   onUpdated,
 }: RemindersViewProps) {
   const [tab, setTab] = useState<ReminderTab>('upcoming');
   const [showAdd, setShowAdd] = useState(false);
   const [title, setTitle] = useState('');
   const [dueAt, setDueAt] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [notifInfo, setNotifInfo] = useState<NotificationStatusInfo | null>(null);
   const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+
+  useEffect(() => {
+    if (onRefreshRef.current) {
+      void onRefreshRef.current();
+    }
+  }, []);
 
   const nowMs = Date.now();
 
@@ -82,22 +99,40 @@ export function RemindersView({
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !dueAt) return;
-    const updated = await api.addReminder({ title: title.trim(), due_at: dueAt });
-    onUpdated(updated);
-    setTitle('');
-    setDueAt('');
-    setShowAdd(false);
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      const updated = await api.addReminder({ title: title.trim(), due_at: dueAt });
+      onUpdated(updated);
+      setTitle('');
+      setDueAt('');
+      setShowAdd(false);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save reminder.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleToggle = async (r: ReminderRecord) => {
-    const nextStatus = r.status === 'completed' ? 'upcoming' : 'completed';
-    const updated = await api.updateReminder(r.id, { status: nextStatus });
-    onUpdated(updated);
+    setActionError(null);
+    try {
+      const nextStatus = r.status === 'completed' ? 'upcoming' : 'completed';
+      const updated = await api.updateReminder(r.id, { status: nextStatus });
+      onUpdated(updated);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update reminder.');
+    }
   };
 
   const handleDelete = async (id: number) => {
-    const updated = await api.deleteReminder(id);
-    onUpdated(updated);
+    setActionError(null);
+    try {
+      const updated = await api.deleteReminder(id);
+      onUpdated(updated);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Unable to delete reminder.');
+    }
   };
 
   return (
@@ -168,9 +203,10 @@ export function RemindersView({
             />
             <button
               type="submit"
-              className="px-4 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] cursor-pointer shrink-0"
+              disabled={submitting}
+              className="px-4 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] cursor-pointer shrink-0 disabled:opacity-60"
             >
-              Save
+              {submitting ? 'Saving...' : 'Save'}
             </button>
           </div>
         </form>
@@ -200,8 +236,40 @@ export function RemindersView({
         ))}
       </div>
 
+      {(loadError || actionError) && (
+        <div className="bg-red-950/35 border border-red-500/35 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-[13.5px] text-red-200">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span className="truncate">{actionError || loadError}</span>
+          </div>
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={() => {
+                setActionError(null);
+                void onRefresh();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-[12.5px] font-medium cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       {/* List */}
-      {activeList.length === 0 ? (
+      {isLoading && items.length === 0 ? (
+        <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center flex flex-col items-center gap-3">
+          <Loader2 className="w-5 h-5 text-[#2F6BFF] animate-spin" />
+          <p className="text-[14.5px] text-[#9ea3b0]">Loading reminders...</p>
+        </div>
+      ) : loadError && items.length === 0 ? (
+        <div className="bg-[#030304] border border-red-500/25 rounded-2xl p-10 text-center">
+          <p className="text-[16px] text-white font-medium">Could not load reminders.</p>
+          <p className="mt-1.5 text-[14px] text-[#9ea3b0]">{loadError}</p>
+        </div>
+      ) : activeList.length === 0 ? (
         <div className="bg-[#030304] border border-[#121215] rounded-2xl p-10 text-center">
           <p className="text-[16px] text-white font-medium">No {tab} reminders.</p>
           <p className="mt-1.5 text-[14px] text-[#686c76]">

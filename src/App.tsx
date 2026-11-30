@@ -105,6 +105,12 @@ export default function App() {
     items: InboxEventRecord[];
     unreadCount: number;
   }>({ items: [], unreadCount: 0 });
+  const [sectionLoading, setSectionLoading] = useState<
+    Partial<Record<'expenses' | 'reminders' | 'grocery' | 'money_lent' | 'thoughts' | 'inbox', boolean>>
+  >({});
+  const [sectionErrors, setSectionErrors] = useState<
+    Partial<Record<'expenses' | 'reminders' | 'grocery' | 'money_lent' | 'thoughts' | 'inbox', string | null>>
+  >({});
 
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | 'unsupported'
@@ -147,7 +153,17 @@ export default function App() {
   }, [pushSubscribed]);
 
   const refreshAllData = useCallback(async () => {
-    const [prof, convs, exp, rem, groc, lent, th, inbox] = await Promise.all([
+    setSectionLoading({
+      expenses: true,
+      reminders: true,
+      grocery: true,
+      money_lent: true,
+      thoughts: true,
+      inbox: true,
+    });
+    setSectionErrors({});
+
+    const results = await Promise.allSettled([
       api.getProfile(),
       api.listConversations(),
       api.listExpenses(),
@@ -157,16 +173,121 @@ export default function App() {
       api.listThoughts(),
       api.listInbox(),
     ]);
-    setProfile(prof);
-    setLanguage(prof.language || 'English');
-    setConversations(convs);
-    setExpensesData(exp);
-    setReminders(rem);
-    setGroceries(groc);
-    setMoneyLentData(lent);
-    setThoughts(th);
-    setInboxData(inbox);
+
+    const [profRes, convsRes, expRes, remRes, grocRes, lentRes, thRes, inboxRes] = results;
+    let firstError: Error | null = null;
+    const captureErr = (reason: unknown, fallback: string) => {
+      const msg = reason instanceof Error ? reason.message : fallback;
+      if (!firstError) firstError = new Error(msg);
+      return msg;
+    };
+
+    if (profRes.status === 'fulfilled') {
+      setProfile(profRes.value);
+      setLanguage(profRes.value.language || 'English');
+    } else {
+      captureErr(profRes.reason, 'Failed to load profile.');
+    }
+    if (convsRes.status === 'fulfilled') {
+      setConversations(convsRes.value);
+    } else {
+      captureErr(convsRes.reason, 'Failed to load conversations.');
+    }
+
+    const nextErrors: Partial<
+      Record<'expenses' | 'reminders' | 'grocery' | 'money_lent' | 'thoughts' | 'inbox', string | null>
+    > = {};
+
+    if (expRes.status === 'fulfilled') {
+      setExpensesData(expRes.value);
+    } else {
+      nextErrors.expenses = captureErr(expRes.reason, 'Failed to load expenses.');
+    }
+    if (remRes.status === 'fulfilled') {
+      setReminders(remRes.value);
+    } else {
+      nextErrors.reminders = captureErr(remRes.reason, 'Failed to load reminders.');
+    }
+    if (grocRes.status === 'fulfilled') {
+      setGroceries(grocRes.value);
+    } else {
+      nextErrors.grocery = captureErr(grocRes.reason, 'Failed to load grocery list.');
+    }
+    if (lentRes.status === 'fulfilled') {
+      setMoneyLentData(lentRes.value);
+    } else {
+      nextErrors.money_lent = captureErr(lentRes.reason, 'Failed to load money lent.');
+    }
+    if (thRes.status === 'fulfilled') {
+      setThoughts(thRes.value);
+    } else {
+      nextErrors.thoughts = captureErr(thRes.reason, 'Failed to load thoughts.');
+    }
+    if (inboxRes.status === 'fulfilled') {
+      setInboxData(inboxRes.value);
+    } else {
+      nextErrors.inbox = captureErr(inboxRes.reason, 'Failed to load inbox.');
+    }
+
+    setSectionErrors(nextErrors);
+    setSectionLoading({});
+
+    if (firstError) {
+      throw firstError;
+    }
   }, []);
+
+  const refreshSectionData = useCallback(
+    async (section: WorkspaceSection) => {
+      if (section === 'home') {
+        await refreshAllData();
+        return;
+      }
+      if (
+        section !== 'expenses' &&
+        section !== 'reminders' &&
+        section !== 'grocery' &&
+        section !== 'money_lent' &&
+        section !== 'thoughts' &&
+        section !== 'inbox'
+      ) {
+        return;
+      }
+
+      setSectionLoading((prev) => ({ ...prev, [section]: true }));
+      setSectionErrors((prev) => ({ ...prev, [section]: null }));
+      try {
+        if (section === 'expenses') {
+          const data = await api.listExpenses();
+          setExpensesData(data);
+        } else if (section === 'reminders') {
+          const data = await api.listReminders();
+          setReminders(data);
+        } else if (section === 'grocery') {
+          const data = await api.listGroceries();
+          setGroceries(data);
+        } else if (section === 'money_lent') {
+          const data = await api.listMoneyLent();
+          setMoneyLentData(data);
+        } else if (section === 'thoughts') {
+          const data = await api.listThoughts();
+          setThoughts(data);
+        } else if (section === 'inbox') {
+          const data = await api.listInbox();
+          setInboxData(data);
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : `Failed to load ${section}.`;
+        setSectionErrors((prev) => ({ ...prev, [section]: msg }));
+      } finally {
+        setSectionLoading((prev) => ({ ...prev, [section]: false }));
+      }
+    },
+    [refreshAllData]
+  );
+
+  const refreshExpenses = useCallback(() => refreshSectionData('expenses'), [refreshSectionData]);
+  const refreshReminders = useCallback(() => refreshSectionData('reminders'), [refreshSectionData]);
 
   const handleSelectConversation = useCallback(async (id: number) => {
     setActiveConversationId(id);
@@ -182,10 +303,14 @@ export default function App() {
         void handleSelectConversation(targetHighlightId);
         return;
       }
+      const alreadyActive = activeSectionRef.current === section;
       setActiveSection(section);
       setHighlightId(targetHighlightId ?? null);
+      if (alreadyActive || (section !== 'expenses' && section !== 'reminders')) {
+        void refreshSectionData(section);
+      }
     },
-    [handleSelectConversation]
+    [handleSelectConversation, refreshSectionData]
   );
 
   const processObservedJobs = useCallback(
@@ -721,7 +846,15 @@ export default function App() {
           replaceFromMessageId !== undefined
             ? prev.filter((m) => m.id < replaceFromMessageId)
             : prev;
-        return [...base, ...newMessages];
+        const incomingById = new Map(newMessages.map((m) => [m.id, m]));
+        const merged = base.map((m) => incomingById.get(m.id) ?? m);
+        const existingIds = new Set(merged.map((m) => m.id));
+        for (const nm of newMessages) {
+          if (!existingIds.has(nm.id)) {
+            merged.push(nm);
+          }
+        }
+        return merged;
       });
       // Refresh conversation list silently in background without blocking the message reveal
       void api
@@ -764,9 +897,12 @@ export default function App() {
       }
       if (job.status === 'completed' || job.status === 'failed') {
         await processObservedJobs([job], false);
+        if (job.status === 'completed') {
+          void refreshAllData().catch(() => {});
+        }
       }
     },
-    [processObservedJobs]
+    [processObservedJobs, refreshAllData]
   );
 
   const handleChangeLanguage = async (nextLang: AppLanguage) => {
@@ -874,6 +1010,9 @@ export default function App() {
                   byCategory={expensesData.byCategory}
                   defaultCurrency={profile?.currency || 'INR'}
                   highlightId={highlightId}
+                  isLoading={Boolean(sectionLoading.expenses)}
+                  loadError={sectionErrors.expenses ?? null}
+                  onRefresh={refreshExpenses}
                   onUpdated={setExpensesData}
                 />
               )}
@@ -884,6 +1023,9 @@ export default function App() {
                   highlightId={highlightId}
                   notificationPermission={notificationPermission}
                   onRequestNotificationPermission={requestNotificationPermission}
+                  isLoading={Boolean(sectionLoading.reminders)}
+                  loadError={sectionErrors.reminders ?? null}
+                  onRefresh={refreshReminders}
                   onUpdated={setReminders}
                 />
               )}

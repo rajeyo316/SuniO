@@ -7,6 +7,7 @@ import {
 } from './lib/fileUploadValidation';
 import Aurora from './components/Aurora';
 import { ExpensesView } from './components/ExpensesView';
+import { useFirebaseAuth } from './components/FirebaseProvider';
 import { GroceryView } from './components/GroceryView';
 import { HelloLoader } from './components/HelloLoader';
 import { HomeAssistant } from './components/HomeAssistant';
@@ -77,6 +78,8 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 export default function App() {
+  const { user, authReady, authRequired } = useFirebaseAuth();
+  const canLoadWorkspaceData = authReady && (!authRequired || Boolean(user));
   const [showHelloLoader, setShowHelloLoader] = useState(true);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('conversation');
   const [highlightId, setHighlightId] = useState<number | null>(null);
@@ -439,6 +442,9 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!canLoadWorkspaceData) return;
+    setActiveConversationId(null);
+    setActiveMessages([]);
     void refreshAllData().catch((err) => {
       console.error('Initial load error:', err);
     });
@@ -455,7 +461,7 @@ export default function App() {
         });
       })
       .catch(() => {});
-  }, [processObservedJobs, refreshAllData]);
+  }, [canLoadWorkspaceData, user?.uid, processObservedJobs, refreshAllData]);
 
   // Global window-level drag-and-drop file interception across all views
   useEffect(() => {
@@ -618,10 +624,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (notificationPermission === 'granted') {
+    if (notificationPermission === 'granted' && canLoadWorkspaceData) {
       void enableWebPush().catch(() => {});
     }
-  }, [enableWebPush, notificationPermission]);
+  }, [canLoadWorkspaceData, enableWebPush, notificationPermission]);
 
   const requestNotificationPermission = useCallback(async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -714,6 +720,7 @@ export default function App() {
   }, [hasActiveBackgroundJob, processObservedJobs]);
 
   useEffect(() => {
+    if (!canLoadWorkspaceData) return undefined;
     const checkDue = async () => {
       try {
         const { dueReminders } = await api.checkDueReminders();
@@ -806,7 +813,7 @@ export default function App() {
         }
       }
     };
-  }, [handleDeliveredDueReminders, processObservedJobs]);
+  }, [canLoadWorkspaceData, handleDeliveredDueReminders, processObservedJobs]);
 
   const handleNewConversation = () => {
     setActiveConversationId(null);

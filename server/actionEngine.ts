@@ -4893,7 +4893,7 @@ export function discardPendingDraftActions(params: {
 export function assertDurablePersistenceConfigured(): void {
   if (isServerlessRuntime() && !isPersistentDatabaseConfigured()) {
     throw new Error(
-      'Database persistence is not configured for serverless production. Add BLOB_READ_WRITE_TOKEN, UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (or KV_REST_API_URL + KV_REST_API_TOKEN), or FIREBASE_DATABASE_URL in Vercel Environment Variables. Nothing was saved.'
+      'Firebase Admin SDK service account credentials are missing for serverless Firestore persistence. Configure FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY) in Vercel Environment Variables. Nothing was saved.'
     );
   }
 }

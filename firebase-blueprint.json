@@ -1,0 +1,318 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User preferences, language, currency, and timezone.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "language": { "type": "string", "enum": ["English", "Hindi", "Hinglish", "Bengali", "Telugu", "Kannada"] },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 8 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "language", "currency", "timezone", "updated_at"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Tracked personal expense preserving existing SQLite schema fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": ["number", "null"] },
+        "message_id": { "type": ["number", "null"] },
+        "item": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "canonical_item": { "type": "string", "maxLength": 240 },
+        "amount": { "type": "number" },
+        "amount_paise": { "type": "number" },
+        "unit_price": { "type": ["number", "null"] },
+        "unit_price_paise": { "type": ["number", "null"] },
+        "price_mode": { "type": "string", "enum": ["unit", "total", "ambiguous", "missing"] },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 8 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "quantity": { "type": ["number", "null"] },
+        "unit": { "type": "string", "maxLength": 32 },
+        "date": { "type": "string", "minLength": 8, "maxLength": 32 },
+        "expense_time": { "type": "string", "maxLength": 16 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "correction_of_id": { "type": ["number", "null"] },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "item", "amount", "currency", "category", "date", "created_at", "updated_at"]
+    },
+    "Reminder": {
+      "title": "Reminder",
+      "description": "Scheduled user reminder preserving existing SQLite schema fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": ["number", "null"] },
+        "message_id": { "type": ["number", "null"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "due_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "timezone_offset_minutes": { "type": "number" },
+        "is_all_day": { "type": "number" },
+        "status": { "type": "string", "enum": ["upcoming", "completed"] },
+        "notified_at": { "type": ["string", "null"], "maxLength": 64 },
+        "source": { "type": "string", "enum": ["voice", "text", "whatsapp"] },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "title", "due_at", "status", "source", "created_at", "updated_at"]
+    },
+    "Grocery": {
+      "title": "Grocery",
+      "description": "Grocery list item preserving existing SQLite schema fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": ["number", "null"] },
+        "message_id": { "type": ["number", "null"] },
+        "item": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "canonical_item": { "type": "string", "maxLength": 240 },
+        "quantity": { "type": "string", "maxLength": 64 },
+        "quantity_value": { "type": ["number", "null"] },
+        "unit": { "type": "string", "maxLength": 32 },
+        "needed_date": { "type": ["string", "null"], "maxLength": 32 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "completed": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "item", "category", "completed", "created_at", "updated_at"]
+    },
+    "MoneyLent": {
+      "title": "MoneyLent",
+      "description": "Money lent/repaid record preserving existing SQLite schema fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": ["number", "null"] },
+        "message_id": { "type": ["number", "null"] },
+        "person": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "amount": { "type": "number" },
+        "amount_paise": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 8 },
+        "date": { "type": "string", "minLength": 8, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["pending", "repaid"] },
+        "repaid_at": { "type": ["string", "null"], "maxLength": 64 },
+        "note": { "type": "string", "maxLength": 500 },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "person", "amount", "currency", "date", "status", "created_at", "updated_at"]
+    },
+    "Thought": {
+      "title": "Thought",
+      "description": "Saved thought or note preserving existing SQLite schema fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": ["number", "null"] },
+        "message_id": { "type": ["number", "null"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "content", "topic", "created_at", "updated_at"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Conversation thread metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "language": { "type": "string", "enum": ["English", "Hindi", "Hinglish", "Bengali", "Telugu", "Kannada"] },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updated_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "title", "language", "created_at", "updated_at"]
+    },
+    "ConversationMessage": {
+      "title": "ConversationMessage",
+      "description": "Turn message inside a conversation using native Firestore maps and lists.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": "number" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "source": { "type": "string", "enum": ["voice", "text", "whatsapp"] },
+        "raw_text": { "type": "string", "maxLength": 12000 },
+        "transcript_language": { "type": "string", "maxLength": 32 },
+        "needs_clarification": { "type": "boolean" },
+        "clarification_question": { "type": ["string", "null"], "maxLength": 1000 },
+        "actions": { "type": "array" },
+        "review_items": { "type": "array" },
+        "review_status": { "type": ["string", "null"], "maxLength": 32 },
+        "confirm_results": { "type": "array" },
+        "document_status": { "type": ["string", "null"], "maxLength": 32 },
+        "trace_steps": { "type": "array" },
+        "reasoning": { "type": ["string", "null"], "maxLength": 4000 },
+        "thinking_ms": { "type": ["number", "null"] },
+        "feedback": { "type": ["string", "null"], "enum": ["like", "dislike", null] },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "conversation_id", "role", "source", "raw_text", "created_at"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Audit log of executed user actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["voice", "text", "whatsapp"] },
+        "action_type": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "target_section": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "target_id": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 500 },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "source", "action_type", "target_section", "target_id", "summary", "created_at"]
+    },
+    "InboxEvent": {
+      "title": "InboxEvent",
+      "description": "Reminder alerts and scheduled notices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "event_type": { "type": "string", "enum": ["reminder_scheduled", "reminder_alert", "system_notice"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "maxLength": 64 },
+        "related_section": { "type": ["string", "null"], "maxLength": 64 },
+        "related_id": { "type": ["number", "null"] },
+        "delivery_status": { "type": "string", "maxLength": 32 },
+        "is_read": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "read_at": { "type": ["string", "null"], "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "event_type", "title", "message", "is_read", "created_at"]
+    },
+    "LearningMemory": {
+      "title": "LearningMemory",
+      "description": "User-isolated learned phrase-to-intent memory.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_key": { "type": "string", "maxLength": 128 },
+        "original_phrase": { "type": "string", "maxLength": 500 },
+        "normalized_phrase": { "type": "string", "maxLength": 500 },
+        "normalized_meaning": { "type": "string", "maxLength": 500 },
+        "detected_intent": { "type": "string", "maxLength": 64 },
+        "extracted_entities": { "type": "object" },
+        "user_shorthand": { "type": "string", "maxLength": 200 },
+        "language_preference": { "type": "string", "maxLength": 32 },
+        "confirmed_action": { "type": "string", "maxLength": 200 },
+        "target_section": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "maxLength": 64 },
+        "is_user_correction": { "type": "number" },
+        "is_confirmed": { "type": "number" },
+        "confidence_score": { "type": "number" },
+        "usage_count": { "type": "number" },
+        "last_used_at": { "type": "string", "maxLength": 64 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "original_phrase", "normalized_phrase", "detected_intent", "created_at", "updated_at"]
+    },
+    "BackgroundJob": {
+      "title": "BackgroundJob",
+      "description": "Document upload & extraction job record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotency_key": { "type": "string", "maxLength": 160 },
+        "job_type": { "type": "string", "enum": ["document_analysis"] },
+        "status": { "type": "string", "maxLength": 32 },
+        "stage_label": { "type": "string", "maxLength": 200 },
+        "progress": { "type": "number" },
+        "user_key": { "type": "string", "maxLength": 128 },
+        "conversation_id": { "type": ["number", "null"] },
+        "user_message_id": { "type": ["number", "null"] },
+        "assistant_message_id": { "type": ["number", "null"] },
+        "source": { "type": "string", "enum": ["voice", "text", "whatsapp"] },
+        "language": { "type": "string", "maxLength": 32 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "timezone_offset_minutes": { "type": "number" },
+        "prompt_text": { "type": "string", "maxLength": 4000 },
+        "files": { "type": "array" },
+        "result_summary": { "type": "string", "maxLength": 2000 },
+        "document_status": { "type": ["string", "null"], "maxLength": 32 },
+        "pending_count": { "type": "number" },
+        "error": { "type": ["string", "null"], "maxLength": 1000 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 },
+        "started_at": { "type": ["string", "null"], "maxLength": 64 },
+        "completed_at": { "type": ["string", "null"], "maxLength": 64 }
+      },
+      "required": ["id", "ownerId", "idempotency_key", "job_type", "status", "created_at", "updated_at"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User workspace profile and preferences."
+    },
+    "/users/{userId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "User expenses collection."
+    },
+    "/users/{userId}/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/Reminder" },
+      "description": "User reminders collection."
+    },
+    "/users/{userId}/groceries/{groceryId}": {
+      "schema": { "$ref": "#/entities/Grocery" },
+      "description": "User grocery list collection."
+    },
+    "/users/{userId}/money_lent/{moneyLentId}": {
+      "schema": { "$ref": "#/entities/MoneyLent" },
+      "description": "User money lent records collection."
+    },
+    "/users/{userId}/thoughts/{thoughtId}": {
+      "schema": { "$ref": "#/entities/Thought" },
+      "description": "User saved thoughts collection."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User conversation threads."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ConversationMessage" },
+      "description": "Messages belonging to a user conversation."
+    },
+    "/users/{userId}/activity_log/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "User action audit log."
+    },
+    "/users/{userId}/inbox_events/{eventId}": {
+      "schema": { "$ref": "#/entities/InboxEvent" },
+      "description": "User reminder alerts and inbox notifications."
+    },
+    "/users/{userId}/learning_memory/{memoryId}": {
+      "schema": { "$ref": "#/entities/LearningMemory" },
+      "description": "User-isolated personal learning memory."
+    },
+    "/users/{userId}/background_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/BackgroundJob" },
+      "description": "User document upload background jobs."
+    }
+  }
+}

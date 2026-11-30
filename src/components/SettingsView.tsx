@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Brain, Check, Globe, MessageSquare, Trash2, User } from 'lucide-react';
+import { Bell, Brain, Check, Globe, LogIn, LogOut, MessageSquare, Trash2, User } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   APP_LANGUAGES,
@@ -9,6 +9,7 @@ import {
   type UserProfile,
   type WhatsAppStatusInfo,
 } from '../types';
+import { useFirebaseAuth } from './FirebaseProvider';
 import { MagneticButton, SplitHeading } from './SunioMotion';
 
 const COMMON_TIMEZONES = [
@@ -46,6 +47,7 @@ export function SettingsView({
   pushSubscribed,
   onEnableWebPush,
 }: SettingsViewProps) {
+  const { user, signingIn, signIn, signOut, healthInfo } = useFirebaseAuth();
   const [name, setName] = useState(profile?.name || '');
   const [language, setLanguage] = useState<AppLanguage>(profile?.language || 'English');
   const [timezone, setTimezone] = useState(profile?.timezone || 'Asia/Kolkata');
@@ -178,10 +180,43 @@ export function SettingsView({
         onSubmit={(e) => void handleProfileSubmit(e)}
         className="bg-[#030304] border border-[#121215] rounded-2xl p-6 space-y-5"
       >
-        <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
-          <User className="w-4 h-4 text-[#2F6BFF]" />
-          Profile &amp; Language
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
+            <User className="w-4 h-4 text-[#2F6BFF]" />
+            Profile &amp; Language
+          </div>
+          {user ? (
+            <div className="flex items-center gap-3">
+              <span className="text-[12px] text-[#9ea3b0] truncate max-w-[220px]">
+                {user.email || user.displayName || 'Google Account'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#000000] border border-[#121215] text-[12px] text-[#c2c6d0] hover:text-white hover:border-[#2F6BFF]/60 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={() => void signIn()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2F6BFF] hover:bg-[#5A4CF5] text-[12px] font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              {signingIn ? 'Signing in...' : 'Sign in with Google'}
+            </button>
+          )}
         </div>
+
+        {healthInfo?.persistenceWarning && (
+          <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-[12.5px] text-amber-200 leading-relaxed">
+            {healthInfo.persistenceWarning}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <label className="flex flex-col gap-1.5">

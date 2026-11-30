@@ -79,7 +79,7 @@ export function getPendingBrowserAlerts(): ReminderRecord[] {
     .all(cutoffIso) as ReminderRecord[];
 }
 
-function ensureVapidKeys(): boolean {
+export function ensureVapidKeys(): boolean {
   if (vapidInitialized && activeVapidPublicKey && activeVapidPrivateKey) {
     return true;
   }
@@ -91,6 +91,10 @@ function ensureVapidKeys(): boolean {
       console.error(
         '[SuniO Notifications] Environment VAPID keys are invalid (expected 65-byte public key and 32-byte private key).'
       );
+      return false;
+    }
+
+    if (isServerlessRuntime()) {
       return false;
     }
 
@@ -139,6 +143,25 @@ function ensureVapidKeys(): boolean {
     vapidInitialized = false;
     return false;
   }
+}
+
+export function getVapidConfigStatus(): { configured: boolean; publicKey: string | null } {
+  const configured = ensureVapidKeys();
+  return {
+    configured,
+    publicKey: configured ? activeVapidPublicKey : null,
+  };
+}
+
+export async function sendWebPushNotificationRaw(
+  subscription: { endpoint: string; keys: { p256dh: string; auth: string } },
+  payload: string
+): Promise<{ statusCode: number }> {
+  if (!ensureVapidKeys()) {
+    throw new Error('Server VAPID keys are not configured.');
+  }
+  const res = await webpush.sendNotification(subscription, payload);
+  return { statusCode: res.statusCode ?? 201 };
 }
 
 export function clearScheduledReminderTimer(reminderId: number): void {

@@ -91,7 +91,57 @@ import {
   startBackgroundJobWorker,
 } from './server/jobWorker.ts';
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TURN } from './server/documentSecurity.ts';
-import { flushCloudSnapshotIfDirty } from './server/dbSnapshotSync.ts';
+import {
+  getResolvedFirebaseProjectId,
+  getResolvedFirestoreDatabaseId,
+  probeFirestoreAdminConnectivity,
+  verifyFirebaseBearerToken,
+  type VerifiedFirebaseUser,
+} from './server/firebaseAdmin.ts';
+import {
+  fsAckBrowserNotification,
+  fsCheckDueReminders,
+  fsClearLearningMemory,
+  fsCreateExpense,
+  fsCreateGrocery,
+  fsCreateMoneyLent,
+  fsCreateReminder,
+  fsCreateThought,
+  fsDeleteConversation,
+  fsDeleteExpense,
+  fsDeleteGrocery,
+  fsDeleteLearningMemory,
+  fsDeleteMoneyLent,
+  fsDeleteReminder,
+  fsDeleteThought,
+  fsGetBackgroundJob,
+  fsGetConversationMessages,
+  fsGetNotificationStatus,
+  fsGetProfile,
+  fsListActivity,
+  fsListBackgroundJobs,
+  fsListConversations,
+  fsListExpenses,
+  fsListGroceries,
+  fsListInboxEvents,
+  fsListLearningMemory,
+  fsListMoneyLent,
+  fsListReminders,
+  fsListThoughts,
+  fsMarkAllInboxRead,
+  fsMarkInboxRead,
+  fsRemovePushSubscription,
+  fsSavePushSubscription,
+  fsSendTestPushNotification,
+  fsUpdateExpense,
+  fsUpdateGrocery,
+  fsUpdateMessageFeedback,
+  fsUpdateMoneyLent,
+  fsUpdateProfile,
+  fsUpdateReminder,
+  fsUpdateThought,
+  runWithFirestoreWorkspace,
+} from './server/firestoreDb.ts';
 import {
   getDatabasePersistenceMode,
   isPersistentDatabaseConfigured,
@@ -127,12 +177,14 @@ const documentUploadMiddleware = multer({
 
 let appSingletonPromise: Promise<express.Express> | null = null;
 
-export async function flushDatabaseSnapshotIfNeeded(): Promise<void> {
-  await flushCloudSnapshotIfDirty(getActiveDatabase());
+function useFirestoreStorage(): boolean {
+  return getDatabasePersistenceMode() === 'firestore-admin';
 }
 
 function isPersistenceConfigError(message: string): boolean {
-  return /not configured for serverless|persistence is not configured/i.test(message);
+  return /Firebase Admin SDK|not configured for serverless|persistence is not configured|credentials are missing/i.test(
+    message
+  );
 }
 
 function handlePersistenceCheck(res: Response): boolean {
@@ -141,10 +193,42 @@ function handlePersistenceCheck(res: Response): boolean {
     return true;
   } catch (err: unknown) {
     const message =
-      err instanceof Error ? err.message : 'Database persistence is not configured.';
+      err instanceof Error ? err.message : 'Firebase Firestore persistence is not configured.';
     res.status(503).json({ ok: false, error: sanitizeUserFacingText(message) });
     return false;
   }
+}
+
+async function requireRequestUser(
+  req: Request,
+  res: Response
+): Promise<VerifiedFirebaseUser | null> {
+  const authHeader = req.header('authorization');
+  if (authHeader) {
+    try {
+      const verified = await verifyFirebaseBearerToken(authHeader);
+      if (!verified) {
+        res.status(401).json({ error: 'Authentication required. Please sign in with Google.' });
+        return null;
+      }
+      return verified;
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
+      return null;
+    }
+  }
+
+  if (useFirestoreStorage() || isServerlessRuntime()) {
+    res.status(401).json({ error: 'Authentication required. Please sign in with Google.' });
+    return null;
+  }
+
+  return {
+    uid: 'local-default',
+    email: null,
+    emailVerified: true,
+    name: null,
+  };
 }
 
 export async function createApp(): Promise<express.Express> {
@@ -154,11 +238,21 @@ export async function createApp(): Promise<express.Express> {
 
   appSingletonPromise = (async () => {
     const serverless = isServerlessRuntime();
-    initDatabase();
+    if (!useFirestoreStorage()) {
+      initDatabase();
+    } else if (!serverless) {
+      void probeFirestoreAdminConnectivity().then((probe) => {
+        if (!probe.ok) {
+          console.warn('[SuniO Firebase] Admin Firestore probe failed:', probe.error);
+        }
+      });
+    }
     initKnowledgeBase();
     if (!serverless) {
-      startReminderScheduler();
-      startBackgroundJobWorker();
+      if (!useFirestoreStorage()) {
+        startReminderScheduler();
+        startBackgroundJobWorker();
+      }
       prewarmElevenLabsSession();
     }
 
@@ -201,20 +295,29 @@ export async function createApp(): Promise<express.Express> {
       next();
     });
 
-    app.get('/api/health', (_req: Request, res: Response) => {
+    app.get('/api/health', async (_req: Request, res: Response) => {
       const elevenLabs = getElevenLabsStatus();
       const dbPersistence = getDatabasePersistenceMode();
       const persistentStorageConfigured = isPersistentDatabaseConfigured();
+      const firebaseProjectId = getResolvedFirebaseProjectId();
+      const firestoreDatabaseId = getResolvedFirestoreDatabaseId();
+      const firestoreProbe =
+        dbPersistence === 'firestore-admin'
+          ? await probeFirestoreAdminConnectivity()
+          : { ok: false };
       res.json({
         ok: true,
         runtime: isServerlessRuntime() ? 'serverless' : 'node-server',
         websocketSupported: !isServerlessRuntime(),
         dbPersistence,
         persistentStorageConfigured,
-        ...(dbPersistence === 'tmp-ephemeral'
+        firebaseProjectId,
+        firestoreDatabaseId,
+        firestoreConnected: dbPersistence === 'firestore-admin' ? firestoreProbe.ok : false,
+        ...(dbPersistence === 'firebase-credentials-missing'
           ? {
               persistenceWarning:
-                'Serverless ephemeral /tmp storage active without cloud snapshot env vars (BLOB_READ_WRITE_TOKEN, UPSTASH_REDIS_REST_*, KV_REST_API_*, or FIREBASE_DATABASE_URL).',
+                'Firebase Admin SDK service account credentials are missing for serverless Firestore persistence. Configure FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY) in Vercel Environment Variables.',
             }
           : {}),
         geminiConfigured: hasConfiguredGeminiApiKey(),
@@ -225,6 +328,15 @@ export async function createApp(): Promise<express.Express> {
 
     app.get('/api/cron/reminders', async (_req: Request, res: Response) => {
       try {
+        if (useFirestoreStorage()) {
+          res.json({
+            ok: true,
+            checkedAt: new Date().toISOString(),
+            dueCount: 0,
+            mode: 'firestore-admin',
+          });
+          return;
+        }
         const newlyDue = await processDueReminders();
         res.json({
           ok: true,
@@ -239,11 +351,25 @@ export async function createApp(): Promise<express.Express> {
     });
 
   // --- Profile & Language ---
-  app.get('/api/profile', (_req: Request, res: Response) => {
-    res.json(getProfile());
+  app.get('/api/profile', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsGetProfile(user.uid));
+        return;
+      }
+      res.json(getProfile());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load profile.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.put('/api/profile', (req: Request, res: Response) => {
+  app.put('/api/profile', async (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const { name, language, currency, timezone } = req.body as {
       name?: string;
       language?: AppLanguage;
@@ -254,34 +380,77 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Unsupported language.' });
       return;
     }
-    res.json(updateProfile({ name, language, currency, timezone }));
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsUpdateProfile(user.uid, { name, language, currency, timezone }));
+        return;
+      }
+      res.json(updateProfile({ name, language, currency, timezone }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to update profile.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Conversations ---
-  app.get('/api/conversations', (req: Request, res: Response) => {
+  app.get('/api/conversations', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    res.json(query ? searchConversations(query) : listConversations());
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListConversations(user.uid, query));
+        return;
+      }
+      res.json(query ? searchConversations(query) : listConversations());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load conversations.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.get('/api/conversations/:id', (req: Request, res: Response) => {
+  app.get('/api/conversations/:id', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid conversation ID.' });
       return;
     }
-    res.json({ messages: getConversationMessages(id) });
+    try {
+      if (useFirestoreStorage()) {
+        res.json({ messages: await fsGetConversationMessages(user.uid, id) });
+        return;
+      }
+      res.json({ messages: getConversationMessages(id) });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load conversation messages.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.delete('/api/conversations/:id', (req: Request, res: Response) => {
+  app.delete('/api/conversations/:id', async (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid conversation ID.' });
       return;
     }
-    deleteProcessedDocumentsForConversation(id);
-    db.prepare(`DELETE FROM conversations WHERE id = ?`).run(id);
-    invalidateConversationContextCache(id);
-    res.json({ ok: true });
+    try {
+      if (useFirestoreStorage()) {
+        await fsDeleteConversation(user.uid, id);
+      } else {
+        deleteProcessedDocumentsForConversation(id);
+        db.prepare(`DELETE FROM conversations WHERE id = ?`).run(id);
+      }
+      invalidateConversationContextCache(id);
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete conversation.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Linguistic Knowledge Base Status ---
@@ -290,42 +459,95 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- User-Specific Learning Memory ---
-  app.get('/api/memory', (_req: Request, res: Response) => {
-    const userKey = resolveActiveUserKey();
-    res.json({
-      userKey,
-      items: listLearningMemory(userKey),
-    });
+  app.get('/api/memory', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json({
+          userKey: user.uid,
+          items: await fsListLearningMemory(user.uid),
+        });
+        return;
+      }
+      const userKey = resolveActiveUserKey();
+      res.json({
+        userKey,
+        items: listLearningMemory(userKey),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load learning memory.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.delete('/api/memory/:id', (req: Request, res: Response) => {
+  app.delete('/api/memory/:id', async (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid memory entry ID.' });
       return;
     }
-    const userKey = resolveActiveUserKey();
-    const deleted = deleteLearningMemoryEntry(id, userKey);
-    if (!deleted) {
-      res.status(404).json({ error: 'Learning memory entry not found.' });
-      return;
+    try {
+      if (useFirestoreStorage()) {
+        const deleted = await fsDeleteLearningMemory(user.uid, id);
+        if (!deleted) {
+          res.status(404).json({ error: 'Learning memory entry not found.' });
+          return;
+        }
+        res.json({
+          ok: true,
+          userKey: user.uid,
+          items: await fsListLearningMemory(user.uid),
+        });
+        return;
+      }
+      const userKey = resolveActiveUserKey();
+      const deleted = deleteLearningMemoryEntry(id, userKey);
+      if (!deleted) {
+        res.status(404).json({ error: 'Learning memory entry not found.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        userKey,
+        items: listLearningMemory(userKey),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete learning memory.';
+      res.status(500).json({ error: message });
     }
-    res.json({
-      ok: true,
-      userKey,
-      items: listLearningMemory(userKey),
-    });
   });
 
-  app.delete('/api/memory', (_req: Request, res: Response) => {
-    const userKey = resolveActiveUserKey();
-    const clearedCount = clearLearningMemoryForUser(userKey);
-    res.json({
-      ok: true,
-      userKey,
-      clearedCount,
-      items: [],
-    });
+  app.delete('/api/memory', async (req: Request, res: Response) => {
+    if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        const clearedCount = await fsClearLearningMemory(user.uid);
+        res.json({
+          ok: true,
+          userKey: user.uid,
+          clearedCount,
+          items: [],
+        });
+        return;
+      }
+      const userKey = resolveActiveUserKey();
+      const clearedCount = clearLearningMemoryForUser(userKey);
+      res.json({
+        ok: true,
+        userKey,
+        clearedCount,
+        items: [],
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to clear learning memory.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Assistant Command Processing (Voice Audio / Live Transcript / Typed Input) ---
@@ -396,18 +618,27 @@ export async function createApp(): Promise<express.Express> {
         return;
       }
 
-      const result = await processAssistantCommand({
-        text: text?.trim(),
-        audioBase64,
-        audioMimeType,
-        attachments: sanitizedAttachments.length > 0 ? sanitizedAttachments : undefined,
-        source: source === 'voice' ? 'voice' : 'text',
-        conversationId: conversationId ? Number(conversationId) : null,
-        language,
-        timezone: timezone?.trim() || 'UTC',
-        timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
-        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
-      });
+      if (!handlePersistenceCheck(res)) return;
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
+
+      const execCommand = () =>
+        processAssistantCommand({
+          text: text?.trim(),
+          audioBase64,
+          audioMimeType,
+          attachments: sanitizedAttachments.length > 0 ? sanitizedAttachments : undefined,
+          source: source === 'voice' ? 'voice' : 'text',
+          conversationId: conversationId ? Number(conversationId) : null,
+          language,
+          timezone: timezone?.trim() || 'UTC',
+          timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+          idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
+        });
+
+      const result = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execCommand, user)
+        : await execCommand();
 
       res.json(result);
     } catch (err: unknown) {
@@ -432,8 +663,12 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.post('/api/assistant/confirm-actions', (req: Request, res: Response) => {
+  app.post('/api/assistant/confirm-actions', async (req: Request, res: Response) => {
     try {
+      if (!handlePersistenceCheck(res)) return;
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
+
       const {
         messageId,
         conversationId,
@@ -471,16 +706,21 @@ export async function createApp(): Promise<express.Express> {
           ? conversationId
           : undefined;
 
-      const confirmed = confirmReviewedDocumentActions({
-        messageId: msgId,
-        conversationId: convIdParsed,
-        approvedItems,
-        language,
-        timezone: timezone?.trim() || 'UTC',
-        timezoneOffsetMinutes:
-          typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
-        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
-      });
+      const execConfirm = () =>
+        confirmReviewedDocumentActions({
+          messageId: msgId,
+          conversationId: convIdParsed,
+          approvedItems,
+          language,
+          timezone: timezone?.trim() || 'UTC',
+          timezoneOffsetMinutes:
+            typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+          idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
+        });
+
+      const confirmed = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execConfirm, user)
+        : execConfirm();
 
       res.json(confirmed);
     } catch (err: unknown) {
@@ -498,8 +738,12 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.patch('/api/assistant/pending/:messageId', (req: Request, res: Response) => {
+  app.patch('/api/assistant/pending/:messageId', async (req: Request, res: Response) => {
     try {
+      if (!handlePersistenceCheck(res)) return;
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
+
       const msgId = Number(req.params.messageId);
       if (!Number.isInteger(msgId) || msgId <= 0) {
         res.status(400).json({ error: 'Valid assistant message ID is required.' });
@@ -519,14 +763,20 @@ export async function createApp(): Promise<express.Express> {
         typeof conversationId === 'number' && Number.isInteger(conversationId) && conversationId > 0
           ? conversationId
           : undefined;
-      const updated = updatePendingDraftActions({
-        messageId: msgId,
-        conversationId: convIdParsed,
-        items,
-        timezone: timezone?.trim() || 'UTC',
-        timezoneOffsetMinutes:
-          typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
-      });
+
+      const execUpdate = () =>
+        updatePendingDraftActions({
+          messageId: msgId,
+          conversationId: convIdParsed,
+          items,
+          timezone: timezone?.trim() || 'UTC',
+          timezoneOffsetMinutes:
+            typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+        });
+
+      const updated = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execUpdate, user)
+        : execUpdate();
       res.json(updated);
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : 'Unable to update pending items.';
@@ -539,8 +789,12 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.post('/api/assistant/discard-actions', (req: Request, res: Response) => {
+  app.post('/api/assistant/discard-actions', async (req: Request, res: Response) => {
     try {
+      if (!handlePersistenceCheck(res)) return;
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
+
       const body = (req.body || {}) as { messageId?: number; conversationId?: number };
       const msgId = Number(body.messageId);
       if (!Number.isInteger(msgId) || msgId <= 0) {
@@ -553,10 +807,14 @@ export async function createApp(): Promise<express.Express> {
         body.conversationId > 0
           ? body.conversationId
           : undefined;
-      const discarded = discardPendingDraftActions({
-        messageId: msgId,
-        conversationId: convIdParsed,
-      });
+      const execDiscard = () =>
+        discardPendingDraftActions({
+          messageId: msgId,
+          conversationId: convIdParsed,
+        });
+      const discarded = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execDiscard, user)
+        : execDiscard();
       res.json(discarded);
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : 'Unable to discard pending items.';
@@ -577,6 +835,10 @@ export async function createApp(): Promise<express.Express> {
     }
 
     try {
+      if (!handlePersistenceCheck(res)) return;
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
+
       const { userMessageId, newText, language, timezone, timezoneOffsetMinutes, idempotencyKey } =
         req.body as {
           userMessageId?: number;
@@ -597,59 +859,69 @@ export async function createApp(): Promise<express.Express> {
         return;
       }
 
-      const existingMsg = db
-        .prepare(`SELECT id, raw_text, source FROM messages WHERE id = ? AND conversation_id = ? AND role = 'user'`)
-        .get(Number(userMessageId), convId) as
-        | { id: number; raw_text: string; source: 'voice' | 'text' }
-        | undefined;
+      const execEditTurn = async () => {
+        const existingMsg = db
+          .prepare(`SELECT id, raw_text, source FROM messages WHERE id = ? AND conversation_id = ? AND role = 'user'`)
+          .get(Number(userMessageId), convId) as
+          | { id: number; raw_text: string; source: 'voice' | 'text' }
+          | undefined;
 
-      if (!existingMsg) {
-        res.status(404).json({ error: 'User message not found.' });
-        return;
-      }
+        if (!existingMsg) {
+          throw new Error('__NOT_FOUND__User message not found.');
+        }
 
-      const now = new Date().toISOString();
-      db.transaction(() => {
-        db.prepare(
-          `INSERT INTO user_corrections (original_text, corrected_text, target_section, record_id, created_at)
-           VALUES (?, ?, 'conversation', ?, ?)`
-        ).run(existingMsg.raw_text, newText.trim(), existingMsg.id, now);
-        db.prepare(`DELETE FROM messages WHERE conversation_id = ? AND id >= ?`).run(
-          convId,
-          existingMsg.id
-        );
-      })();
-      invalidateConversationContextCache(convId);
+        const now = new Date().toISOString();
+        db.transaction(() => {
+          db.prepare(
+            `INSERT INTO user_corrections (original_text, corrected_text, target_section, record_id, created_at)
+             VALUES (?, ?, 'conversation', ?, ?)`
+          ).run(existingMsg.raw_text, newText.trim(), existingMsg.id, now);
+          db.prepare(`DELETE FROM messages WHERE conversation_id = ? AND id >= ?`).run(
+            convId,
+            existingMsg.id
+          );
+        })();
+        invalidateConversationContextCache(convId);
 
-      const result = await processAssistantCommand({
-        text: newText.trim(),
-        source: existingMsg.source === 'voice' ? 'voice' : 'text',
-        conversationId: convId,
-        language,
-        timezone: timezone?.trim() || 'UTC',
-        timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
-        idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
-      });
-
-      if (
-        existingMsg.raw_text.trim().toLowerCase() !== newText.trim().toLowerCase() &&
-        result.actions.length > 0
-      ) {
-        const primaryAction = result.actions[0];
-        recordCorrectionLearningMemory({
-          originalPhrase: existingMsg.raw_text,
-          correctedSummary: result.actions.map((a) => a.summary).join('; '),
-          targetSection: primaryAction.targetSection,
-          detectedIntent: primaryAction.actionType,
-          extractedEntities: primaryAction.editableFields,
-          category: primaryAction.editableFields.category,
-          languagePreference: language,
+        const result = await processAssistantCommand({
+          text: newText.trim(),
+          source: existingMsg.source === 'voice' ? 'voice' : 'text',
+          conversationId: convId,
+          language,
+          timezone: timezone?.trim() || 'UTC',
+          timezoneOffsetMinutes: typeof timezoneOffsetMinutes === 'number' ? timezoneOffsetMinutes : 0,
+          idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
         });
-      }
+
+        if (
+          existingMsg.raw_text.trim().toLowerCase() !== newText.trim().toLowerCase() &&
+          result.actions.length > 0
+        ) {
+          const primaryAction = result.actions[0];
+          recordCorrectionLearningMemory({
+            originalPhrase: existingMsg.raw_text,
+            correctedSummary: result.actions.map((a) => a.summary).join('; '),
+            targetSection: primaryAction.targetSection,
+            detectedIntent: primaryAction.actionType,
+            extractedEntities: primaryAction.editableFields,
+            category: primaryAction.editableFields.category,
+            languagePreference: language,
+          });
+        }
+        return result;
+      };
+
+      const result = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execEditTurn, user)
+        : await execEditTurn();
 
       res.json(result);
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : 'Unable to update message.';
+      if (rawMessage.startsWith('__NOT_FOUND__')) {
+        res.status(404).json({ error: rawMessage.replace('__NOT_FOUND__', '') });
+        return;
+      }
       const message = sanitizeUserFacingText(rawMessage);
       const isUnavailable =
         /GEMINI_API_KEY|unavailable|timed out|Quota exceeded|503|rate limit|Settings > Secrets/i.test(
@@ -659,7 +931,9 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.patch('/api/messages/:id/feedback', (req: Request, res: Response) => {
+  app.patch('/api/messages/:id/feedback', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid message ID.' });
@@ -670,12 +944,23 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Invalid feedback value.' });
       return;
     }
-    updateMessageFeedback(id, feedback);
-    res.json({ ok: true, feedback });
+    try {
+      if (useFirestoreStorage()) {
+        await fsUpdateMessageFeedback(user.uid, id, feedback);
+      } else {
+        updateMessageFeedback(id, feedback);
+      }
+      res.json({ ok: true, feedback });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to update feedback.';
+      res.status(500).json({ error: message });
+    }
   });
 
   app.post('/api/assistant/transcribe', async (req: Request, res: Response) => {
     try {
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
       const { audioBase64, audioMimeType, language } = req.body as {
         audioBase64?: string;
         audioMimeType?: string;
@@ -711,7 +996,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- Inline Correction of Executed Action (No Duplicates) ---
-  app.patch('/api/actions/:targetSection/:recordId', (req: Request, res: Response) => {
+  app.patch('/api/actions/:targetSection/:recordId', async (req: Request, res: Response) => {
     const targetSection = req.params.targetSection as ActionTargetSection;
     const recordId = Number(req.params.recordId);
     const allowed: ActionTargetSection[] = ['expenses', 'reminders', 'grocery', 'money_lent', 'thoughts'];
@@ -723,17 +1008,24 @@ export async function createApp(): Promise<express.Express> {
 
     try {
       assertDurablePersistenceConfigured();
+      const user = await requireRequestUser(req, res);
+      if (!user) return;
       const { assistantMessageId, updates } = req.body as {
         assistantMessageId?: number;
         updates: Record<string, unknown>;
       };
 
-      const result = updateExistingActionRecord({
-        targetSection,
-        recordId,
-        assistantMessageId,
-        updates: (updates || {}) as Parameters<typeof updateExistingActionRecord>[0]['updates'],
-      });
+      const execUpdate = () =>
+        updateExistingActionRecord({
+          targetSection,
+          recordId,
+          assistantMessageId,
+          updates: (updates || {}) as Parameters<typeof updateExistingActionRecord>[0]['updates'],
+        });
+
+      const result = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execUpdate, user)
+        : execUpdate();
 
       res.json({ ok: true, ...result });
     } catch (err: unknown) {
@@ -743,12 +1035,25 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- Expenses ---
-  app.get('/api/expenses', (_req: Request, res: Response) => {
-    res.json(listExpenses());
+  app.get('/api/expenses', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListExpenses(user.uid));
+        return;
+      }
+      res.json(listExpenses());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load expenses.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/expenses', (req: Request, res: Response) => {
+  app.post('/api/expenses', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const {
       item,
       amount,
@@ -793,64 +1098,99 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Item and a positive amount are required.' });
       return;
     }
-    const now = new Date().toISOString();
-    const profile = getProfile();
-    const tzCtx = resolveTimezoneContext({ profileTimezone: profile.timezone });
-    const cur = (currency || profile.currency || 'INR').toUpperCase();
-    const cat = category?.trim() || 'Other';
-    const expDate = date?.trim() || tzCtx.todayYmd;
-    const expTime = expense_time?.trim() || tzCtx.localTimeHm;
-    const curSummary = cur === 'INR' ? 'Rs' : cur;
 
-    const info = db
-      .prepare(
-        `INSERT INTO expenses (item, canonical_item, amount, amount_paise, unit_price, unit_price_paise, price_mode, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        item.trim(),
-        item.trim().toLowerCase(),
-        finalAmount,
-        amountPaise,
-        unitPriceVal,
-        unitPricePaise,
-        effectiveMode,
-        cur,
-        cat,
-        qtyVal,
-        unitStr,
-        expDate,
-        expTime,
-        notes?.trim() || '',
-        now,
-        now
-      );
-    const id = Number(info.lastInsertRowid);
-    const verified = db.prepare(`SELECT id FROM expenses WHERE id = ?`).get(id) as
-      | { id: number }
-      | undefined;
-    if (!verified) {
-      res.status(500).json({ error: 'Expense could not be verified in database after save.' });
-      return;
+    try {
+      const profile = useFirestoreStorage() ? await fsGetProfile(user.uid) : getProfile();
+      const tzCtx = resolveTimezoneContext({ profileTimezone: profile.timezone });
+      const cur = (currency || profile.currency || 'INR').toUpperCase();
+      const cat = category?.trim() || 'Other';
+      const expDate = date?.trim() || tzCtx.todayYmd;
+      const expTime = expense_time?.trim() || tzCtx.localTimeHm;
+
+      if (useFirestoreStorage()) {
+        const result = await fsCreateExpense(user.uid, {
+          item: item.trim(),
+          canonical_item: item.trim().toLowerCase(),
+          amount: finalAmount,
+          amount_paise: amountPaise,
+          unit_price: unitPriceVal,
+          unit_price_paise: unitPricePaise,
+          price_mode: effectiveMode,
+          currency: cur,
+          category: cat,
+          quantity: qtyVal,
+          unit: unitStr,
+          date: expDate,
+          expense_time: expTime,
+          notes: notes?.trim() || '',
+        });
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+        res.status(201).json(result.list);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const curSummary = cur === 'INR' ? 'Rs' : cur;
+      const info = db
+        .prepare(
+          `INSERT INTO expenses (item, canonical_item, amount, amount_paise, unit_price, unit_price_paise, price_mode, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          item.trim(),
+          item.trim().toLowerCase(),
+          finalAmount,
+          amountPaise,
+          unitPriceVal,
+          unitPricePaise,
+          effectiveMode,
+          cur,
+          cat,
+          qtyVal,
+          unitStr,
+          expDate,
+          expTime,
+          notes?.trim() || '',
+          now,
+          now
+        );
+      const id = Number(info.lastInsertRowid);
+      const verified = db.prepare(`SELECT id FROM expenses WHERE id = ?`).get(id) as
+        | { id: number }
+        | undefined;
+      if (!verified) {
+        res.status(500).json({ error: 'Expense could not be verified in database after save.' });
+        return;
+      }
+      db.prepare(
+        `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+         VALUES ('text', 'expense_add', 'expenses', ?, ?, ?)`
+      ).run(id, `${item.trim()} (${curSummary} ${finalAmount.toFixed(2)})`, now);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+
+      res.status(201).json(listExpenses());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save expense.';
+      res.status(500).json({ error: message });
     }
-    db.prepare(
-      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
-       VALUES ('text', 'expense_add', 'expenses', ?, ?, ?)`
-    ).run(id, `${item.trim()} (${curSummary} ${finalAmount.toFixed(2)})`, now);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-
-    res.status(201).json(listExpenses());
   });
 
-  app.patch('/api/expenses/:id', (req: Request, res: Response) => {
+  app.patch('/api/expenses/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid expense ID.' });
       return;
     }
     try {
+      if (useFirestoreStorage()) {
+        res.json(await fsUpdateExpense(user.uid, id, (req.body || {}) as Record<string, unknown>));
+        return;
+      }
       updateExistingActionRecord({
         targetSection: 'expenses',
         recordId: id,
@@ -863,26 +1203,50 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.delete('/api/expenses/:id', (req: Request, res: Response) => {
+  app.delete('/api/expenses/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid expense ID.' });
       return;
     }
-    db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.json(listExpenses());
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsDeleteExpense(user.uid, id));
+        return;
+      }
+      db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.json(listExpenses());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete expense.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Reminders ---
-  app.get('/api/reminders', (_req: Request, res: Response) => {
-    res.json(listReminders());
+  app.get('/api/reminders', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListReminders(user.uid));
+        return;
+      }
+      res.json(listReminders());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load reminders.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/reminders', (req: Request, res: Response) => {
+  app.post('/api/reminders', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const { title, due_at, timezone, timezoneOffsetMinutes } = req.body as {
       title?: string;
       due_at?: string;
@@ -893,46 +1257,69 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Reminder title and valid date/time are required.' });
       return;
     }
-    const now = new Date().toISOString();
-    const dueIso = new Date(due_at).toISOString();
-    const tzCtx = resolveTimezoneContext({
-      requestedTimezone: timezone,
-      requestedOffsetMinutes: timezoneOffsetMinutes,
-      profileTimezone: getProfile().timezone,
-    });
-    const info = db
-      .prepare(
-        `INSERT INTO reminders (title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'upcoming', 'text', ?, ?)`
-      )
-      .run(title.trim(), dueIso, tzCtx.timezone, tzCtx.timezoneOffsetMinutes, now, now);
-    const id = Number(info.lastInsertRowid);
-    const verified = db.prepare(`SELECT id FROM reminders WHERE id = ?`).get(id) as
-      | { id: number }
-      | undefined;
-    if (!verified) {
-      res.status(500).json({ error: 'Reminder could not be verified in database after save.' });
-      return;
+    try {
+      const dueIso = new Date(due_at).toISOString();
+      const profile = useFirestoreStorage() ? await fsGetProfile(user.uid) : getProfile();
+      const tzCtx = resolveTimezoneContext({
+        requestedTimezone: timezone,
+        requestedOffsetMinutes: timezoneOffsetMinutes,
+        profileTimezone: profile.timezone,
+      });
+
+      if (useFirestoreStorage()) {
+        const result = await fsCreateReminder(user.uid, {
+          title: title.trim(),
+          due_at: dueIso,
+          timezone: tzCtx.timezone,
+          timezone_offset_minutes: tzCtx.timezoneOffsetMinutes,
+          source: 'text',
+        });
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+        res.status(201).json(result.list);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const info = db
+        .prepare(
+          `INSERT INTO reminders (title, due_at, timezone, timezone_offset_minutes, status, source, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'upcoming', 'text', ?, ?)`
+        )
+        .run(title.trim(), dueIso, tzCtx.timezone, tzCtx.timezoneOffsetMinutes, now, now);
+      const id = Number(info.lastInsertRowid);
+      const verified = db.prepare(`SELECT id FROM reminders WHERE id = ?`).get(id) as
+        | { id: number }
+        | undefined;
+      if (!verified) {
+        res.status(500).json({ error: 'Reminder could not be verified in database after save.' });
+        return;
+      }
+      scheduleReminderNotification(id, dueIso);
+      const verifiedSched = db
+        .prepare(`SELECT id FROM notification_schedules WHERE reminder_id = ? LIMIT 1`)
+        .get(id) as { id: number } | undefined;
+      if (!verifiedSched) {
+        res.status(500).json({ error: 'Reminder schedule could not be verified after save.' });
+        return;
+      }
+      db.prepare(
+        `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+         VALUES ('text', 'reminder_add', 'reminders', ?, ?, ?)`
+      ).run(id, title.trim(), now);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.status(201).json(listReminders());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save reminder.';
+      res.status(500).json({ error: message });
     }
-    scheduleReminderNotification(id, dueIso);
-    const verifiedSched = db
-      .prepare(`SELECT id FROM notification_schedules WHERE reminder_id = ? LIMIT 1`)
-      .get(id) as { id: number } | undefined;
-    if (!verifiedSched) {
-      res.status(500).json({ error: 'Reminder schedule could not be verified after save.' });
-      return;
-    }
-    db.prepare(
-      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
-       VALUES ('text', 'reminder_add', 'reminders', ?, ?, ?)`
-    ).run(id, title.trim(), now);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.status(201).json(listReminders());
   });
 
-  app.patch('/api/reminders/:id', (req: Request, res: Response) => {
+  app.patch('/api/reminders/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid reminder ID.' });
@@ -943,54 +1330,87 @@ export async function createApp(): Promise<express.Express> {
       title?: string;
       due_at?: string;
     };
-    const now = new Date().toISOString();
-    if (status === 'upcoming' || status === 'completed') {
-      db.prepare(`UPDATE reminders SET status = ?, updated_at = ? WHERE id = ?`).run(status, now, id);
-      if (status === 'completed') {
-        clearScheduledReminderTimer(id);
-      } else {
-        const row = db.prepare(`SELECT due_at FROM reminders WHERE id = ?`).get(id) as
-          | { due_at: string }
-          | undefined;
-        if (row) scheduleReminderNotification(id, row.due_at);
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsUpdateReminder(user.uid, id, { status, title, due_at }));
+        return;
       }
-      invalidateWorkspaceContextCache();
-      invalidateWorkspaceSnapshotCache();
-    }
-    if (title !== undefined || due_at !== undefined) {
-      updateExistingActionRecord({
-        targetSection: 'reminders',
-        recordId: id,
-        updates: { title, due_at },
-      });
-      if (due_at && !Number.isNaN(Date.parse(due_at))) {
-        scheduleReminderNotification(id, new Date(due_at).toISOString());
+      const now = new Date().toISOString();
+      if (status === 'upcoming' || status === 'completed') {
+        db.prepare(`UPDATE reminders SET status = ?, updated_at = ? WHERE id = ?`).run(status, now, id);
+        if (status === 'completed') {
+          clearScheduledReminderTimer(id);
+        } else {
+          const row = db.prepare(`SELECT due_at FROM reminders WHERE id = ?`).get(id) as
+            | { due_at: string }
+            | undefined;
+          if (row) scheduleReminderNotification(id, row.due_at);
+        }
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
       }
+      if (title !== undefined || due_at !== undefined) {
+        updateExistingActionRecord({
+          targetSection: 'reminders',
+          recordId: id,
+          updates: { title, due_at },
+        });
+        if (due_at && !Number.isNaN(Date.parse(due_at))) {
+          scheduleReminderNotification(id, new Date(due_at).toISOString());
+        }
+      }
+      res.json(listReminders());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Reminder not found.';
+      res.status(404).json({ error: message });
     }
-    res.json(listReminders());
   });
 
-  app.delete('/api/reminders/:id', (req: Request, res: Response) => {
+  app.delete('/api/reminders/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid reminder ID.' });
       return;
     }
-    clearScheduledReminderTimer(id);
-    db.prepare(`DELETE FROM reminders WHERE id = ?`).run(id);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.json(listReminders());
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsDeleteReminder(user.uid, id));
+        return;
+      }
+      clearScheduledReminderTimer(id);
+      db.prepare(`DELETE FROM reminders WHERE id = ?`).run(id);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.json(listReminders());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete reminder.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Grocery ---
-  app.get('/api/grocery', (_req: Request, res: Response) => {
-    res.json(listGroceries());
+  app.get('/api/grocery', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListGroceries(user.uid));
+        return;
+      }
+      res.json(listGroceries());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load groceries.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/grocery', (req: Request, res: Response) => {
+  app.post('/api/grocery', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const { item, quantity, needed_date, category } = req.body as {
       item?: string;
       quantity?: string;
@@ -1001,39 +1421,58 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Item name is required.' });
       return;
     }
-    const now = new Date().toISOString();
-    const info = db
-      .prepare(
-        `INSERT INTO groceries (item, quantity, needed_date, category, completed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?)`
-      )
-      .run(
-        item.trim(),
-        quantity?.trim() || '',
-        needed_date?.trim() || null,
-        category?.trim() || 'Groceries',
-        now,
-        now
-      );
-    const id = Number(info.lastInsertRowid);
-    const verified = db.prepare(`SELECT id FROM groceries WHERE id = ?`).get(id) as
-      | { id: number }
-      | undefined;
-    if (!verified) {
-      res.status(500).json({ error: 'Grocery item could not be verified in database after save.' });
-      return;
+    try {
+      if (useFirestoreStorage()) {
+        const list = await fsCreateGrocery(user.uid, {
+          item: item.trim(),
+          quantity,
+          needed_date,
+          category,
+        });
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+        res.status(201).json(list);
+        return;
+      }
+      const now = new Date().toISOString();
+      const info = db
+        .prepare(
+          `INSERT INTO groceries (item, quantity, needed_date, category, completed, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 0, ?, ?)`
+        )
+        .run(
+          item.trim(),
+          quantity?.trim() || '',
+          needed_date?.trim() || null,
+          category?.trim() || 'Groceries',
+          now,
+          now
+        );
+      const id = Number(info.lastInsertRowid);
+      const verified = db.prepare(`SELECT id FROM groceries WHERE id = ?`).get(id) as
+        | { id: number }
+        | undefined;
+      if (!verified) {
+        res.status(500).json({ error: 'Grocery item could not be verified in database after save.' });
+        return;
+      }
+      db.prepare(
+        `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+         VALUES ('text', 'grocery_add', 'grocery', ?, ?, ?)`
+      ).run(id, quantity?.trim() ? `${item.trim()} (${quantity.trim()})` : item.trim(), now);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.status(201).json(listGroceries());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save grocery item.';
+      res.status(500).json({ error: message });
     }
-    db.prepare(
-      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
-       VALUES ('text', 'grocery_add', 'grocery', ?, ?, ?)`
-    ).run(id, quantity?.trim() ? `${item.trim()} (${quantity.trim()})` : item.trim(), now);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.status(201).json(listGroceries());
   });
 
-  app.patch('/api/grocery/:id', (req: Request, res: Response) => {
+  app.patch('/api/grocery/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid grocery ID.' });
@@ -1046,51 +1485,86 @@ export async function createApp(): Promise<express.Express> {
       needed_date?: string;
       category?: string;
     };
-    const now = new Date().toISOString();
-    if (typeof completed === 'boolean') {
-      db.prepare(`UPDATE groceries SET completed = ?, updated_at = ? WHERE id = ?`).run(
-        completed ? 1 : 0,
-        now,
-        id
-      );
-      invalidateWorkspaceContextCache();
-      invalidateWorkspaceSnapshotCache();
+    try {
+      if (useFirestoreStorage()) {
+        res.json(
+          await fsUpdateGrocery(user.uid, id, { completed, item, quantity, needed_date, category })
+        );
+        return;
+      }
+      const now = new Date().toISOString();
+      if (typeof completed === 'boolean') {
+        db.prepare(`UPDATE groceries SET completed = ?, updated_at = ? WHERE id = ?`).run(
+          completed ? 1 : 0,
+          now,
+          id
+        );
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+      }
+      if (
+        item !== undefined ||
+        quantity !== undefined ||
+        needed_date !== undefined ||
+        category !== undefined
+      ) {
+        updateExistingActionRecord({
+          targetSection: 'grocery',
+          recordId: id,
+          updates: { item, quantity, needed_date, category },
+        });
+      }
+      res.json(listGroceries());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Grocery item not found.';
+      res.status(404).json({ error: message });
     }
-    if (
-      item !== undefined ||
-      quantity !== undefined ||
-      needed_date !== undefined ||
-      category !== undefined
-    ) {
-      updateExistingActionRecord({
-        targetSection: 'grocery',
-        recordId: id,
-        updates: { item, quantity, needed_date, category },
-      });
-    }
-    res.json(listGroceries());
   });
 
-  app.delete('/api/grocery/:id', (req: Request, res: Response) => {
+  app.delete('/api/grocery/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid grocery ID.' });
       return;
     }
-    db.prepare(`DELETE FROM groceries WHERE id = ?`).run(id);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.json(listGroceries());
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsDeleteGrocery(user.uid, id));
+        return;
+      }
+      db.prepare(`DELETE FROM groceries WHERE id = ?`).run(id);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.json(listGroceries());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete grocery item.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Money Lent ---
-  app.get('/api/money-lent', (_req: Request, res: Response) => {
-    res.json(listMoneyLent());
+  app.get('/api/money-lent', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListMoneyLent(user.uid));
+        return;
+      }
+      res.json(listMoneyLent());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load money lent records.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/money-lent', (req: Request, res: Response) => {
+  app.post('/api/money-lent', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const { person, amount, currency, date, note } = req.body as {
       person?: string;
       amount?: number;
@@ -1102,33 +1576,54 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Recipient name and positive amount are required.' });
       return;
     }
-    const now = new Date().toISOString();
-    const cur = (currency || getProfile().currency || 'INR').toUpperCase();
-    const info = db
-      .prepare(
-        `INSERT INTO money_lent (person, amount, currency, date, status, note, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`
-      )
-      .run(person.trim(), amount, cur, date?.trim() || now.slice(0, 10), note?.trim() || '', now, now);
-    const id = Number(info.lastInsertRowid);
-    const verified = db.prepare(`SELECT id FROM money_lent WHERE id = ?`).get(id) as
-      | { id: number }
-      | undefined;
-    if (!verified) {
-      res.status(500).json({ error: 'Money lent record could not be verified in database after save.' });
-      return;
+    try {
+      const now = new Date().toISOString();
+      const profile = useFirestoreStorage() ? await fsGetProfile(user.uid) : getProfile();
+      const cur = (currency || profile.currency || 'INR').toUpperCase();
+      if (useFirestoreStorage()) {
+        const list = await fsCreateMoneyLent(user.uid, {
+          person: person.trim(),
+          amount,
+          currency: cur,
+          date: date?.trim() || now.slice(0, 10),
+          note: note?.trim() || '',
+        });
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+        res.status(201).json(list);
+        return;
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO money_lent (person, amount, currency, date, status, note, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`
+        )
+        .run(person.trim(), amount, cur, date?.trim() || now.slice(0, 10), note?.trim() || '', now, now);
+      const id = Number(info.lastInsertRowid);
+      const verified = db.prepare(`SELECT id FROM money_lent WHERE id = ?`).get(id) as
+        | { id: number }
+        | undefined;
+      if (!verified) {
+        res.status(500).json({ error: 'Money lent record could not be verified in database after save.' });
+        return;
+      }
+      db.prepare(
+        `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+         VALUES ('text', 'money_lent_add', 'money_lent', ?, ?, ?)`
+      ).run(id, `${person.trim()} (${cur} ${amount.toFixed(2)})`, now);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.status(201).json(listMoneyLent());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save money lent record.';
+      res.status(500).json({ error: message });
     }
-    db.prepare(
-      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
-       VALUES ('text', 'money_lent_add', 'money_lent', ?, ?, ?)`
-    ).run(id, `${person.trim()} (${cur} ${amount.toFixed(2)})`, now);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.status(201).json(listMoneyLent());
   });
 
-  app.patch('/api/money-lent/:id', (req: Request, res: Response) => {
+  app.patch('/api/money-lent/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid record ID.' });
@@ -1140,81 +1635,133 @@ export async function createApp(): Promise<express.Express> {
       amount?: number;
       date?: string;
     };
-    const now = new Date().toISOString();
-    if (status === 'pending' || status === 'repaid') {
-      db.prepare(`UPDATE money_lent SET status = ?, repaid_at = ?, updated_at = ? WHERE id = ?`).run(
-        status,
-        status === 'repaid' ? now : null,
-        now,
-        id
-      );
-      invalidateWorkspaceContextCache();
-      invalidateWorkspaceSnapshotCache();
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsUpdateMoneyLent(user.uid, id, { status, person, amount, date }));
+        return;
+      }
+      const now = new Date().toISOString();
+      if (status === 'pending' || status === 'repaid') {
+        db.prepare(`UPDATE money_lent SET status = ?, repaid_at = ?, updated_at = ? WHERE id = ?`).run(
+          status,
+          status === 'repaid' ? now : null,
+          now,
+          id
+        );
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+      }
+      if (person !== undefined || amount !== undefined || date !== undefined) {
+        updateExistingActionRecord({
+          targetSection: 'money_lent',
+          recordId: id,
+          updates: { person, amount, date },
+        });
+      }
+      res.json(listMoneyLent());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Money lent record not found.';
+      res.status(404).json({ error: message });
     }
-    if (person !== undefined || amount !== undefined || date !== undefined) {
-      updateExistingActionRecord({
-        targetSection: 'money_lent',
-        recordId: id,
-        updates: { person, amount, date },
-      });
-    }
-    res.json(listMoneyLent());
   });
 
-  app.delete('/api/money-lent/:id', (req: Request, res: Response) => {
+  app.delete('/api/money-lent/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid record ID.' });
       return;
     }
-    db.prepare(`DELETE FROM money_lent WHERE id = ?`).run(id);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.json(listMoneyLent());
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsDeleteMoneyLent(user.uid, id));
+        return;
+      }
+      db.prepare(`DELETE FROM money_lent WHERE id = ?`).run(id);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.json(listMoneyLent());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete record.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Thoughts ---
-  app.get('/api/thoughts', (_req: Request, res: Response) => {
-    res.json(listThoughts());
+  app.get('/api/thoughts', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListThoughts(user.uid));
+        return;
+      }
+      res.json(listThoughts());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load thoughts.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/thoughts', (req: Request, res: Response) => {
+  app.post('/api/thoughts', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const { content, topic } = req.body as { content?: string; topic?: string };
     if (!content?.trim()) {
       res.status(400).json({ error: 'Thought content is required.' });
       return;
     }
-    const now = new Date().toISOString();
-    const info = db
-      .prepare(`INSERT INTO thoughts (content, topic, created_at, updated_at) VALUES (?, ?, ?, ?)`)
-      .run(content.trim(), topic?.trim() || 'General', now, now);
-    const id = Number(info.lastInsertRowid);
-    const verified = db.prepare(`SELECT id FROM thoughts WHERE id = ?`).get(id) as
-      | { id: number }
-      | undefined;
-    if (!verified) {
-      res.status(500).json({ error: 'Thought could not be verified in database after save.' });
-      return;
+    try {
+      if (useFirestoreStorage()) {
+        const list = await fsCreateThought(user.uid, { content: content.trim(), topic });
+        invalidateWorkspaceContextCache();
+        invalidateWorkspaceSnapshotCache();
+        res.status(201).json(list);
+        return;
+      }
+      const now = new Date().toISOString();
+      const info = db
+        .prepare(`INSERT INTO thoughts (content, topic, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+        .run(content.trim(), topic?.trim() || 'General', now, now);
+      const id = Number(info.lastInsertRowid);
+      const verified = db.prepare(`SELECT id FROM thoughts WHERE id = ?`).get(id) as
+        | { id: number }
+        | undefined;
+      if (!verified) {
+        res.status(500).json({ error: 'Thought could not be verified in database after save.' });
+        return;
+      }
+      db.prepare(
+        `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
+         VALUES ('text', 'thought_add', 'thoughts', ?, ?, ?)`
+      ).run(id, content.trim(), now);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.status(201).json(listThoughts());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save thought.';
+      res.status(500).json({ error: message });
     }
-    db.prepare(
-      `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
-       VALUES ('text', 'thought_add', 'thoughts', ?, ?, ?)`
-    ).run(id, content.trim(), now);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.status(201).json(listThoughts());
   });
 
-  app.patch('/api/thoughts/:id', (req: Request, res: Response) => {
+  app.patch('/api/thoughts/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid thought ID.' });
       return;
     }
     try {
+      if (useFirestoreStorage()) {
+        const body = (req.body || {}) as { content?: string; topic?: string };
+        res.json(await fsUpdateThought(user.uid, id, body));
+        return;
+      }
       updateExistingActionRecord({
         targetSection: 'thoughts',
         recordId: id,
@@ -1227,79 +1774,181 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.delete('/api/thoughts/:id', (req: Request, res: Response) => {
+  app.delete('/api/thoughts/:id', async (req: Request, res: Response) => {
     if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid thought ID.' });
       return;
     }
-    db.prepare(`DELETE FROM thoughts WHERE id = ?`).run(id);
-    invalidateWorkspaceContextCache();
-    invalidateWorkspaceSnapshotCache();
-    res.json(listThoughts());
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsDeleteThought(user.uid, id));
+        return;
+      }
+      db.prepare(`DELETE FROM thoughts WHERE id = ?`).run(id);
+      invalidateWorkspaceContextCache();
+      invalidateWorkspaceSnapshotCache();
+      res.json(listThoughts());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to delete thought.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Inbox (Real Notifications & Scheduled Alerts) ---
-  app.get('/api/inbox', (_req: Request, res: Response) => {
-    res.json(listInboxEvents());
+  app.get('/api/inbox', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListInboxEvents(user.uid));
+        return;
+      }
+      res.json(listInboxEvents());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load inbox.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.patch('/api/inbox/:id/read', (req: Request, res: Response) => {
+  app.patch('/api/inbox/:id/read', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ error: 'Invalid inbox item ID.' });
       return;
     }
-    res.json(markInboxEventRead(id));
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsMarkInboxRead(user.uid, id));
+        return;
+      }
+      res.json(markInboxEventRead(id));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to update inbox event.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/inbox/read-all', (_req: Request, res: Response) => {
-    res.json(markAllInboxEventsRead());
+  app.post('/api/inbox/read-all', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsMarkAllInboxRead(user.uid));
+        return;
+      }
+      res.json(markAllInboxEventsRead());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to mark inbox read.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Activity Log ---
-  app.get('/api/activity', (req: Request, res: Response) => {
+  app.get('/api/activity', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const source = typeof req.query.source === 'string' ? req.query.source : undefined;
-    res.json(listActivity(source));
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsListActivity(user.uid, source));
+        return;
+      }
+      res.json(listActivity(source));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load activity log.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Notifications & Web Push ---
-  app.get('/api/notifications/status', (_req: Request, res: Response) => {
-    res.json(getNotificationStatus());
+  app.get('/api/notifications/status', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json(await fsGetNotificationStatus(user.uid));
+        return;
+      }
+      res.json(getNotificationStatus());
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to fetch notification status.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.post('/api/notifications/subscribe', (req: Request, res: Response) => {
+  app.post('/api/notifications/subscribe', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const sub = req.body as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
     if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
       res.status(400).json({ error: 'Invalid push subscription payload.' });
       return;
     }
-    res.json(
-      savePushSubscription({
+    try {
+      const payload = {
         endpoint: sub.endpoint,
         keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth },
-      })
-    );
-  });
-
-  app.post('/api/notifications/unsubscribe', (req: Request, res: Response) => {
-    const { endpoint } = req.body as { endpoint?: string };
-    if (endpoint) removePushSubscription(endpoint);
-    res.json({ ok: true });
-  });
-
-  app.get('/api/notifications/due', async (_req: Request, res: Response) => {
-    const newlyDue = await processDueReminders();
-    const pendingAlerts = getPendingBrowserAlerts();
-    const mergedMap = new Map<number, (typeof newlyDue)[number]>();
-    for (const r of [...newlyDue, ...pendingAlerts]) {
-      mergedMap.set(r.id, r);
+      };
+      if (useFirestoreStorage()) {
+        res.json(await fsSavePushSubscription(user.uid, payload));
+        return;
+      }
+      res.json(savePushSubscription(payload));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to save push subscription.';
+      res.status(500).json({ error: message });
     }
-    res.json({ dueReminders: [...mergedMap.values()] });
   });
 
-  app.post('/api/notifications/ack', (req: Request, res: Response) => {
+  app.post('/api/notifications/unsubscribe', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    const { endpoint } = req.body as { endpoint?: string };
+    try {
+      if (endpoint) {
+        if (useFirestoreStorage()) {
+          await fsRemovePushSubscription(user.uid, endpoint);
+        } else {
+          removePushSubscription(endpoint);
+        }
+      }
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to remove push subscription.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/notifications/due', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    try {
+      if (useFirestoreStorage()) {
+        res.json({ dueReminders: await fsCheckDueReminders(user.uid) });
+        return;
+      }
+      const newlyDue = await processDueReminders();
+      const pendingAlerts = getPendingBrowserAlerts();
+      const mergedMap = new Map<number, (typeof newlyDue)[number]>();
+      for (const r of [...newlyDue, ...pendingAlerts]) {
+        mergedMap.set(r.id, r);
+      }
+      res.json({ dueReminders: [...mergedMap.values()] });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to check due reminders.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/notifications/ack', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const { reminderId, delivered, error } = req.body as {
       reminderId?: number;
       delivered?: boolean;
@@ -1309,16 +1958,28 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Invalid reminderId.' });
       return;
     }
-    markBrowserNotificationDelivered(Number(reminderId), Boolean(delivered), error);
-    res.json({ ok: true });
+    try {
+      if (useFirestoreStorage()) {
+        await fsAckBrowserNotification(user.uid, Number(reminderId), Boolean(delivered), error);
+      } else {
+        markBrowserNotificationDelivered(Number(reminderId), Boolean(delivered), error);
+      }
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to acknowledge notification.';
+      res.status(500).json({ error: message });
+    }
   });
 
   app.post('/api/notifications/test', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     try {
       const { endpoint } = (req.body || {}) as { endpoint?: string };
-      const result = await sendTestPushNotification(
-        typeof endpoint === 'string' && endpoint.trim() ? endpoint.trim() : undefined
-      );
+      const preferred = typeof endpoint === 'string' && endpoint.trim() ? endpoint.trim() : undefined;
+      const result = useFirestoreStorage()
+        ? await fsSendTestPushNotification(user.uid, preferred)
+        : await sendTestPushNotification(preferred);
       if (!result.ok) {
         const firstErr = result.results.find((r) => r.error)?.error || 'Push delivery failed.';
         res.status(502).json({ error: firstErr, ...result });
@@ -1355,8 +2016,20 @@ export async function createApp(): Promise<express.Express> {
       res.status(401).json({ error: 'Invalid WhatsApp webhook signature.' });
       return;
     }
-    await handleIncomingWhatsAppPayload(req.body);
-    res.status(200).json({ status: 'received' });
+    try {
+      if (useFirestoreStorage()) {
+        const waUid = (process.env.WHATSAPP_DEFAULT_UID || '').trim();
+        if (waUid) {
+          await runWithFirestoreWorkspace(waUid, () => handleIncomingWhatsAppPayload(req.body));
+        }
+      } else {
+        await handleIncomingWhatsAppPayload(req.body);
+      }
+      res.status(200).json({ status: 'received' });
+    } catch (err: unknown) {
+      console.error('[SuniO WhatsApp] Webhook processing error:', err);
+      res.status(500).json({ error: 'Unable to process WhatsApp payload.' });
+    }
   });
 
   // --- ElevenLabs Conversational AI ---
@@ -1373,6 +2046,8 @@ export async function createApp(): Promise<express.Express> {
 
   app.post('/api/elevenlabs/session', async (req: Request, res: Response) => {
     res.type('application/json');
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     try {
       const forceRefresh = Boolean((req.body as { forceRefresh?: boolean } | undefined)?.forceRefresh);
       const session = await createElevenLabsSignedSession({ forceRefresh });
@@ -1393,6 +2068,9 @@ export async function createApp(): Promise<express.Express> {
 
   app.post('/api/elevenlabs/tool', async (req: Request, res: Response) => {
     res.type('application/json');
+    if (!handlePersistenceCheck(res)) return;
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     try {
       const body = (req.body || {}) as {
         toolName?: string;
@@ -1426,17 +2104,22 @@ export async function createApp(): Promise<express.Express> {
           ? Number(rawConvId.trim())
           : null;
 
-      const result = await executeElevenLabsToolCommand({
-        toolName: body.toolName || body.tool_name,
-        arguments: body.arguments || body.parameters || (req.body as Record<string, unknown>),
-        transcript: body.transcript || body.text || body.command || body.utterance || body.query,
-        conversationId,
-        language,
-        timezone: body.timezone?.trim() || getProfile().timezone || 'Asia/Kolkata',
-        timezoneOffsetMinutes:
-          typeof body.timezoneOffsetMinutes === 'number' ? body.timezoneOffsetMinutes : undefined,
-        idempotencyKey: body.idempotencyKey,
-      });
+      const execTool = async () =>
+        executeElevenLabsToolCommand({
+          toolName: body.toolName || body.tool_name,
+          arguments: body.arguments || body.parameters || (req.body as Record<string, unknown>),
+          transcript: body.transcript || body.text || body.command || body.utterance || body.query,
+          conversationId,
+          language,
+          timezone: body.timezone?.trim() || getProfile().timezone || 'Asia/Kolkata',
+          timezoneOffsetMinutes:
+            typeof body.timezoneOffsetMinutes === 'number' ? body.timezoneOffsetMinutes : undefined,
+          idempotencyKey: body.idempotencyKey,
+        });
+
+      const result = useFirestoreStorage()
+        ? await runWithFirestoreWorkspace(user.uid, execTool, user)
+        : await execTool();
 
       res.json(result);
     } catch (err: unknown) {
@@ -1500,6 +2183,10 @@ export async function createApp(): Promise<express.Express> {
 
       void (async () => {
         try {
+          if (!handlePersistenceCheck(res)) return;
+          const user = await requireRequestUser(req, res);
+          if (!user) return;
+
           const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
           if (uploadedFiles.length === 0) {
             res.status(400).json({ error: 'Please upload at least one PDF or image file.' });
@@ -1548,6 +2235,39 @@ export async function createApp(): Promise<express.Express> {
               ? Number(body.timezoneOffsetMinutes.trim())
               : undefined;
 
+          if (useFirestoreStorage()) {
+            const payload = await runWithFirestoreWorkspace(
+              user.uid,
+              async () => {
+                const { job, idempotentHit, inMemoryAttachments } = enqueueDocumentAnalysisJob({
+                  files: uploadedFiles.map((f) => ({
+                    originalname: f.originalname,
+                    mimetype: f.mimetype,
+                    buffer: f.buffer,
+                  })),
+                  promptText: typeof body.text === 'string' ? body.text : undefined,
+                  source: body.source === 'voice' ? 'voice' : 'text',
+                  conversationId: convIdParsed,
+                  language: body.language,
+                  timezone: typeof body.timezone === 'string' ? body.timezone.trim() : undefined,
+                  timezoneOffsetMinutes: offsetParsed,
+                  idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
+                });
+                const finishedJob =
+                  job.status === 'completed' || job.status === 'failed'
+                    ? job
+                    : (await processBackgroundJobNow(job.id, inMemoryAttachments)) || job;
+                const messages = finishedJob.conversation_id
+                  ? getConversationMessages(finishedJob.conversation_id)
+                  : undefined;
+                return { ok: true, idempotentHit, job: finishedJob, messages };
+              },
+              user
+            );
+            res.status(200).json(payload);
+            return;
+          }
+
           const { job, idempotentHit, inMemoryAttachments } = enqueueDocumentAnalysisJob({
             files: uploadedFiles.map((f) => ({
               originalname: f.originalname,
@@ -1587,27 +2307,57 @@ export async function createApp(): Promise<express.Express> {
           });
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : 'Unable to process uploaded files.';
-          res.status(400).json({ error: sanitizeUserFacingText(msg) });
+          res
+            .status(isPersistenceConfigError(msg) ? 503 : 400)
+            .json({ error: sanitizeUserFacingText(msg) });
         }
       })();
     });
   });
 
-  app.get('/api/jobs', (req: Request, res: Response) => {
-    const activeUserKey = resolveActiveUserKey();
+  app.get('/api/jobs', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 40;
-    const jobs = listBackgroundJobs(Number.isFinite(rawLimit) ? rawLimit : 40, activeUserKey);
-    res.json({ jobs });
+    try {
+      if (useFirestoreStorage()) {
+        res.json({ jobs: await fsListBackgroundJobs(user.uid, Number.isFinite(rawLimit) ? rawLimit : 40) });
+        return;
+      }
+      const activeUserKey = resolveActiveUserKey();
+      const jobs = listBackgroundJobs(Number.isFinite(rawLimit) ? rawLimit : 40, activeUserKey);
+      res.json({ jobs });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load background jobs.';
+      res.status(500).json({ error: message });
+    }
   });
 
-  app.get('/api/jobs/:id', (req: Request, res: Response) => {
-    const activeUserKey = resolveActiveUserKey();
-    const job = getBackgroundJob(String(req.params.id || '').trim(), activeUserKey);
-    if (!job) {
-      res.status(404).json({ error: 'Background job not found.' });
-      return;
+  app.get('/api/jobs/:id', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
+    const jobId = String(req.params.id || '').trim();
+    try {
+      if (useFirestoreStorage()) {
+        const job = await fsGetBackgroundJob(user.uid, jobId);
+        if (!job) {
+          res.status(404).json({ error: 'Background job not found.' });
+          return;
+        }
+        res.json({ job });
+        return;
+      }
+      const activeUserKey = resolveActiveUserKey();
+      const job = getBackgroundJob(jobId, activeUserKey);
+      if (!job) {
+        res.status(404).json({ error: 'Background job not found.' });
+        return;
+      }
+      res.json({ job });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unable to load background job.';
+      res.status(500).json({ error: message });
     }
-    res.json({ job });
   });
 
   app.use('/api', (_req: Request, res: Response) => {

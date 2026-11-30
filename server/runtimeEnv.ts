@@ -1,6 +1,10 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import {
+  getResolvedFirebaseProjectId,
+  hasFirebaseServiceAccountCredentials,
+} from './firebaseAdmin.ts';
 
 let cachedServerless: boolean | null = null;
 let cachedWritableDir: string | null = null;
@@ -92,34 +96,28 @@ export function resolveUploadsRootDir(): string {
 }
 
 export type DatabasePersistenceMode =
+  | 'firestore-admin'
   | 'local-sqlite'
-  | 'vercel-blob-sync'
-  | 'upstash-redis-sync'
-  | 'firebase-rtdb-sync'
-  | 'tmp-ephemeral';
+  | 'firebase-credentials-missing';
 
 export function getDatabasePersistenceMode(): DatabasePersistenceMode {
-  if (!isServerlessRuntime()) {
-    return 'local-sqlite';
+  const hasProject = Boolean(getResolvedFirebaseProjectId());
+  const hasCreds = hasFirebaseServiceAccountCredentials();
+
+  if (isServerlessRuntime()) {
+    if (hasProject && hasCreds) {
+      return 'firestore-admin';
+    }
+    return 'firebase-credentials-missing';
   }
-  if ((process.env.BLOB_READ_WRITE_TOKEN || '').trim()) {
-    return 'vercel-blob-sync';
+
+  if (hasProject && hasCreds) {
+    return 'firestore-admin';
   }
-  const redisUrl = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
-  const redisToken = (
-    process.env.UPSTASH_REDIS_REST_TOKEN ||
-    process.env.KV_REST_API_TOKEN ||
-    ''
-  ).trim();
-  if (redisUrl && redisToken) {
-    return 'upstash-redis-sync';
-  }
-  if ((process.env.FIREBASE_DATABASE_URL || '').trim()) {
-    return 'firebase-rtdb-sync';
-  }
-  return 'tmp-ephemeral';
+
+  return 'local-sqlite';
 }
 
 export function isPersistentDatabaseConfigured(): boolean {
-  return getDatabasePersistenceMode() !== 'tmp-ephemeral';
+  return getDatabasePersistenceMode() !== 'firebase-credentials-missing';
 }

@@ -1816,17 +1816,91 @@ function captureWorkspaceSnapshot(): WorkspaceSnapshot {
   return snap;
 }
 
+interface SqliteColumnInfo {
+  name: string;
+  type: string;
+  notnull: number;
+  dflt_value: string | null;
+}
+
+function parseSqliteColumnDefault(col: SqliteColumnInfo): string | number | null {
+  if (col.dflt_value !== null && col.dflt_value !== undefined) {
+    const raw = String(col.dflt_value).trim();
+    if (/^null$/i.test(raw)) return null;
+    if (
+      (raw.startsWith("'") && raw.endsWith("'")) ||
+      (raw.startsWith('"') && raw.endsWith('"'))
+    ) {
+      return raw.slice(1, -1).replace(/''/g, "'");
+    }
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && raw !== '') {
+      return asNum;
+    }
+    return raw;
+  }
+  const upperType = (col.type || '').toUpperCase();
+  if (upperType.includes('INT') || upperType.includes('REAL') || upperType.includes('NUM')) {
+    return 0;
+  }
+  return '';
+}
+
+function coerceSqliteBindValue(
+  val: unknown,
+  col: SqliteColumnInfo
+): string | number | bigint | Buffer | null {
+  if (val === undefined || val === null) {
+    return col.notnull === 1 ? parseSqliteColumnDefault(col) : null;
+  }
+  if (typeof val === 'boolean') {
+    return val ? 1 : 0;
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) {
+      return col.notnull === 1 ? parseSqliteColumnDefault(col) : null;
+    }
+    return val;
+  }
+  if (typeof val === 'bigint' || typeof val === 'string') {
+    return val;
+  }
+  if (Buffer.isBuffer(val)) {
+    return val;
+  }
+  if (val instanceof Uint8Array) {
+    return Buffer.from(val);
+  }
+  if (val instanceof Date) {
+    return val.toISOString();
+  }
+  if (
+    typeof val === 'object' &&
+    typeof (val as { toDate?: unknown }).toDate === 'function'
+  ) {
+    try {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return JSON.stringify(val);
+    }
+  }
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
 function insertRowsIntoSqlite(table: string, rows: Array<Record<string, unknown>>): void {
   if (rows.length === 0) return;
-  const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
-    (c) => c.name
-  );
+  const colInfos = db.prepare(`PRAGMA table_info(${table})`).all() as SqliteColumnInfo[];
+  const cols = colInfos.map((c) => c.name);
   const placeholders = cols.map(() => '?').join(', ');
   const stmt = db.prepare(
     `INSERT OR REPLACE INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`
   );
   for (const row of rows) {
-    stmt.run(...cols.map((c) => (row[c] === undefined ? null : row[c])));
+    stmt.run(...colInfos.map((col) => coerceSqliteBindValue(row[col.name], col)));
   }
 }
 
@@ -1896,121 +1970,125 @@ async function hydrateSqliteWorkspaceFromFirestore(uid: string): Promise<Workspa
 
   const countersData = (countersSnap.exists ? countersSnap.data() : {}) as Record<string, unknown>;
 
-  db.transaction(() => {
-    db.exec(`PRAGMA foreign_keys = OFF;`);
-    for (const spec of [...WORKSPACE_TABLES].reverse()) {
-      db.exec(`DELETE FROM ${spec.table};`);
-    }
-
-    if (profileSnap.exists) {
-      const p = profileSnap.data() as Record<string, unknown>;
-      insertRowsIntoSqlite('profile', [
-        {
-          id: 1,
-          name: p.name ?? '',
-          language: p.language ?? 'English',
-          currency: p.currency ?? 'INR',
-          timezone: p.timezone ?? 'Asia/Kolkata',
-          updated_at: p.updated_at ?? new Date().toISOString(),
-        },
-      ]);
-    }
-
-    insertRowsIntoSqlite(
-      'conversations',
-      convsSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite('messages', messagesRows);
-    insertRowsIntoSqlite(
-      'expenses',
-      expensesSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'reminders',
-      remindersSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'groceries',
-      groceriesSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'money_lent',
-      lentSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'thoughts',
-      thoughtsSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'activity_log',
-      activitySnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'inbox_events',
-      inboxSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'notification_schedules',
-      schedSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'learning_memory',
-      memorySnap.docs.map((d) => mapFirestoreMemoryToSqliteRow(d.data() as Record<string, unknown>))
-    );
-    insertRowsIntoSqlite(
-      'background_jobs',
-      jobsSnap.docs.map((d) => {
-        const j = d.data() as Record<string, unknown>;
-        return {
-          ...j,
-          files_json: JSON.stringify(Array.isArray(j.files) ? j.files : []),
-        };
-      })
-    );
-    insertRowsIntoSqlite(
-      'processed_documents',
-      procDocsSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'action_idempotency',
-      actIdemSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'idempotency_keys',
-      idemKeysSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'user_vocabulary',
-      vocabSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'user_corrections',
-      corrSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'calculation_entries',
-      calcSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-    insertRowsIntoSqlite(
-      'recognized_intents',
-      recogSnap.docs.map((d) => d.data() as Record<string, unknown>)
-    );
-
-    // Ensure SQLite sqlite_sequence stays >= Firestore counters so newly inserted SQLite IDs never collide
-    for (const key of NUMERIC_COUNTER_KEYS) {
-      const counterVal = Number(countersData[key] || 0);
-      const maxRow = db.prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM ${key}`).get() as {
-        max_id: number;
-      };
-      const nextSeq = Math.max(counterVal, maxRow?.max_id || 0);
-      if (nextSeq > 0) {
-        db.prepare(`DELETE FROM sqlite_sequence WHERE name = ?`).run(key);
-        db.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`).run(key, nextSeq);
+  // SQLite treats PRAGMA foreign_keys = OFF as a no-op inside an active transaction,
+  // so toggle it strictly outside db.transaction(...) to avoid FK cascades during hydration.
+  db.pragma('foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      for (const spec of [...WORKSPACE_TABLES].reverse()) {
+        db.exec(`DELETE FROM ${spec.table};`);
       }
-    }
 
-    db.exec(`PRAGMA foreign_keys = ON;`);
-  })();
+      if (profileSnap.exists) {
+        const p = profileSnap.data() as Record<string, unknown>;
+        insertRowsIntoSqlite('profile', [
+          {
+            id: 1,
+            name: p.name ?? '',
+            language: p.language ?? 'English',
+            currency: p.currency ?? 'INR',
+            timezone: p.timezone ?? 'Asia/Kolkata',
+            updated_at: p.updated_at ?? new Date().toISOString(),
+          },
+        ]);
+      }
+
+      insertRowsIntoSqlite(
+        'conversations',
+        convsSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite('messages', messagesRows);
+      insertRowsIntoSqlite(
+        'expenses',
+        expensesSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'reminders',
+        remindersSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'groceries',
+        groceriesSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'money_lent',
+        lentSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'thoughts',
+        thoughtsSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'activity_log',
+        activitySnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'inbox_events',
+        inboxSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'notification_schedules',
+        schedSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'learning_memory',
+        memorySnap.docs.map((d) => mapFirestoreMemoryToSqliteRow(d.data() as Record<string, unknown>))
+      );
+      insertRowsIntoSqlite(
+        'background_jobs',
+        jobsSnap.docs.map((d) => {
+          const j = d.data() as Record<string, unknown>;
+          return {
+            ...j,
+            files_json: JSON.stringify(Array.isArray(j.files) ? j.files : []),
+          };
+        })
+      );
+      insertRowsIntoSqlite(
+        'processed_documents',
+        procDocsSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'action_idempotency',
+        actIdemSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'idempotency_keys',
+        idemKeysSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'user_vocabulary',
+        vocabSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'user_corrections',
+        corrSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'calculation_entries',
+        calcSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'recognized_intents',
+        recogSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+
+      // Ensure SQLite sqlite_sequence stays >= Firestore counters so newly inserted SQLite IDs never collide
+      for (const key of NUMERIC_COUNTER_KEYS) {
+        const counterVal = Number(countersData[key] || 0);
+        const maxRow = db.prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM ${key}`).get() as {
+          max_id: number;
+        };
+        const nextSeq = Math.max(counterVal, maxRow?.max_id || 0);
+        if (nextSeq > 0) {
+          db.prepare(`DELETE FROM sqlite_sequence WHERE name = ?`).run(key);
+          db.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`).run(key, nextSeq);
+        }
+      }
+    })();
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
 
   return captureWorkspaceSnapshot();
 }
@@ -2041,26 +2119,36 @@ function getFirestoreDocRefForTable(
   return root.collection(table).doc(safeFirestoreDocId(pkVal));
 }
 
+function stripUndefinedKeys<T extends Record<string, unknown>>(obj: T): T {
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      clean[k] = v;
+    }
+  }
+  return clean as T;
+}
+
 function mapSqliteRowForFirestore(
   table: string,
   row: Record<string, unknown>,
   uid: string
 ): Record<string, unknown> {
   if (table === 'messages') {
-    return mapSqliteMessageToFirestore(row, uid);
+    return stripUndefinedKeys(mapSqliteMessageToFirestore(row, uid));
   }
   if (table === 'learning_memory') {
-    return mapSqliteMemoryToFirestore(row, uid);
+    return stripUndefinedKeys(mapSqliteMemoryToFirestore(row, uid));
   }
   if (table === 'background_jobs') {
     const { files_json, ...rest } = row;
-    return {
+    return stripUndefinedKeys({
       ...rest,
       ownerId: uid,
       files: safeJsonParse(files_json, []),
-    };
+    });
   }
-  return { ...row, ownerId: uid };
+  return stripUndefinedKeys({ ...row, ownerId: uid });
 }
 
 async function flushWorkspaceDiffToFirestore(

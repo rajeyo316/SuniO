@@ -317,6 +317,7 @@ function HomeAssistantStage({
   const composerFileInputRef = useRef<HTMLInputElement>(null);
   const [isEditingTranscript, setIsEditingTranscript] = useState(false);
   const [isTranscribingEdit, setIsTranscribingEdit] = useState(false);
+  const [isSubmittingDictate, setIsSubmittingDictate] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [thinkingStepIdx, setThinkingStepIdx] = useState(0);
   const [pendingUserTurn, setPendingUserTurn] = useState<{
@@ -350,6 +351,11 @@ function HomeAssistantStage({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number>(0);
   const isListeningActiveRef = useRef<boolean>(false);
+  const isStoppingListeningRef = useRef<boolean>(false);
+  const isSubmittingDictateRef = useRef<boolean>(false);
+  const typedInputRef = useRef<string>('');
+  const editingCalcStepIdRef = useRef<string | null>(null);
+  const prevConversationIdRef = useRef<number | null>(conversationId);
   const hasSpokenRef = useRef<boolean>(false);
   const firstVoiceAtRef = useRef<number>(0);
   const lastVoiceActivityAtRef = useRef<number>(0);
@@ -403,6 +409,14 @@ function HomeAssistantStage({
   useEffect(() => {
     orbStateRef.current = orbState;
   }, [orbState]);
+
+  useEffect(() => {
+    typedInputRef.current = typedInput;
+  }, [typedInput]);
+
+  useEffect(() => {
+    editingCalcStepIdRef.current = editingCalcStepId;
+  }, [editingCalcStepId]);
 
   useEffect(() => {
     uploadCardsRef.current = uploadCards;
@@ -1317,14 +1331,24 @@ function HomeAssistantStage({
   }, [cleanupAudioHardware]);
 
   useEffect(() => {
+    const prevId = prevConversationIdRef.current;
+    prevConversationIdRef.current = conversationId;
+    // Only reset when explicitly switching from an existing conversation back to New Conversation,
+    // never when pendingUserTurn clears after a failed submission on a fresh screen.
     if (
+      prevId !== null &&
       conversationId === null &&
       messages.length === 0 &&
       !pendingUserTurn &&
-      !isListeningActiveRef.current
+      !isListeningActiveRef.current &&
+      !isSubmittingDictateRef.current
     ) {
       setOrbState('idle');
       setErrorMessage(null);
+      setLiveTranscript('');
+      committedTranscriptRef.current = '';
+      liveTranscriptRef.current = '';
+      setIsEditingTranscript(false);
     }
   }, [conversationId, messages.length, pendingUserTurn]);
 
@@ -1497,14 +1521,26 @@ function HomeAssistantStage({
       audioMimeType?: string;
       source: 'voice' | 'text';
     }) => {
+      const isVoiceTurn = opts.source === 'voice';
+      if (isVoiceTurn && isSubmittingDictateRef.current) {
+        return;
+      }
+
+      const preservedVoiceText =
+        opts.text?.trim() || (liveTranscriptRef.current || liveTranscript).trim();
+      const preservedTypedText = typedInputRef.current;
       const displayText =
         opts.text?.trim() || (opts.audioBase64 ? 'Transcribing voice message...' : '');
 
-      setTypedInput('');
-      setLiveTranscript('');
+      if (isVoiceTurn) {
+        isSubmittingDictateRef.current = true;
+        setIsSubmittingDictate(true);
+      } else {
+        setTypedInput('');
+      }
+
       setCustomCalcSteps(null);
       setEditingCalcStepId(null);
-      setIsEditingTranscript(false);
       setErrorMessage(null);
       setPendingUserTurn({
         text: displayText,
@@ -1515,7 +1551,7 @@ function HomeAssistantStage({
 
       try {
         const res = await api.processCommand({
-          text: opts.text,
+          text: opts.text?.trim() || undefined,
           audioBase64: opts.audioBase64,
           audioMimeType: opts.audioMimeType,
           source: opts.source,
@@ -1563,7 +1599,7 @@ function HomeAssistantStage({
         };
 
         if (
-          opts.source === 'voice' &&
+          isVoiceTurn &&
           userMsg.raw_text.trim() === displayText.trim() &&
           displayText !== 'Transcribing voice message...'
         ) {
@@ -1587,6 +1623,14 @@ function HomeAssistantStage({
           }
           notifyExecutedActions(res.actions);
         }
+
+        // Reset Dictate / composer state ONLY after confirmed backend processing & DB save
+        setTypedInput('');
+        setLiveTranscript('');
+        committedTranscriptRef.current = '';
+        liveTranscriptRef.current = '';
+        setIsEditingTranscript(false);
+        setSpeechNotice(null);
         setPendingUserTurn(null);
         setOrbState('completed');
 
@@ -1598,12 +1642,31 @@ function HomeAssistantStage({
         const msg = err instanceof Error ? err.message : 'Unable to process request.';
         setPendingUserTurn(null);
         setErrorMessage(msg);
-        setOrbState('idle');
+
+        if (isVoiceTurn) {
+          // Keep the spoken transcript visible & editable inside Dictate so user never loses text on failure
+          liveTranscriptRef.current = preservedVoiceText;
+          committedTranscriptRef.current = preservedVoiceText;
+          setLiveTranscript(preservedVoiceText);
+          setIsEditingTranscript(true);
+          setOrbState('listening');
+        } else {
+          if (!typedInputRef.current.trim() && preservedTypedText.trim()) {
+            setTypedInput(preservedTypedText);
+          }
+          setOrbState('idle');
+        }
+      } finally {
+        if (isVoiceTurn) {
+          isSubmittingDictateRef.current = false;
+          setIsSubmittingDictate(false);
+        }
       }
     },
     [
       conversationId,
       language,
+      liveTranscript,
       notifyExecutedActions,
       onConversationUpdated,
       onDataMutated,
@@ -1810,102 +1873,125 @@ function HomeAssistantStage({
       const recorder = mediaRecorderRef.current;
 
       if (mode === 'cancel') {
+        isStoppingListeningRef.current = false;
         cleanupAudioHardware();
         setLiveTranscript('');
+        committedTranscriptRef.current = '';
+        liveTranscriptRef.current = '';
+        setSpeechNotice(null);
         setIsEditingTranscript(false);
         setOrbState('idle');
         return;
       }
 
-      isListeningActiveRef.current = false;
-      if (silenceMonitorRef.current) {
-        clearInterval(silenceMonitorRef.current);
-        silenceMonitorRef.current = null;
+      if (isStoppingListeningRef.current || isSubmittingDictateRef.current) {
+        return;
       }
+      isStoppingListeningRef.current = true;
 
-      let capturedBlob: Blob | null = null;
-      if (recorder && recorder.state !== 'inactive') {
-        capturedBlob = await new Promise<Blob | null>((resolve) => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            if (audioChunksRef.current.length > 0) {
-              resolve(
-                new Blob(audioChunksRef.current, {
-                  type: recorder.mimeType || 'audio/webm',
-                })
-              );
-            } else {
-              resolve(null);
-            }
-          };
-          const timer = setTimeout(finish, 1000);
-          recorder.onstop = () => {
-            clearTimeout(timer);
-            finish();
-          };
-          try {
-            if (typeof recorder.requestData === 'function') {
-              recorder.requestData();
-            }
-            recorder.stop();
-          } catch {
-            clearTimeout(timer);
-            finish();
-          }
-        });
-      }
-
-      cleanupAudioHardware();
-      const textToSend = (liveTranscriptRef.current || liveTranscript).trim();
-
-      const baseAudioMime =
-        ((capturedBlob?.type || 'audio/webm').split(';')[0].trim()) || 'audio/webm';
-
-      if (mode === 'edit') {
-        setIsEditingTranscript(true);
-        if (!textToSend && capturedBlob && capturedBlob.size > 250) {
-          setIsTranscribingEdit(true);
-          try {
-            const audioBase64 = await blobToBase64(capturedBlob);
-            const res = await api.transcribeAudio({
-              audioBase64,
-              audioMimeType: baseAudioMime,
-              language,
-            });
-            if (res.transcript) {
-              liveTranscriptRef.current = res.transcript;
-              setLiveTranscript(res.transcript);
-            }
-          } catch (err: unknown) {
-            setErrorMessage(
-              err instanceof Error ? err.message : 'Unable to transcribe audio.'
-            );
-          } finally {
-            setIsTranscribingEdit(false);
-          }
+      try {
+        const preStopTranscript = (liveTranscriptRef.current || liveTranscript).trim();
+        isListeningActiveRef.current = false;
+        if (silenceMonitorRef.current) {
+          clearInterval(silenceMonitorRef.current);
+          silenceMonitorRef.current = null;
         }
-        return;
-      }
 
-      if (textToSend) {
-        await submitToAssistant({ text: textToSend, source: 'voice' });
-        return;
-      }
+        let capturedBlob: Blob | null = null;
+        if (recorder && recorder.state !== 'inactive') {
+          capturedBlob = await new Promise<Blob | null>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              if (audioChunksRef.current.length > 0) {
+                resolve(
+                  new Blob(audioChunksRef.current, {
+                    type: recorder.mimeType || 'audio/webm',
+                  })
+                );
+              } else {
+                resolve(null);
+              }
+            };
+            const timer = setTimeout(finish, 1000);
+            recorder.onstop = () => {
+              clearTimeout(timer);
+              finish();
+            };
+            try {
+              if (typeof recorder.requestData === 'function') {
+                recorder.requestData();
+              }
+              recorder.stop();
+            } catch {
+              clearTimeout(timer);
+              finish();
+            }
+          });
+        }
 
-      if (capturedBlob && capturedBlob.size > 250) {
-        const audioBase64 = await blobToBase64(capturedBlob);
-        await submitToAssistant({
-          audioBase64,
-          audioMimeType: baseAudioMime,
-          source: 'voice',
-        });
-        return;
-      }
+        cleanupAudioHardware();
+        const textToSend = (
+          liveTranscriptRef.current ||
+          liveTranscript ||
+          preStopTranscript
+        ).trim();
+        if (textToSend && liveTranscriptRef.current.trim() !== textToSend) {
+          liveTranscriptRef.current = textToSend;
+          setLiveTranscript(textToSend);
+        }
 
-      setErrorMessage('No speech detected. Tap Dictate and try again, or type below.');
-      setOrbState('idle');
+        const baseAudioMime =
+          ((capturedBlob?.type || 'audio/webm').split(';')[0].trim()) || 'audio/webm';
+
+        if (mode === 'edit') {
+          setIsEditingTranscript(true);
+          if (!textToSend && capturedBlob && capturedBlob.size > 250) {
+            setIsTranscribingEdit(true);
+            try {
+              const audioBase64 = await blobToBase64(capturedBlob);
+              const res = await api.transcribeAudio({
+                audioBase64,
+                audioMimeType: baseAudioMime,
+                language,
+              });
+              if (res.transcript) {
+                liveTranscriptRef.current = res.transcript;
+                committedTranscriptRef.current = res.transcript;
+                setLiveTranscript(res.transcript);
+              }
+            } catch (err: unknown) {
+              setErrorMessage(
+                err instanceof Error ? err.message : 'Unable to transcribe audio.'
+              );
+            } finally {
+              setIsTranscribingEdit(false);
+            }
+          }
+          return;
+        }
+
+        if (textToSend) {
+          await submitToAssistant({ text: textToSend, source: 'voice' });
+          return;
+        }
+
+        if (capturedBlob && capturedBlob.size > 250) {
+          const audioBase64 = await blobToBase64(capturedBlob);
+          await submitToAssistant({
+            audioBase64,
+            audioMimeType: baseAudioMime,
+            source: 'voice',
+          });
+          return;
+        }
+
+        setErrorMessage('No speech detected. Tap Dictate and try again, or type below.');
+        setOrbState('idle');
+      } finally {
+        isStoppingListeningRef.current = false;
+      }
     },
     [cleanupAudioHardware, language, liveTranscript, submitToAssistant]
   );
@@ -1915,6 +2001,44 @@ function HomeAssistantStage({
     stopListeningRef.current = stopListening;
   }, [stopListening]);
 
+  // Capture Enter / Escape anywhere during active Dictate listening regardless of focus target
+  useEffect(() => {
+    if (orbState !== 'listening' || isEditingTranscript || editingUserMsg) {
+      return undefined;
+    }
+    const onGlobalDictateKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        void stopListeningRef.current('cancel');
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        if (editingCalcStepIdRef.current) {
+          return;
+        }
+        const activeEl = document.activeElement;
+        if (
+          activeEl instanceof HTMLTextAreaElement &&
+          activeEl.dataset.composerTextarea === 'true' &&
+          typedInputRef.current.trim().length > 0
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        void stopListeningRef.current('submit');
+      }
+    };
+    window.addEventListener('keydown', onGlobalDictateKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onGlobalDictateKeyDown, true);
+    };
+  }, [editingUserMsg, isEditingTranscript, orbState]);
+
   const startListening = useCallback(async () => {
     setErrorMessage(null);
     setSpeechNotice(null);
@@ -1922,6 +2046,9 @@ function HomeAssistantStage({
     committedTranscriptRef.current = '';
     liveTranscriptRef.current = '';
     setIsEditingTranscript(false);
+    isStoppingListeningRef.current = false;
+    isSubmittingDictateRef.current = false;
+    setIsSubmittingDictate(false);
     audioChunksRef.current = [];
     hasSpokenRef.current = false;
     firstVoiceAtRef.current = 0;
@@ -2696,6 +2823,7 @@ function HomeAssistantStage({
 
   const handleTranscriptEditSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isTranscribingEdit || isSubmittingDictate) return;
     const cleaned = liveTranscript.trim();
     if (!cleaned) return;
     void submitToAssistant({ text: cleaned, source: 'voice' });
@@ -3737,28 +3865,45 @@ function HomeAssistantStage({
                             value={liveTranscript}
                             onChange={(e) => {
                               liveTranscriptRef.current = e.target.value;
+                              committedTranscriptRef.current = e.target.value;
                               setLiveTranscript(e.target.value);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                if (!isTranscribingEdit && !isSubmittingDictate && liveTranscript.trim()) {
+                                  void submitToAssistant({
+                                    text: liveTranscript.trim(),
+                                    source: 'voice',
+                                  });
+                                }
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                void stopListening('cancel');
+                              }
                             }}
                             rows={3}
                             autoFocus
+                            disabled={isSubmittingDictate}
                             placeholder="Edit recognized text..."
-                            className="w-full bg-[#000000] border border-[#121215] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
+                            className="w-full bg-[#000000] border border-[#121215] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none disabled:opacity-60"
                           />
                         )}
                         <div className="flex items-center justify-center gap-3">
                           <button
                             type="button"
+                            disabled={isSubmittingDictate}
                             onClick={() => void stopListening('cancel')}
-                            className="px-4 py-2 text-[13px] text-[#686c76] hover:text-white cursor-pointer"
+                            className="px-4 py-2 text-[13px] text-[#686c76] hover:text-white cursor-pointer disabled:opacity-40"
                           >
                             Discard
                           </button>
                           <MagneticButton
                             type="submit"
-                            disabled={isTranscribingEdit || !liveTranscript.trim()}
+                            disabled={isTranscribingEdit || isSubmittingDictate || !liveTranscript.trim()}
                             showArrow
                           >
-                            Confirm &amp; Run
+                            {isSubmittingDictate ? 'Saving…' : 'Confirm & Run'}
                           </MagneticButton>
                         </div>
                       </form>
@@ -4406,8 +4551,9 @@ function HomeAssistantStage({
           <div className="flex items-center gap-3">
             <button
               type="button"
+              disabled={isSubmittingDictate}
               onClick={() => void stopListening('edit')}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#121215] bg-[#030304] px-4 py-2 text-[13px] text-white hover:bg-[#060608] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#121215] bg-[#030304] px-4 py-2 text-[13px] text-white hover:bg-[#060608] transition-colors cursor-pointer disabled:opacity-50"
             >
               <Pencil className="w-3.5 h-3.5" />
               Stop &amp; Edit
@@ -4609,12 +4755,17 @@ function HomeAssistantStage({
                 <InputGroupTextarea
                   value={typedInput}
                   onChange={(e) => setTypedInput(e.target.value)}
+                  data-composer-textarea="true"
                   placeholder=""
                   aria-label="Ask, calculate or speak in your own language..."
                   disabled={orbState === 'understanding'}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault();
+                      if (orbStateRef.current === 'listening' && !typedInput.trim()) {
+                        void stopListeningRef.current('submit');
+                        return;
+                      }
                       composerFormRef.current?.requestSubmit();
                     }
                   }}
@@ -4664,8 +4815,8 @@ function HomeAssistantStage({
                   mode="auto"
                   holdAfter={300}
                   reactive="simulated"
-                  disabled={orbState === 'understanding'}
-                  active={orbState === 'listening'}
+                  disabled={orbState === 'understanding' || isSubmittingDictate}
+                  active={orbState === 'listening' && !isSubmittingDictate}
                   ariaLabel="Dictate"
                   idleLabel="Dictate"
                   shineBorder

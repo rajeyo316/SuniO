@@ -78,8 +78,9 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 export default function App() {
-  const { user, authReady, authRequired } = useFirebaseAuth();
+  const { user, authReady, authRequired, healthInfo } = useFirebaseAuth();
   const canLoadWorkspaceData = authReady && (!authRequired || Boolean(user));
+  const [dismissedPersistenceWarn, setDismissedPersistenceWarn] = useState(false);
   const [showHelloLoader, setShowHelloLoader] = useState(true);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('conversation');
   const [highlightId, setHighlightId] = useState<number | null>(null);
@@ -880,9 +881,10 @@ export default function App() {
     if (convs.length > 0) {
       setConversations(convs);
     }
-    if (convData.messages.length > 0) {
-      setActiveMessages(convData.messages);
+    if (convData.messages.length === 0) {
+      throw new Error('Saved conversation could not be verified in the database.');
     }
+    setActiveMessages(convData.messages);
   };
 
   const handleJobCreated = useCallback(
@@ -976,6 +978,20 @@ export default function App() {
             )}
 
             <div className="absolute inset-0 z-10 overflow-y-auto scroll-fade scrollbar-none">
+              {healthInfo?.persistenceWarning && !dismissedPersistenceWarn && (
+                <div className="mx-auto max-w-[760px] px-4 pt-3">
+                  <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-2.5 text-[12.5px] text-amber-200 flex items-center justify-between gap-3">
+                    <span>{healthInfo.persistenceWarning}</span>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedPersistenceWarn(true)}
+                      className="text-amber-200/70 hover:text-white text-[11px] shrink-0 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
               {activeSection === 'home' && (
                 <HomeView
                   profile={profile}

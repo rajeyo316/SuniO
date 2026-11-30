@@ -77,6 +77,7 @@ import type {
   UserProfile,
   WorkspaceSection,
 } from '../types';
+import { useFirebaseAuth } from './FirebaseProvider';
 import { GlassIrisOrb, type OrbState } from './GlassIrisOrb';
 import { GreetingText } from './GreetingText';
 import { LiveCalculator } from './LiveCalculator';
@@ -281,6 +282,7 @@ function HomeAssistantStage({
   agentMicMuted,
   onSetAgentMicMuted,
 }: HomeAssistantStageProps) {
+  const { healthInfo } = useFirebaseAuth();
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const orbStateRef = useRef<OrbState>('idle');
   const [audioLevel, setAudioLevel] = useState(0);
@@ -2084,6 +2086,12 @@ function HomeAssistantStage({
 
     const ensureTranscribeFallback = (stream: MediaStream) => {
       if (transcribeFallbackRef.current || !isListeningActiveRef.current) return;
+      if (healthInfo && !healthInfo.websocketSupported) {
+        setSpeechNotice((curr) =>
+          curr || 'Live captions unavailable here. Speak freely — audio will be processed on Finish, or type below.'
+        );
+        return;
+      }
       const sttClient = new LiveTranscribeFallbackClient();
       sttClient.start({
         stream,

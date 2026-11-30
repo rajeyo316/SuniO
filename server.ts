@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import http from 'http';
 import express from 'express';
 import type { Request, Response } from 'express';
@@ -133,6 +134,7 @@ import {
   fsRemovePushSubscription,
   fsSavePushSubscription,
   fsSendTestPushNotification,
+  fsSweepAllDueReminders,
   fsUpdateExpense,
   fsUpdateGrocery,
   fsUpdateMessageFeedback,
@@ -231,6 +233,57 @@ async function requireRequestUser(
   };
 }
 
+function isAllowedCorsOrigin(originHeader: string, req: Request): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return false;
+  }
+
+  const forwardedHost = (req.header('x-forwarded-host') || req.header('host') || '').trim().toLowerCase();
+  if (forwardedHost && parsed.host.toLowerCase() === forwardedHost) {
+    return true;
+  }
+
+  const allowedHosts = new Set<string>();
+  for (const envHost of [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
+    if (envHost && envHost.trim()) {
+      allowedHosts.add(envHost.trim().replace(/^https?:\/\//i, '').toLowerCase());
+    }
+  }
+  if (allowedHosts.has(parsed.host.toLowerCase())) {
+    return true;
+  }
+
+  if (!isServerlessRuntime() && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    return true;
+  }
+
+  return false;
+}
+
+function verifyCronAuthorization(req: Request): boolean {
+  const cronSecret = (process.env.CRON_SECRET || '').trim();
+  const authHeader = (req.header('authorization') || '').trim();
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (!cronSecret) {
+    return !isServerlessRuntime() && !useFirestoreStorage();
+  }
+  if (!match?.[1]) return false;
+  const expectedBuf = Buffer.from(cronSecret, 'utf8');
+  const actualBuf = Buffer.from(match[1].trim(), 'utf8');
+  if (expectedBuf.length !== actualBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, actualBuf);
+}
+
 export async function createApp(): Promise<express.Express> {
   if (appSingletonPromise) {
     return appSingletonPromise;
@@ -268,11 +321,9 @@ export async function createApp(): Promise<express.Express> {
 
     app.use('/api', (req: Request, res: Response, next) => {
       const origin = req.header('origin');
-      if (origin) {
+      if (origin && isAllowedCorsOrigin(origin, req)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
-      } else {
-        res.setHeader('Access-Control-Allow-Origin', '*');
       }
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Accept,Authorization,X-Requested-With');
@@ -326,13 +377,18 @@ export async function createApp(): Promise<express.Express> {
       });
     });
 
-    app.get('/api/cron/reminders', async (_req: Request, res: Response) => {
+    app.get('/api/cron/reminders', async (req: Request, res: Response) => {
       try {
+        if (!verifyCronAuthorization(req)) {
+          res.status(401).json({ ok: false, error: 'Unauthorized cron invocation.' });
+          return;
+        }
         if (useFirestoreStorage()) {
+          const dueCount = await fsSweepAllDueReminders();
           res.json({
             ok: true,
             checkedAt: new Date().toISOString(),
-            dueCount: 0,
+            dueCount,
             mode: 'firestore-admin',
           });
           return;
@@ -1994,7 +2050,9 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --- Official WhatsApp Cloud API ---
-  app.get('/api/whatsapp/status', (_req: Request, res: Response) => {
+  app.get('/api/whatsapp/status', async (req: Request, res: Response) => {
+    const user = await requireRequestUser(req, res);
+    if (!user) return;
     res.json(getWhatsAppStatus());
   });
 
@@ -2393,9 +2451,14 @@ async function startServer(): Promise<void> {
 
   // --- Vite Dev Middleware / Production Static Serving ---
   const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
+  if (!isProd && !isServerlessRuntime()) {
+    const vitePkg = 'vite';
+    const viteMod = (await import(vitePkg)) as {
+      createServer: (opts: { server: { middlewareMode: boolean }; appType: string }) => Promise<{
+        middlewares: express.RequestHandler;
+      }>;
+    };
+    const vite = await viteMod.createServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });

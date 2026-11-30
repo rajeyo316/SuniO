@@ -229,8 +229,15 @@ export async function ensureUserWorkspaceSeeded(
   const legacyPath = getDefaultProjectDbPath();
   if (process.env.SUNIO_SEED_LEGACY_SQLITE !== 'false' && fs.existsSync(legacyPath)) {
     let legacyDb: Database.Database | null = null;
+    let tempLegacyCopy: string | null = null;
     try {
-      legacyDb = new Database(legacyPath, { readonly: true });
+      let readableLegacyPath = legacyPath;
+      if (isServerlessRuntime()) {
+        tempLegacyCopy = path.join(os.tmpdir(), `sunio-legacy-${crypto.randomUUID()}.db`);
+        fs.copyFileSync(legacyPath, tempLegacyCopy);
+        readableLegacyPath = tempLegacyCopy;
+      }
+      legacyDb = new Database(readableLegacyPath, { readonly: true });
       const readTable = <T>(sql: string): T[] => {
         try {
           return legacyDb!.prepare(sql).all() as T[];
@@ -377,6 +384,13 @@ export async function ensureUserWorkspaceSeeded(
         legacyDb?.close();
       } catch {
         // ignore close error
+      }
+      if (tempLegacyCopy) {
+        try {
+          fs.unlinkSync(tempLegacyCopy);
+        } catch {
+          // ignore temp cleanup error
+        }
       }
     }
   }
@@ -1770,6 +1784,21 @@ export async function fsSendTestPushNotification(
   };
 }
 
+export async function fsSweepAllDueReminders(): Promise<number> {
+  const fsDb = getFirestoreAdminDb();
+  const userRefs = await fsDb.collection('users').listDocuments();
+  let totalDue = 0;
+  for (const userRef of userRefs) {
+    try {
+      const due = await fsCheckDueReminders(userRef.id);
+      totalDue += due.length;
+    } catch (err) {
+      console.warn(`[SuniO Cron] Skipping due reminder sweep for user ${userRef.id}:`, err);
+    }
+  }
+  return totalDue;
+}
+
 // --- Synchronized Workspace Execution for Dictate / ElevenLabs / Document Upload ---
 
 interface TableSpec {
@@ -1789,6 +1818,7 @@ const WORKSPACE_TABLES: TableSpec[] = [
   { table: 'activity_log', pk: 'id' },
   { table: 'inbox_events', pk: 'id' },
   { table: 'notification_schedules', pk: 'id' },
+  { table: 'push_subscriptions', pk: 'endpoint' },
   { table: 'learning_memory', pk: 'id' },
   { table: 'background_jobs', pk: 'id' },
   { table: 'processed_documents', pk: 'id' },
@@ -1919,6 +1949,7 @@ async function hydrateSqliteWorkspaceFromFirestore(uid: string): Promise<Workspa
     activitySnap,
     inboxSnap,
     schedSnap,
+    pushSubSnap,
     memorySnap,
     jobsSnap,
     procDocsSnap,
@@ -1940,6 +1971,7 @@ async function hydrateSqliteWorkspaceFromFirestore(uid: string): Promise<Workspa
     root.collection('activity_log').get(),
     root.collection('inbox_events').get(),
     root.collection('notification_schedules').get(),
+    root.collection('push_subscriptions').get(),
     root.collection('learning_memory').get(),
     root.collection('background_jobs').get(),
     root.collection('processed_documents').get(),
@@ -2029,6 +2061,10 @@ async function hydrateSqliteWorkspaceFromFirestore(uid: string): Promise<Workspa
       insertRowsIntoSqlite(
         'notification_schedules',
         schedSnap.docs.map((d) => d.data() as Record<string, unknown>)
+      );
+      insertRowsIntoSqlite(
+        'push_subscriptions',
+        pushSubSnap.docs.map((d) => d.data() as Record<string, unknown>)
       );
       insertRowsIntoSqlite(
         'learning_memory',

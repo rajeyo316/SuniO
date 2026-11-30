@@ -699,22 +699,25 @@ function HomeAssistantStage({
         };
 
         skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
+        let verifiedSave = res.actions.length === 0;
+        let verifyErrorMsg: string | null = null;
         if (res.actions.length > 0) {
-          onWorkspaceUpdates?.(res.workspaceUpdates);
           try {
             const refreshed = await onDataMutated();
             verifyRefreshedActions(res.actions, refreshed);
+            onWorkspaceUpdates?.(res.workspaceUpdates);
+            verifiedSave = true;
+            notifyExecutedActions(res.actions);
           } catch (refreshErr: unknown) {
-            const refreshMsg =
+            verifyErrorMsg =
               refreshErr instanceof Error
                 ? refreshErr.message
-                : 'Saved record, but failed to refresh section lists.';
-            setAgentError(refreshMsg);
+                : 'Failed to verify saved record in section lists.';
+            setAgentError(verifyErrorMsg);
           }
-          notifyExecutedActions(res.actions);
         }
 
-        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+        if ((res.actions.length > 0 && verifiedSave) || res.reviewStatus === 'discarded') {
           await onConversationUpdated(res.conversationId);
         } else {
           await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
@@ -726,9 +729,12 @@ function HomeAssistantStage({
               return {
                 ...m,
                 processing: false,
-                actions: res.actions,
+                actions: verifiedSave ? res.actions : [],
                 reviewItems: res.reviewItems,
-                reviewStatus: res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
+                reviewStatus:
+                  res.actions.length > 0 && !verifiedSave
+                    ? 'pending'
+                    : res.reviewStatus ?? (res.reviewItems?.length ? 'pending' : null),
                 needsClarification: res.needsClarification,
                 clarificationQuestion: res.clarificationQuestion,
                 assistantMessageId: res.assistantMessageId,
@@ -736,7 +742,7 @@ function HomeAssistantStage({
               };
             }
             if (
-              (res.actions.length > 0 || res.reviewStatus === 'discarded') &&
+              ((res.actions.length > 0 && verifiedSave) || res.reviewStatus === 'discarded') &&
               m.reviewStatus === 'pending' &&
               m.conversationId === res.conversationId
             ) {
@@ -753,8 +759,8 @@ function HomeAssistantStage({
         lastAgentTurnResultRef.current = {
           normText: normalizeEchoText(res.transcript || text),
           at: Date.now(),
-          speechResponse: res.replyText,
-          actions: res.actions,
+          speechResponse: verifyErrorMsg || res.replyText,
+          actions: verifiedSave ? res.actions : [],
           reviewItems: res.reviewItems,
           needsClarification: res.needsClarification,
           clarificationQuestion: res.clarificationQuestion,
@@ -763,7 +769,11 @@ function HomeAssistantStage({
         // Keep live ElevenLabs agent informed about EVERY outcome so it never falls back to a generic greeting or claims an unconfirmed save
         if (isAgentConnectedRef.current && conversationApiRef.current) {
           try {
-            if (res.actions.length > 0) {
+            if (res.actions.length > 0 && !verifiedSave) {
+              conversationApiRef.current.sendContextualUpdate(
+                `Sunio could not verify saving that record to the database (${verifyErrorMsg || 'verification failed'}). Tell the user it was NOT confirmed in Expenses/workspace yet and ask them to retry.`
+              );
+            } else if (res.actions.length > 0 && verifiedSave) {
               const savedSummary = res.actions.map((a) => a.summary).join(', ');
               conversationApiRef.current.sendContextualUpdate(
                 `Sunio verified and saved to the database: ${savedSummary}. Confirm concisely to the user that it is now saved.`
@@ -872,6 +882,12 @@ function HomeAssistantStage({
           agentLinkedConvIdRef.current = res.conversationId;
         }
 
+        if (res.actions.length > 0) {
+          const refreshed = await onDataMutated();
+          verifyRefreshedActions(res.actions, refreshed);
+          onWorkspaceUpdates?.(res.workspaceUpdates);
+        }
+
         if (res.conversationId && res.assistantMessageId) {
           const nowIso = new Date().toISOString();
           if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
@@ -962,17 +978,6 @@ function HomeAssistantStage({
         }
 
         if (res.actions.length > 0) {
-          onWorkspaceUpdates?.(res.workspaceUpdates);
-          try {
-            const refreshed = await onDataMutated();
-            verifyRefreshedActions(res.actions, refreshed);
-          } catch (refreshErr: unknown) {
-            const refreshMsg =
-              refreshErr instanceof Error
-                ? refreshErr.message
-                : 'Saved record, but failed to refresh section lists.';
-            setAgentError(refreshMsg);
-          }
           notifyExecutedActions(res.actions);
         }
 
@@ -1673,22 +1678,24 @@ function HomeAssistantStage({
           skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
         }
 
+        let refreshFailed = false;
         if (res.actions.length > 0) {
-          onWorkspaceUpdates?.(res.workspaceUpdates);
           try {
             const refreshed = await onDataMutated();
             verifyRefreshedActions(res.actions, refreshed);
+            onWorkspaceUpdates?.(res.workspaceUpdates);
+            notifyExecutedActions(res.actions);
           } catch (refreshErr: unknown) {
+            refreshFailed = true;
             const refreshMsg =
               refreshErr instanceof Error
                 ? refreshErr.message
-                : 'Saved record, but failed to refresh workspace lists.';
+                : 'Failed to verify saved record in workspace lists.';
             setErrorMessage(refreshMsg);
           }
-          notifyExecutedActions(res.actions);
         }
 
-        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+        if ((res.actions.length > 0 && !refreshFailed) || res.reviewStatus === 'discarded') {
           await onConversationUpdated(res.conversationId);
         } else {
           await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
@@ -3064,9 +3071,9 @@ function HomeAssistantStage({
         throw new Error('Confirmation did not save any records to the database.');
       }
 
-      onWorkspaceUpdates?.(res.workspaceUpdates);
       const refreshed = await onDataMutated();
       verifyRefreshedActions(res.actions, refreshed);
+      onWorkspaceUpdates?.(res.workspaceUpdates);
 
       setEditingReviewMsgId((curr) => (curr === messageId ? null : curr));
       setReviewDraftsByMsgId((prev) => {

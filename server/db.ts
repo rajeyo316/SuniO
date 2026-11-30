@@ -580,6 +580,19 @@ export function initDatabase(): void {
   }
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      rev INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_tombstones (
+      table_name TEXT NOT NULL,
+      record_id INTEGER NOT NULL,
+      deleted_at TEXT NOT NULL,
+      PRIMARY KEY (table_name, record_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_expenses_date_id ON expenses(date DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON reminders(status, due_at);
     CREATE INDEX IF NOT EXISTS idx_groceries_completed_id ON groceries(completed, id DESC);
@@ -596,6 +609,9 @@ export function initDatabase(): void {
   const now = new Date().toISOString();
   db.prepare(
     `INSERT OR IGNORE INTO profile (id, name, language, currency, timezone, updated_at) VALUES (1, '', 'English', 'INR', 'Asia/Kolkata', ?)`
+  ).run(now);
+  db.prepare(
+    `INSERT OR IGNORE INTO sync_meta (id, rev, updated_at) VALUES (1, 0, ?)`
   ).run(now);
 
   // Seed lightweight intent interpretation examples (not user data!) to guide mixed-intent & math routing
@@ -627,6 +643,27 @@ export function initDatabase(): void {
   }
 
   pruneOldIdempotencyKeys();
+}
+
+export function bumpSyncRevision(): number {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO sync_meta (id, rev, updated_at) VALUES (1, 1, ?)
+     ON CONFLICT(id) DO UPDATE SET rev = sync_meta.rev + 1, updated_at = excluded.updated_at`
+  ).run(now);
+  const row = db.prepare(`SELECT rev FROM sync_meta WHERE id = 1`).get() as { rev: number } | undefined;
+  return row?.rev ?? 1;
+}
+
+export function recordSyncTombstone(tableName: string, recordId: number): void {
+  if (!Number.isInteger(recordId) || recordId <= 0) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO sync_tombstones (table_name, record_id, deleted_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(table_name, record_id) DO UPDATE SET deleted_at = excluded.deleted_at`
+  ).run(tableName, recordId, now);
+  bumpSyncRevision();
 }
 
 export function getProfile(): UserProfile {

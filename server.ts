@@ -25,6 +25,7 @@ import {
   listThoughts,
   markAllInboxEventsRead,
   markInboxEventRead,
+  recordSyncTombstone,
   searchConversations,
   updateMessageFeedback,
   updateProfile,
@@ -95,6 +96,13 @@ import {
   getDatabasePersistenceMode,
   isServerlessRuntime,
 } from './server/runtimeEnv.ts';
+import {
+  applyServerlessStateCookie,
+  hasRemoteServerlessStore,
+  persistRemoteServerlessState,
+  reconcileServerlessRequest,
+  registerServerlessCacheInvalidator,
+} from './server/serverlessSync.ts';
 import type {
   ActionTargetSection,
   AppLanguage,
@@ -185,6 +193,8 @@ export async function createApp(): Promise<express.Express> {
     const serverless = isServerlessRuntime();
     initDatabase();
     initKnowledgeBase();
+    registerServerlessCacheInvalidator(invalidateWorkspaceContextCache);
+    registerServerlessCacheInvalidator(invalidateWorkspaceSnapshotCache);
     if (!serverless) {
       startReminderScheduler();
       startBackgroundJobWorker();
@@ -201,10 +211,11 @@ export async function createApp(): Promise<express.Express> {
       })
     );
 
-    app.use('/api', (req: Request, res: Response, next) => {
+    app.use('/api', (req: Request, res: Response, next: express.NextFunction) => {
       const origin = req.header('origin');
       if (origin && isAllowedCorsOrigin(origin, req)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
       }
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
@@ -225,25 +236,73 @@ export async function createApp(): Promise<express.Express> {
           );
         }
       });
+
+      if (serverless) {
+        const isMutatingMethod =
+          req.method === 'POST' ||
+          req.method === 'PUT' ||
+          req.method === 'PATCH' ||
+          req.method === 'DELETE';
+
+        if (isMutatingMethod) {
+          const origJson = res.json.bind(res);
+          let wrappedJsonSent = false;
+          res.json = ((body: unknown) => {
+            if (wrappedJsonSent || res.headersSent) {
+              return origJson(body);
+            }
+            wrappedJsonSent = true;
+            const statusCode = res.statusCode || 200;
+            if (statusCode < 400) {
+              applyServerlessStateCookie(req, res);
+              if (hasRemoteServerlessStore()) {
+                void persistRemoteServerlessState()
+                  .catch((err) => {
+                    console.warn('[SuniO Sync] Failed to persist remote serverless state:', err);
+                  })
+                  .finally(() => {
+                    if (!res.writableEnded) {
+                      origJson(body);
+                    }
+                  });
+                return res;
+              }
+            }
+            return origJson(body);
+          }) as Response['json'];
+        }
+
+        void reconcileServerlessRequest(req)
+          .then(() => {
+            next();
+          })
+          .catch(next);
+        return;
+      }
+
       next();
     });
 
     app.get('/api/health', (_req: Request, res: Response) => {
       const elevenLabs = getElevenLabsStatus();
-      const serverless = isServerlessRuntime();
+      const serverlessRuntime = isServerlessRuntime();
       const dbPersistence = getDatabasePersistenceMode();
       const storageDetails = getSqliteStorageDetails();
-      const persistentStorageConfigured = !serverless && storageDetails.durable;
-      const persistenceWarning = serverless
-        ? 'Vercel serverless runs SQLite in ephemeral /tmp storage. Actions execute in this session, but saved expenses, reminders, groceries, and chats are not permanently persisted across cold starts or separate instances.'
-        : !storageDetails.durable
-        ? 'Database opened in in-memory fallback mode; changes will not persist after server restart.'
-        : undefined;
+      const remoteStoreConfigured = hasRemoteServerlessStore();
+      const persistentStorageConfigured =
+        (!serverlessRuntime && storageDetails.durable) ||
+        (serverlessRuntime && remoteStoreConfigured);
+      const persistenceWarning =
+        serverlessRuntime && !remoteStoreConfigured
+          ? 'Vercel serverless runs SQLite in ephemeral /tmp storage, synchronized across requests via signed browser cookies. Configure KV_REST_API_URL/TOKEN (or UPSTASH_REDIS_REST_URL/TOKEN) for cross-device persistence.'
+          : !storageDetails.durable
+          ? 'Database opened in in-memory fallback mode; changes will not persist after server restart.'
+          : undefined;
 
       res.json({
         ok: true,
-        runtime: serverless ? 'serverless' : 'node-server',
-        websocketSupported: !serverless,
+        runtime: serverlessRuntime ? 'serverless' : 'node-server',
+        websocketSupported: !serverlessRuntime,
         dbPersistence,
         sqliteStorage: storageDetails.kind,
         persistentStorageConfigured,
@@ -952,6 +1011,7 @@ export async function createApp(): Promise<express.Express> {
     }
     try {
       db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
+      recordSyncTombstone('expenses', id);
       invalidateWorkspaceContextCache();
       invalidateWorkspaceSnapshotCache();
       res.json(listExpenses());
@@ -1079,6 +1139,7 @@ export async function createApp(): Promise<express.Express> {
     try {
       clearScheduledReminderTimer(id);
       db.prepare(`DELETE FROM reminders WHERE id = ?`).run(id);
+      recordSyncTombstone('reminders', id);
       invalidateWorkspaceContextCache();
       invalidateWorkspaceSnapshotCache();
       res.json(listReminders());
@@ -1196,6 +1257,7 @@ export async function createApp(): Promise<express.Express> {
     }
     try {
       db.prepare(`DELETE FROM groceries WHERE id = ?`).run(id);
+      recordSyncTombstone('groceries', id);
       invalidateWorkspaceContextCache();
       invalidateWorkspaceSnapshotCache();
       res.json(listGroceries());
@@ -1304,6 +1366,7 @@ export async function createApp(): Promise<express.Express> {
     }
     try {
       db.prepare(`DELETE FROM money_lent WHERE id = ?`).run(id);
+      recordSyncTombstone('money_lent', id);
       invalidateWorkspaceContextCache();
       invalidateWorkspaceSnapshotCache();
       res.json(listMoneyLent());
@@ -1382,6 +1445,7 @@ export async function createApp(): Promise<express.Express> {
     }
     try {
       db.prepare(`DELETE FROM thoughts WHERE id = ?`).run(id);
+      recordSyncTombstone('thoughts', id);
       invalidateWorkspaceContextCache();
       invalidateWorkspaceSnapshotCache();
       res.json(listThoughts());

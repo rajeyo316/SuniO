@@ -86,27 +86,42 @@ export function ExpensesView({
   }, [highlightId]);
 
   const availableCategories = useMemo(() => {
-    const present = new Set<string>();
+    const presentByKey = new Map<string, string>();
     for (const row of items) {
-      if (row.category) present.add(row.category);
+      const cat = (row.category || '').trim();
+      if (cat) {
+        const key = cat.toLowerCase();
+        if (!presentByKey.has(key)) presentByKey.set(key, cat);
+      }
     }
     for (const [k, v] of Object.entries(byCategory || {})) {
-      if (v > 0) present.add(k);
+      const cat = (k || '').trim();
+      if (cat && v > 0) {
+        const key = cat.toLowerCase();
+        if (!presentByKey.has(key)) presentByKey.set(key, cat);
+      }
     }
-    const base = CATEGORIES.filter((cat) => cat === 'All' || present.has(cat));
-    const extras = [...present].filter((c) => !CATEGORIES.includes(c));
+    const baseKeys = new Set(CATEGORIES.map((c) => c.toLowerCase()));
+    const base = CATEGORIES.filter((cat) => cat === 'All' || presentByKey.has(cat.toLowerCase()));
+    const extras = [...presentByKey.entries()]
+      .filter(([key]) => !baseKeys.has(key))
+      .map(([, label]) => label);
     return [...base, ...extras];
   }, [byCategory, items]);
 
   useEffect(() => {
-    if (selectedCategory !== 'All' && !availableCategories.includes(selectedCategory)) {
+    if (
+      selectedCategory !== 'All' &&
+      !availableCategories.some((c) => c.toLowerCase() === selectedCategory.toLowerCase())
+    ) {
       setSelectedCategory('All');
     }
   }, [availableCategories, selectedCategory]);
 
   const filtered = useMemo(() => {
     if (selectedCategory === 'All') return items;
-    return items.filter((e) => e.category === selectedCategory);
+    const target = selectedCategory.trim().toLowerCase();
+    return items.filter((e) => (e.category || '').trim().toLowerCase() === target);
   }, [items, selectedCategory]);
 
   const filteredTotal = useMemo(

@@ -1,4 +1,5 @@
 import {
+  bumpSyncRevision,
   db,
   getProfile,
   listExpenses,
@@ -7,6 +8,7 @@ import {
   listReminders,
   listThoughts,
   pruneOldIdempotencyKeys,
+  recordSyncTombstone,
 } from './db.ts';
 import {
   initKnowledgeBase,
@@ -855,6 +857,7 @@ function executeOperationsInTx(params: {
             item: string;
           };
           db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
+          recordSyncTombstone('expenses', id);
           const summary = `Deleted: ${existing.item}`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -987,6 +990,7 @@ function executeOperationsInTx(params: {
             title: string;
           };
           db.prepare(`DELETE FROM reminders WHERE id = ?`).run(id);
+          recordSyncTombstone('reminders', id);
           const summary = `Deleted: ${existing.title}`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1187,6 +1191,7 @@ function executeOperationsInTx(params: {
             item: string;
           };
           db.prepare(`DELETE FROM groceries WHERE id = ?`).run(match.id);
+          recordSyncTombstone('groceries', match.id);
           const summary = `Removed: ${match.item}`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1329,6 +1334,7 @@ function executeOperationsInTx(params: {
             person: string;
           };
           db.prepare(`DELETE FROM money_lent WHERE id = ?`).run(id);
+          recordSyncTombstone('money_lent', id);
           const summary = `Deleted: ${existing.person}`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -1478,6 +1484,7 @@ function executeOperationsInTx(params: {
             content: string;
           };
           db.prepare(`DELETE FROM thoughts WHERE id = ?`).run(id);
+          recordSyncTombstone('thoughts', id);
           const summary = `Deleted: ${existing.content}`;
           db.prepare(
             `INSERT INTO activity_log (source, action_type, target_section, target_id, summary, created_at)
@@ -2849,6 +2856,7 @@ export async function processAssistantCommand(params: {
           needsClarification: false,
           clarificationQuestion: null,
           actions: confirmed.actions,
+          ...(confirmed.workspaceUpdates ? { workspaceUpdates: confirmed.workspaceUpdates } : {}),
           processSteps: confirmSteps,
           reasoning: 'Executed pending actions after explicit confirmation and verified records in SQLite.',
           thinkingMs,
@@ -5209,6 +5217,7 @@ export function confirmReviewedDocumentActions(params: {
   invalidateConversationContextCache(msg.conversation_id);
   invalidateWorkspaceContextCache();
   invalidateWorkspaceSnapshotCache();
+  bumpSyncRevision();
 
   const workspaceUpdates = buildWorkspaceUpdatesForActions(mergedActions);
 

@@ -50,6 +50,7 @@ async function requestJson<T>(
 ): Promise<T> {
   const res = await fetch(url, {
     cache: 'no-store',
+    credentials: 'same-origin',
     ...init,
     headers: {
       Accept: 'application/json',
@@ -711,6 +712,7 @@ export const api = {
 
     return fetch('/api/jobs/documents', {
       method: 'POST',
+      credentials: 'same-origin',
       body: formData,
       signal: options?.signal,
     }).then(async (res) => {

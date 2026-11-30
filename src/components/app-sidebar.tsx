@@ -6,8 +6,6 @@ import {
   Home,
   Inbox,
   Lightbulb,
-  LogIn,
-  LogOut,
   MessageSquare,
   MessageSquarePlus,
   Receipt,
@@ -46,7 +44,6 @@ import {
 } from '@/components/ui/sidebar';
 import { api } from '../lib/api';
 import type { Conversation, UserProfile, WorkspaceSection } from '../types';
-import { useFirebaseAuth } from './FirebaseProvider';
 import { SunioLogo } from './SunioMotion';
 
 export interface AppSidebarProps {
@@ -92,7 +89,6 @@ export function AppSidebar({
   profile,
   inboxUnreadCount = 0,
 }: AppSidebarProps) {
-  const { user, signIn, signOut } = useFirebaseAuth();
   const { state, isMobile, setOpen, setOpenMobile } = useSidebar();
   const isCollapsed = state === 'collapsed' && !isMobile;
 
@@ -221,8 +217,8 @@ export function AppSidebar({
     if (isMobile) setOpenMobile(false);
   };
 
-  const displayName = profile?.name?.trim() || user?.displayName?.trim() || 'Your Profile';
-  const initials = getProfileInitials(profile?.name || user?.displayName);
+  const displayName = profile?.name?.trim() || 'Your Profile';
+  const initials = getProfileInitials(profile?.name);
 
   return (
     <Sidebar collapsible="icon">
@@ -587,9 +583,6 @@ export function AppSidebar({
                   </div>
                   <div className="min-w-0">
                     <div className="truncate text-[13px] font-medium text-white">{displayName}</div>
-                    {user?.email && (
-                      <div className="truncate text-[11px] text-[#686c76]">{user.email}</div>
-                    )}
                   </div>
                 </div>
 
@@ -614,18 +607,6 @@ export function AppSidebar({
                     <Settings className="w-4 h-4 text-[#8c919e]" />
                     <span>Settings</span>
                   </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  {user ? (
-                    <DropdownMenuItem onClick={() => void signOut()}>
-                      <LogOut className="w-4 h-4 text-[#8c919e]" />
-                      <span>Sign Out</span>
-                    </DropdownMenuItem>
-                  ) : (
-                    <DropdownMenuItem onClick={() => void signIn()}>
-                      <LogIn className="w-4 h-4 text-[#2F6BFF]" />
-                      <span>Sign in with Google</span>
-                    </DropdownMenuItem>
-                  )}
                 </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>

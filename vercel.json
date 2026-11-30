@@ -5,7 +5,7 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 60,
-      "includeFiles": "{server/**,src/types.ts,firebase-applet-config.json,sunio.db,sunio_intent_knowledge_v2.db}"
+      "includeFiles": "{dist-server/**,sunio.db,sunio_intent_knowledge_v2.db}"
     }
   },
   "rewrites": [

@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Paperclip } from 'lucide-react';
-import { api } from './lib/api';
+import { api, type HealthResponse } from './lib/api';
 import {
   DEFAULT_UPLOAD_LIMITS,
   validateClientFilesForUpload,
 } from './lib/fileUploadValidation';
 import Aurora from './components/Aurora';
 import { ExpensesView } from './components/ExpensesView';
-import { useFirebaseAuth } from './components/FirebaseProvider';
 import { GroceryView } from './components/GroceryView';
 import { HelloLoader } from './components/HelloLoader';
 import { HomeAssistant } from './components/HomeAssistant';
@@ -78,8 +77,7 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 export default function App() {
-  const { user, authReady, authRequired, healthInfo } = useFirebaseAuth();
-  const canLoadWorkspaceData = authReady && (!authRequired || Boolean(user));
+  const [healthInfo, setHealthInfo] = useState<HealthResponse | null>(null);
   const [dismissedPersistenceWarn, setDismissedPersistenceWarn] = useState(false);
   const [showHelloLoader, setShowHelloLoader] = useState(true);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('conversation');
@@ -443,9 +441,6 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!canLoadWorkspaceData) return;
-    setActiveConversationId(null);
-    setActiveMessages([]);
     void refreshAllData().catch((err) => {
       console.error('Initial load error:', err);
     });
@@ -462,7 +457,7 @@ export default function App() {
         });
       })
       .catch(() => {});
-  }, [canLoadWorkspaceData, user?.uid, processObservedJobs, refreshAllData]);
+  }, [processObservedJobs, refreshAllData]);
 
   // Global window-level drag-and-drop file interception across all views
   useEffect(() => {
@@ -625,10 +620,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (notificationPermission === 'granted' && canLoadWorkspaceData) {
+    if (notificationPermission === 'granted') {
       void enableWebPush().catch(() => {});
     }
-  }, [canLoadWorkspaceData, enableWebPush, notificationPermission]);
+  }, [enableWebPush, notificationPermission]);
 
   const requestNotificationPermission = useCallback(async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -721,7 +716,6 @@ export default function App() {
   }, [hasActiveBackgroundJob, processObservedJobs]);
 
   useEffect(() => {
-    if (!canLoadWorkspaceData) return undefined;
     const checkDue = async () => {
       try {
         const { dueReminders } = await api.checkDueReminders();
@@ -781,8 +775,11 @@ export default function App() {
     void api
       .getHealth()
       .then((health) => {
-        if (!disposed && health.websocketSupported) {
-          connectEventsWs();
+        if (!disposed) {
+          setHealthInfo(health);
+          if (health.websocketSupported) {
+            connectEventsWs();
+          }
         }
       })
       .catch(() => {
@@ -814,7 +811,7 @@ export default function App() {
         }
       }
     };
-  }, [canLoadWorkspaceData, handleDeliveredDueReminders, processObservedJobs]);
+  }, [handleDeliveredDueReminders, processObservedJobs]);
 
   const handleNewConversation = () => {
     setActiveConversationId(null);
@@ -1020,6 +1017,7 @@ export default function App() {
                   onDroppedBatchConsumed={handleDroppedBatchConsumed}
                   notificationPermission={notificationPermission}
                   onRequestNotificationPermission={requestNotificationPermission}
+                  websocketSupported={healthInfo?.websocketSupported ?? true}
                   onConversationUpdated={handleConversationUpdated}
                   onNavigateSection={handleSelectSection}
                   onDataMutated={refreshAllData}
@@ -1099,6 +1097,7 @@ export default function App() {
               {activeSection === 'settings' && (
                 <SettingsView
                   profile={profile}
+                  healthInfo={healthInfo}
                   onSaveProfile={handleSaveProfile}
                   onChangeLanguage={handleChangeLanguage}
                   notificationPermission={notificationPermission}

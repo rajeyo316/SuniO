@@ -28,63 +28,34 @@ import type {
   ElevenLabsSessionInfo,
   ElevenLabsToolResponse,
 } from '../types';
-import { getCurrentIdToken } from '../firebase';
 
 export interface HealthResponse {
   ok: boolean;
   runtime: 'serverless' | 'node-server';
   websocketSupported: boolean;
   dbPersistence: string;
+  sqliteStorage?: string;
   persistentStorageConfigured?: boolean;
-  firebaseProjectId?: string | null;
-  firestoreDatabaseId?: string;
-  firestoreConnected?: boolean;
   persistenceWarning?: string;
   geminiConfigured: boolean;
   elevenLabsConfigured: boolean;
   timestamp: string;
 }
 
-const unauthorizedListeners = new Set<() => void>();
-
-export function registerUnauthorizedListener(listener: () => void): () => void {
-  unauthorizedListeners.add(listener);
-  return () => {
-    unauthorizedListeners.delete(listener);
-  };
-}
-
-function notifyUnauthorized(): void {
-  for (const listener of unauthorizedListeners) {
-    try {
-      listener();
-    } catch {
-      // ignore listener errors
-    }
-  }
-}
-
 async function requestJson<T>(
   url: string,
   init?: RequestInit,
-  retryOnHtml = true,
-  retryOn401 = true
+  retryOnHtml = true
 ): Promise<T> {
-  const token = await getCurrentIdToken(!retryOn401);
   const res = await fetch(url, {
     cache: 'no-store',
     ...init,
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
   });
-
-  if (res.status === 401 && retryOn401 && token) {
-    return requestJson<T>(url, init, retryOnHtml, false);
-  }
 
   const contentType = res.headers.get('content-type') || '';
   const rawText = await res.text();
@@ -97,7 +68,7 @@ async function requestJson<T>(
 
   if (looksLikeHtml && retryOnHtml) {
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    return requestJson<T>(url, init, false, retryOn401);
+    return requestJson<T>(url, init, false);
   }
 
   let parsed: unknown = null;
@@ -110,9 +81,6 @@ async function requestJson<T>(
   }
 
   if (!res.ok) {
-    if (res.status === 401) {
-      notifyUnauthorized();
-    }
     let message = `Request failed (${res.status})`;
     if (
       parsed &&
@@ -195,16 +163,12 @@ export const api = {
       payload.attachments.length > 0 &&
       typeof XMLHttpRequest !== 'undefined'
     ) {
-      const token = await getCurrentIdToken();
       return new Promise<ProcessCommandResponse>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/assistant/process', true);
         xhr.timeout = 60_000;
         xhr.setRequestHeader('Accept', 'application/json');
         xhr.setRequestHeader('Content-Type', 'application/json');
-        if (token) {
-          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-        }
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable && event.total > 0) {
             const pct = Math.min(99, Math.max(5, Math.round((event.loaded / event.total) * 100)));
@@ -234,9 +198,6 @@ export const api = {
           if (xhr.status >= 200 && xhr.status < 300 && parsed && typeof parsed === 'object') {
             resolve(parsed as ProcessCommandResponse);
             return;
-          }
-          if (xhr.status === 401) {
-            notifyUnauthorized();
           }
           const serverErr =
             parsed &&
@@ -627,7 +588,6 @@ export const api = {
     job: BackgroundJobRecord;
     messages?: ConversationMessage[];
   }> => {
-    const token = await getCurrentIdToken();
     const formData = new FormData();
     for (const file of payload.files) {
       formData.append('files', file, file.name);
@@ -661,9 +621,6 @@ export const api = {
         xhr.open('POST', '/api/jobs/documents', true);
         xhr.timeout = 65_000;
         xhr.setRequestHeader('Accept', 'application/json');
-        if (token) {
-          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-        }
 
         const onAbortSignal = () => {
           xhr.abort();
@@ -720,9 +677,6 @@ export const api = {
             );
             return;
           }
-          if (xhr.status === 401) {
-            notifyUnauthorized();
-          }
           const serverErr =
             parsed &&
             typeof parsed === 'object' &&
@@ -755,13 +709,9 @@ export const api = {
 
     return fetch('/api/jobs/documents', {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       body: formData,
       signal: options?.signal,
     }).then(async (res) => {
-      if (res.status === 401) {
-        notifyUnauthorized();
-      }
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('text/html')) {
         throw new Error(`Upload endpoint returned unexpected HTML (HTTP ${res.status}).`);

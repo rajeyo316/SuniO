@@ -23,6 +23,7 @@ import {
   type ValidatedAttachment,
 } from './documentSecurity.ts';
 import { scheduleReminderNotification } from './notifications.ts';
+import { isServerlessRuntime } from './runtimeEnv.ts';
 import {
   evaluateCalcSteps,
   formatPaiseAmount,
@@ -48,7 +49,6 @@ import {
   retrieveRelevantLearningMemory,
 } from './learningMemory.ts';
 import { resolveExpenseQuantityAndPrice, type PriceMode } from './quantityPriceResolver.ts';
-import { isPersistentDatabaseConfigured, isServerlessRuntime } from './runtimeEnv.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -4890,14 +4890,6 @@ export function discardPendingDraftActions(params: {
   };
 }
 
-export function assertDurablePersistenceConfigured(): void {
-  if (isServerlessRuntime() && !isPersistentDatabaseConfigured()) {
-    throw new Error(
-      'Firebase Admin SDK service account credentials are missing for serverless Firestore persistence. Configure FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY) in Vercel Environment Variables. Nothing was saved.'
-    );
-  }
-}
-
 export function confirmReviewedDocumentActions(params: {
   messageId: number;
   conversationId?: number;
@@ -4919,8 +4911,6 @@ export function confirmReviewedDocumentActions(params: {
   documentStatus: DocumentProcessingStatus;
   reviewStatus: PendingReviewStatus;
 } {
-  assertDurablePersistenceConfigured();
-
   const cleanIdempotencyKey = params.idempotencyKey?.trim();
   if (cleanIdempotencyKey) {
     const existingIdem = db

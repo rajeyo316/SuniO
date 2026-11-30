@@ -1,10 +1,6 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import {
-  getResolvedFirebaseProjectId,
-  hasFirebaseServiceAccountCredentials,
-} from './firebaseAdmin.ts';
 
 let cachedServerless: boolean | null = null;
 let cachedWritableDir: string | null = null;
@@ -95,29 +91,12 @@ export function resolveUploadsRootDir(): string {
   return path.resolve(process.cwd(), 'data', 'uploads');
 }
 
-export type DatabasePersistenceMode =
-  | 'firestore-admin'
-  | 'local-sqlite'
-  | 'firebase-credentials-missing';
+export type DatabasePersistenceMode = 'local-sqlite' | 'ephemeral-serverless-sqlite';
 
 export function getDatabasePersistenceMode(): DatabasePersistenceMode {
-  const hasProject = Boolean(getResolvedFirebaseProjectId());
-  const hasCreds = hasFirebaseServiceAccountCredentials();
-
-  if (isServerlessRuntime()) {
-    if (hasProject && hasCreds) {
-      return 'firestore-admin';
-    }
-    return 'firebase-credentials-missing';
-  }
-
-  if (hasProject && hasCreds) {
-    return 'firestore-admin';
-  }
-
-  return 'local-sqlite';
+  return isServerlessRuntime() ? 'ephemeral-serverless-sqlite' : 'local-sqlite';
 }
 
 export function isPersistentDatabaseConfigured(): boolean {
-  return getDatabasePersistenceMode() !== 'firebase-credentials-missing';
+  return !isServerlessRuntime();
 }

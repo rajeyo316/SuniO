@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { db } from './db.ts';
 import { processAssistantCommand } from './actionEngine.ts';
-import { getDatabasePersistenceMode, isServerlessRuntime } from './runtimeEnv.ts';
+import { isServerlessRuntime } from './runtimeEnv.ts';
 import type { WhatsAppStatusInfo } from '../src/types.ts';
 
 function getWhatsAppConfig() {
@@ -28,19 +28,17 @@ function getWhatsAppConfig() {
 export function getWhatsAppStatus(): WhatsAppStatusInfo {
   const cfg = getWhatsAppConfig();
   let recentEvents: WhatsAppStatusInfo['recentEvents'] = [];
-  if (getDatabasePersistenceMode() === 'local-sqlite') {
-    try {
-      recentEvents = db
-        .prepare(
-          `SELECT id, wa_message_id, from_number, message_type, raw_content, status, error, created_at
-           FROM whatsapp_events
-           ORDER BY id DESC
-           LIMIT 20`
-        )
-        .all() as WhatsAppStatusInfo['recentEvents'];
-    } catch {
-      recentEvents = [];
-    }
+  try {
+    recentEvents = db
+      .prepare(
+        `SELECT id, wa_message_id, from_number, message_type, raw_content, status, error, created_at
+         FROM whatsapp_events
+         ORDER BY id DESC
+         LIMIT 20`
+      )
+      .all() as WhatsAppStatusInfo['recentEvents'];
+  } catch {
+    recentEvents = [];
   }
 
   return {

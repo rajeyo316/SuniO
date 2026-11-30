@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import type { IncomingMessage, ServerResponse } from 'http';
+import { createApp } from '../dist-server/server.mjs';
 
 function normalizeVercelApiUrl(req: IncomingMessage): void {
   const rawUrl = req.url || '/api/health';
@@ -36,7 +37,6 @@ export default async function handler(
 ): Promise<void> {
   try {
     normalizeVercelApiUrl(req);
-    const { createApp } = await import('../server.ts');
     const app = await createApp();
 
     await new Promise<void>((resolve, reject) => {

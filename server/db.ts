@@ -29,11 +29,14 @@ import fs from 'fs';
 import {
   getDefaultProjectDbPath,
   getWritableDataDir,
+  isServerlessRuntime,
   resolveSunioDbPath,
 } from './runtimeEnv.ts';
 
 const defaultSunioDb = getDefaultProjectDbPath();
 const resolvedDbPath = resolveSunioDbPath();
+let activeStorageKind: 'disk-sqlite' | 'ephemeral-tmp-sqlite' | 'in-memory-sqlite' =
+  isServerlessRuntime() ? 'ephemeral-tmp-sqlite' : 'disk-sqlite';
 
 function ensureDbDirectoryAndSeed(targetPath: string): void {
   const dir = path.dirname(targetPath);
@@ -101,7 +104,9 @@ function openAndVerifySqlite(filePath: string): Database.Database {
 function openDatabaseSafely(targetPath: string): Database.Database {
   try {
     ensureDbDirectoryAndSeed(targetPath);
-    return openAndVerifySqlite(targetPath);
+    const opened = openAndVerifySqlite(targetPath);
+    activeStorageKind = isServerlessRuntime() ? 'ephemeral-tmp-sqlite' : 'disk-sqlite';
+    return opened;
   } catch (err) {
     console.warn(`[SuniO DB] Failed to open DB at ${targetPath}, retrying in writable dir:`, err);
     const writableFallback = path.join(getWritableDataDir(), 'sunio.db');
@@ -113,11 +118,14 @@ function openDatabaseSafely(targetPath: string): Database.Database {
         }
       }
       ensureDbDirectoryAndSeed(writableFallback);
-      return openAndVerifySqlite(writableFallback);
+      const opened = openAndVerifySqlite(writableFallback);
+      activeStorageKind = isServerlessRuntime() ? 'ephemeral-tmp-sqlite' : 'disk-sqlite';
+      return opened;
     } catch (fallbackErr) {
       console.warn('[SuniO DB] Falling back to in-memory SQLite DB:', fallbackErr);
       const mem = new Database(':memory:');
       mem.pragma('foreign_keys = ON');
+      activeStorageKind = 'in-memory-sqlite';
       return mem;
     }
   }
@@ -128,6 +136,16 @@ let activeDb: Database.Database = openDatabaseSafely(resolvedDbPath);
 
 export function getActiveDatabase(): Database.Database {
   return activeDb;
+}
+
+export function getSqliteStorageDetails(): {
+  kind: 'disk-sqlite' | 'ephemeral-tmp-sqlite' | 'in-memory-sqlite';
+  durable: boolean;
+} {
+  return {
+    kind: activeStorageKind,
+    durable: activeStorageKind === 'disk-sqlite',
+  };
 }
 
 export function closeActiveDatabase(): void {

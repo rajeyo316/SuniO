@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, Brain, Check, Globe, MessageSquare, Trash2, User } from 'lucide-react';
-import { api, type HealthResponse } from '../lib/api';
+import { api } from '../lib/api';
 import {
   APP_LANGUAGES,
   type AppLanguage,
@@ -24,7 +24,6 @@ const COMMON_TIMEZONES = [
 
 interface SettingsViewProps {
   profile: UserProfile | null;
-  healthInfo?: HealthResponse | null;
   onSaveProfile: (payload: {
     name?: string;
     language?: AppLanguage;
@@ -40,7 +39,6 @@ interface SettingsViewProps {
 
 export function SettingsView({
   profile,
-  healthInfo = null,
   onSaveProfile,
   onChangeLanguage,
   notificationPermission,
@@ -186,12 +184,6 @@ export function SettingsView({
           <User className="w-4 h-4 text-[#2F6BFF]" />
           Profile &amp; Language
         </div>
-
-        {healthInfo?.persistenceWarning && (
-          <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-[12.5px] text-amber-200 leading-relaxed">
-            {healthInfo.persistenceWarning}
-          </div>
-        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <label className="flex flex-col gap-1.5">

@@ -80,7 +80,6 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 
 export default function App() {
   const [healthInfo, setHealthInfo] = useState<HealthResponse | null>(null);
-  const [dismissedPersistenceWarn, setDismissedPersistenceWarn] = useState(false);
   const [showHelloLoader, setShowHelloLoader] = useState(true);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('conversation');
   const [highlightId, setHighlightId] = useState<number | null>(null);
@@ -1045,20 +1044,6 @@ export default function App() {
             )}
 
             <div className="absolute inset-0 z-10 overflow-y-auto scroll-fade scrollbar-none">
-              {healthInfo?.persistenceWarning && !dismissedPersistenceWarn && (
-                <div className="mx-auto max-w-[760px] px-3 sm:px-4 pt-3">
-                  <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 sm:px-4 py-2.5 text-[12.5px] text-amber-200 flex flex-wrap items-center justify-between gap-2.5">
-                    <span className="min-w-0 flex-1">{healthInfo.persistenceWarning}</span>
-                    <button
-                      type="button"
-                      onClick={() => setDismissedPersistenceWarn(true)}
-                      className="text-amber-200/80 hover:text-white text-[12px] px-2 py-1 rounded-md shrink-0 cursor-pointer"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
-              )}
               {activeSection === 'home' && (
                 <HomeView
                   profile={profile}
@@ -1168,7 +1153,6 @@ export default function App() {
               {activeSection === 'settings' && (
                 <SettingsView
                   profile={profile}
-                  healthInfo={healthInfo}
                   onSaveProfile={handleSaveProfile}
                   onChangeLanguage={handleChangeLanguage}
                   notificationPermission={notificationPermission}

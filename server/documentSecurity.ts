@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { db } from './db.ts';
+import { resolveUploadsRootDir } from './runtimeEnv.ts';
 import type { AssistantAttachmentInput, ExecutedActionRecord } from '../src/types.ts';
 
 const CONFIGURED_MAX_UPLOAD_MB = Math.max(
@@ -14,7 +15,7 @@ export const MAX_ATTACHMENTS_PER_TURN = Math.max(
   1,
   Math.min(10, Math.round(Number(process.env.SUNIO_MAX_UPLOAD_FILES) || 5))
 );
-export const UPLOADS_ROOT_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+export const UPLOADS_ROOT_DIR = resolveUploadsRootDir();
 
 const ALLOWED_EXT_TO_MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',

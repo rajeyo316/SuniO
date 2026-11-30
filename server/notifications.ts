@@ -1,5 +1,6 @@
 import * as webpush from 'web-push';
 import { createInboxEvent, db } from './db.ts';
+import { isServerlessRuntime } from './runtimeEnv.ts';
 import type {
   NotificationStatusInfo,
   ReminderRecord,
@@ -150,6 +151,7 @@ export function clearScheduledReminderTimer(reminderId: number): void {
 
 function armExactTimer(reminderId: number, dueAt: string): void {
   clearScheduledReminderTimer(reminderId);
+  if (isServerlessRuntime()) return;
   const dueMs = Date.parse(dueAt);
   if (Number.isNaN(dueMs)) return;
 

@@ -608,11 +608,15 @@ export default function App() {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
+    let consecutiveFailures = 0;
 
     const connectEventsWs = () => {
       if (disposed || typeof window === 'undefined') return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
+      ws.onopen = () => {
+        consecutiveFailures = 0;
+      };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data as string) as {
@@ -633,12 +637,26 @@ export default function App() {
       };
       ws.onclose = () => {
         if (!disposed) {
-          reconnectTimer = setTimeout(connectEventsWs, 3000);
+          consecutiveFailures += 1;
+          if (consecutiveFailures <= 2) {
+            reconnectTimer = setTimeout(connectEventsWs, 3000);
+          }
         }
       };
     };
 
-    connectEventsWs();
+    void api
+      .getHealth()
+      .then((health) => {
+        if (!disposed && health.websocketSupported) {
+          connectEventsWs();
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          connectEventsWs();
+        }
+      });
 
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
@@ -715,8 +733,11 @@ export default function App() {
       if (job.conversation_id) {
         await handleConversationUpdated(job.conversation_id);
       }
+      if (job.status === 'completed' || job.status === 'failed') {
+        await processObservedJobs([job], false);
+      }
     },
-    []
+    [processObservedJobs]
   );
 
   const handleChangeLanguage = async (nextLang: AppLanguage) => {

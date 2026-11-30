@@ -88,6 +88,16 @@ async function requestJson<T>(url: string, init?: RequestInit, retryOnHtml = tru
 }
 
 export const api = {
+  getHealth: () =>
+    requestJson<{
+      ok: boolean;
+      runtime: 'serverless' | 'node-server';
+      websocketSupported: boolean;
+      dbPersistence: string;
+      geminiConfigured: boolean;
+      elevenLabsConfigured: boolean;
+      timestamp: string;
+    }>('/api/health'),
   getProfile: () => requestJson<UserProfile>('/api/profile'),
   updateProfile: (payload: {
     name?: string;
@@ -148,6 +158,7 @@ export const api = {
       return new Promise<ProcessCommandResponse>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/assistant/process', true);
+        xhr.timeout = 60_000;
         xhr.setRequestHeader('Accept', 'application/json');
         xhr.setRequestHeader('Content-Type', 'application/json');
         xhr.upload.onprogress = (event) => {
@@ -160,12 +171,21 @@ export const api = {
           options?.onUploadProgress?.(100);
         };
         xhr.onload = () => {
+          const contentType = (xhr.getResponseHeader('content-type') || '').toLowerCase();
           const raw = (xhr.responseText || '').trim();
+          const looksLikeHtml =
+            contentType.includes('text/html') ||
+            raw.startsWith('<!doctype') ||
+            raw.startsWith('<!DOCTYPE') ||
+            raw.startsWith('<html');
+
           let parsed: unknown = null;
-          try {
-            parsed = raw ? (JSON.parse(raw) as unknown) : null;
-          } catch {
-            parsed = null;
+          if (raw && !looksLikeHtml) {
+            try {
+              parsed = JSON.parse(raw) as unknown;
+            } catch {
+              parsed = null;
+            }
           }
           if (xhr.status >= 200 && xhr.status < 300 && parsed && typeof parsed === 'object') {
             resolve(parsed as ProcessCommandResponse);
@@ -177,11 +197,18 @@ export const api = {
             'error' in parsed &&
             typeof (parsed as { error?: unknown }).error === 'string'
               ? (parsed as { error: string }).error
+              : xhr.status === 413
+              ? 'Request payload exceeds the server size limit (4.5 MB on Vercel).'
+              : looksLikeHtml
+              ? `API endpoint /api/assistant/process returned HTML (HTTP ${xhr.status}). Please retry in a moment.`
               : `Request failed (${xhr.status})`;
           reject(new Error(serverErr));
         };
         xhr.onerror = () => {
           reject(new Error('Network error while uploading files. Please try again.'));
+        };
+        xhr.ontimeout = () => {
+          reject(new Error('Request timed out. Please try again.'));
         };
         xhr.send(JSON.stringify(bodyObj));
       });

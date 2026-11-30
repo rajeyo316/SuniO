@@ -1394,6 +1394,9 @@ function HomeAssistantStage({
         }
 
         await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
+        if (res.actions.length > 0) {
+          void onDataMutated().catch(() => {});
+        }
         setPendingUserTurn(null);
         setOrbState('completed');
 
@@ -1412,6 +1415,7 @@ function HomeAssistantStage({
       conversationId,
       language,
       onConversationUpdated,
+      onDataMutated,
     ]
   );
 

@@ -2,12 +2,14 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import type { AppLanguage } from '../src/types.ts';
+import {
+  getDefaultProjectKnowledgeDbPath,
+  getWritableDataDir,
+  resolveKnowledgeDbPath,
+} from './runtimeEnv.ts';
 
-const defaultSunioKb = path.resolve(process.cwd(), 'sunio_intent_knowledge_v2.db');
-const configuredKbPath = process.env.SUNIO_KNOWLEDGE_DB_PATH?.trim();
-const resolvedKbPath = configuredKbPath
-  ? path.resolve(process.cwd(), configuredKbPath)
-  : defaultSunioKb;
+const defaultSunioKb = getDefaultProjectKnowledgeDbPath();
+const resolvedKbPath = resolveKnowledgeDbPath();
 
 function removeDbWithSidecars(filePath: string): void {
   for (const suffix of ['', '-shm', '-wal']) {
@@ -42,8 +44,19 @@ function ensureKbDirectoryAndSeed(targetPath: string): void {
     if (seedSource) {
       try {
         fs.copyFileSync(seedSource, targetPath);
-        if (fs.existsSync(seedSource + '-shm')) fs.copyFileSync(seedSource + '-shm', targetPath + '-shm');
-        if (fs.existsSync(seedSource + '-wal')) fs.copyFileSync(seedSource + '-wal', targetPath + '-wal');
+        try {
+          fs.chmodSync(targetPath, 0o644);
+        } catch {
+          // ignore chmod notice
+        }
+        const seedWal = seedSource + '-wal';
+        const seedShm = seedSource + '-shm';
+        if (fs.existsSync(seedWal) && fs.statSync(seedWal).size > 0) {
+          fs.copyFileSync(seedWal, targetPath + '-wal');
+          if (fs.existsSync(seedShm)) {
+            fs.copyFileSync(seedShm, targetPath + '-shm');
+          }
+        }
         console.log(`[SuniO KB] Initialized ${targetPath} from ${path.basename(seedSource)}.`);
       } catch (e) {
         console.warn('[SuniO KB] KB seed copy notice:', e);
@@ -82,10 +95,12 @@ function openKnowledgeDatabaseSafely(targetPath: string): { db: Database.Databas
       ensureKbDirectoryAndSeed(targetPath);
       return { db: openAndVerifyKbSqlite(targetPath), path: targetPath };
     } catch (rebuildErr) {
-      console.warn(`[SuniO KB] Rebuild failed at ${targetPath}, falling back to default:`, rebuildErr);
+      console.warn(`[SuniO KB] Rebuild failed at ${targetPath}, trying writable fallback:`, rebuildErr);
+      const writableFallback = path.join(getWritableDataDir(), 'sunio_intent_knowledge_v2.db');
       try {
-        ensureKbDirectoryAndSeed(defaultSunioKb);
-        return { db: openAndVerifyKbSqlite(defaultSunioKb), path: defaultSunioKb };
+        removeDbWithSidecars(writableFallback);
+        ensureKbDirectoryAndSeed(writableFallback);
+        return { db: openAndVerifyKbSqlite(writableFallback), path: writableFallback };
       } catch (fallbackErr) {
         console.warn('[SuniO KB] Falling back to in-memory SQLite KB:', fallbackErr);
         return { db: new Database(':memory:'), path: ':memory:' };

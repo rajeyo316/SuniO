@@ -22,6 +22,7 @@ import { resolveTimezoneContext } from './deterministicParser.ts';
 import { resolveActiveUserKey } from './learningMemory.ts';
 import { broadcastEventToClients } from './liveTalk.ts';
 import { notifyBackgroundJobOutcome } from './notifications.ts';
+import { isServerlessRuntime } from './runtimeEnv.ts';
 import type {
   ActionSource,
   AppLanguage,
@@ -41,6 +42,9 @@ function broadcastJobUpdate(job: BackgroundJobRecord | null): void {
 }
 
 function scheduleWorkerTick(): void {
+  if (isServerlessRuntime()) {
+    return;
+  }
   if (workerRunning) {
     workerPendingKick = true;
     return;
@@ -48,6 +52,11 @@ function scheduleWorkerTick(): void {
   setImmediate(() => {
     void drainJobQueue();
   });
+}
+
+export async function processBackgroundJobNow(jobId: string): Promise<BackgroundJobRecord | null> {
+  await runSingleBackgroundJob(jobId);
+  return getBackgroundJob(jobId);
 }
 
 async function runSingleBackgroundJob(jobId: string): Promise<void> {
@@ -269,6 +278,9 @@ async function drainJobQueue(): Promise<void> {
 }
 
 export function startBackgroundJobWorker(): void {
+  if (isServerlessRuntime()) {
+    return;
+  }
   const incomplete = listIncompleteBackgroundJobs();
   for (const job of incomplete) {
     // Check if an assistant reply was already recorded in idempotency store before restart

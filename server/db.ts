@@ -26,12 +26,14 @@ import type {
 } from '../src/types.ts';
 
 import fs from 'fs';
+import {
+  getDefaultProjectDbPath,
+  getWritableDataDir,
+  resolveSunioDbPath,
+} from './runtimeEnv.ts';
 
-const defaultSunioDb = path.resolve(process.cwd(), 'sunio.db');
-const configuredDbPath = process.env.SUNIO_DB_PATH?.trim();
-const resolvedDbPath = configuredDbPath
-  ? path.resolve(process.cwd(), configuredDbPath)
-  : defaultSunioDb;
+const defaultSunioDb = getDefaultProjectDbPath();
+const resolvedDbPath = resolveSunioDbPath();
 
 function ensureDbDirectoryAndSeed(targetPath: string): void {
   const dir = path.dirname(targetPath);
@@ -55,8 +57,19 @@ function ensureDbDirectoryAndSeed(targetPath: string): void {
     if (seedSource) {
       try {
         fs.copyFileSync(seedSource, targetPath);
-        if (fs.existsSync(seedSource + '-shm')) fs.copyFileSync(seedSource + '-shm', targetPath + '-shm');
-        if (fs.existsSync(seedSource + '-wal')) fs.copyFileSync(seedSource + '-wal', targetPath + '-wal');
+        try {
+          fs.chmodSync(targetPath, 0o644);
+        } catch {
+          // ignore chmod notice
+        }
+        const seedWal = seedSource + '-wal';
+        const seedShm = seedSource + '-shm';
+        if (fs.existsSync(seedWal) && fs.statSync(seedWal).size > 0) {
+          fs.copyFileSync(seedWal, targetPath + '-wal');
+          if (fs.existsSync(seedShm)) {
+            fs.copyFileSync(seedShm, targetPath + '-shm');
+          }
+        }
         console.log(`[SuniO DB] Initialized ${targetPath} from ${path.basename(seedSource)}.`);
       } catch (e) {
         console.warn('[SuniO DB] DB seed copy notice:', e);
@@ -90,10 +103,17 @@ function openDatabaseSafely(targetPath: string): Database.Database {
     ensureDbDirectoryAndSeed(targetPath);
     return openAndVerifySqlite(targetPath);
   } catch (err) {
-    console.warn(`[SuniO DB] Failed to open DB at ${targetPath}, falling back to default:`, err);
+    console.warn(`[SuniO DB] Failed to open DB at ${targetPath}, retrying in writable dir:`, err);
+    const writableFallback = path.join(getWritableDataDir(), 'sunio.db');
     try {
-      ensureDbDirectoryAndSeed(defaultSunioDb);
-      return openAndVerifySqlite(defaultSunioDb);
+      for (const suffix of ['-shm', '-wal']) {
+        const p = writableFallback + suffix;
+        if (fs.existsSync(p)) {
+          fs.unlinkSync(p);
+        }
+      }
+      ensureDbDirectoryAndSeed(writableFallback);
+      return openAndVerifySqlite(writableFallback);
     } catch (fallbackErr) {
       console.warn('[SuniO DB] Falling back to in-memory SQLite DB:', fallbackErr);
       const mem = new Database(':memory:');

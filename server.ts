@@ -5,6 +5,7 @@ import type { Request, Response } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import {
   db,
   getBackgroundJob,
@@ -80,8 +81,14 @@ import {
   getElevenLabsStatus,
   prewarmElevenLabsSession,
 } from './server/elevenlabs.ts';
-import { enqueueDocumentAnalysisJob, startBackgroundJobWorker } from './server/jobWorker.ts';
+import {
+  enqueueDocumentAnalysisJob,
+  processBackgroundJobNow,
+  startBackgroundJobWorker,
+} from './server/jobWorker.ts';
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TURN } from './server/documentSecurity.ts';
+import { flushCloudSnapshotIfDirty } from './server/dbSnapshotSync.ts';
+import { getDatabasePersistenceMode, isServerlessRuntime } from './server/runtimeEnv.ts';
 import type {
   ActionTargetSection,
   AppLanguage,
@@ -110,28 +117,93 @@ const documentUploadMiddleware = multer({
   },
 });
 
-async function startServer(): Promise<void> {
-  initDatabase();
-  initKnowledgeBase();
-  startReminderScheduler();
-  startBackgroundJobWorker();
-  prewarmElevenLabsSession();
+let appSingletonPromise: Promise<express.Express> | null = null;
 
-  const app = express();
-  app.use(
-    express.json({
-      limit: '24mb',
-      verify: (req, _res, buf) => {
-        (req as RequestWithRawBody).rawBody = buf;
-      },
-    })
-  );
+export async function flushDatabaseSnapshotIfNeeded(): Promise<void> {
+  await flushCloudSnapshotIfDirty(db);
+}
 
-  app.use('/api', (_req: Request, res: Response, next) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    next();
-  });
+export async function createApp(): Promise<express.Express> {
+  if (appSingletonPromise) {
+    return appSingletonPromise;
+  }
+
+  appSingletonPromise = (async () => {
+    const serverless = isServerlessRuntime();
+    initDatabase();
+    initKnowledgeBase();
+    if (!serverless) {
+      startReminderScheduler();
+      startBackgroundJobWorker();
+      prewarmElevenLabsSession();
+    }
+
+    const app = express();
+    app.use(
+      express.json({
+        limit: '24mb',
+        verify: (req, _res, buf) => {
+          (req as RequestWithRawBody).rawBody = buf;
+        },
+      })
+    );
+
+    app.use('/api', (req: Request, res: Response, next) => {
+      const origin = req.header('origin');
+      if (origin) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      }
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Accept,Authorization,X-Requested-With');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+
+      const startedAt = Date.now();
+      res.on('finish', () => {
+        if (res.statusCode >= 500) {
+          console.error(
+            `[SuniO API] ${req.method} ${req.originalUrl} -> ${res.statusCode} (${Date.now() - startedAt}ms)`
+          );
+        }
+      });
+      next();
+    });
+
+    app.get('/api/health', (_req: Request, res: Response) => {
+      const elevenLabs = getElevenLabsStatus();
+      res.json({
+        ok: true,
+        runtime: isServerlessRuntime() ? 'serverless' : 'node-server',
+        websocketSupported: !isServerlessRuntime(),
+        dbPersistence: getDatabasePersistenceMode(),
+        geminiConfigured: hasConfiguredGeminiApiKey(),
+        elevenLabsConfigured: elevenLabs.configured,
+        timestamp: new Date().toISOString(),
+      });
+    });
+
+    app.get('/api/cron/reminders', async (_req: Request, res: Response) => {
+      try {
+        const newlyDue = await processDueReminders();
+        res.json({
+          ok: true,
+          checkedAt: new Date().toISOString(),
+          dueCount: newlyDue.length,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Unable to sweep due reminders.';
+        console.error('[SuniO Cron] Reminder sweep error:', err);
+        res.status(500).json({ ok: false, error: message });
+      }
+    });
 
   // --- Profile & Language ---
   app.get('/api/profile', (_req: Request, res: Response) => {
@@ -1296,70 +1368,85 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      try {
-        const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
-        if (uploadedFiles.length === 0) {
-          res.status(400).json({ error: 'Please upload at least one PDF or image file.' });
-          return;
-        }
-        if (!hasConfiguredGeminiApiKey()) {
-          res.status(503).json({
-            error:
-              'Document understanding is unavailable because GEMINI_API_KEY is missing in Settings > Secrets.',
-            code: 'GEMINI_API_KEY_MISSING',
-            secretName: 'GEMINI_API_KEY',
+      void (async () => {
+        try {
+          const uploadedFiles = (req.files as Express.Multer.File[] | undefined) || [];
+          if (uploadedFiles.length === 0) {
+            res.status(400).json({ error: 'Please upload at least one PDF or image file.' });
+            return;
+          }
+          if (!hasConfiguredGeminiApiKey()) {
+            res.status(503).json({
+              error:
+                'Document understanding is unavailable because GEMINI_API_KEY is missing in Settings > Secrets.',
+              code: 'GEMINI_API_KEY_MISSING',
+              secretName: 'GEMINI_API_KEY',
+            });
+            return;
+          }
+
+          const body = (req.body || {}) as {
+            text?: string;
+            source?: 'voice' | 'text';
+            conversationId?: string;
+            language?: AppLanguage;
+            timezone?: string;
+            timezoneOffsetMinutes?: string;
+            idempotencyKey?: string;
+          };
+
+          if (body.language && !VALID_LANGUAGES.includes(body.language)) {
+            res.status(400).json({ error: 'Unsupported language.' });
+            return;
+          }
+
+          const convIdParsed =
+            typeof body.conversationId === 'string' && /^\d+$/.test(body.conversationId.trim())
+              ? Number(body.conversationId.trim())
+              : null;
+          const offsetParsed =
+            typeof body.timezoneOffsetMinutes === 'string' && /^-?\d+$/.test(body.timezoneOffsetMinutes.trim())
+              ? Number(body.timezoneOffsetMinutes.trim())
+              : undefined;
+
+          const { job, idempotentHit } = enqueueDocumentAnalysisJob({
+            files: uploadedFiles.map((f) => ({
+              originalname: f.originalname,
+              mimetype: f.mimetype,
+              buffer: f.buffer,
+            })),
+            promptText: typeof body.text === 'string' ? body.text : undefined,
+            source: body.source === 'voice' ? 'voice' : 'text',
+            conversationId: convIdParsed,
+            language: body.language,
+            timezone: typeof body.timezone === 'string' ? body.timezone.trim() : undefined,
+            timezoneOffsetMinutes: offsetParsed,
+            idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
           });
-          return;
+
+          if (isServerlessRuntime()) {
+            const finishedJob =
+              job.status === 'completed' || job.status === 'failed'
+                ? job
+                : (await processBackgroundJobNow(job.id)) || job;
+            res.status(200).json({
+              ok: true,
+              idempotentHit,
+              job: finishedJob,
+            });
+            return;
+          }
+
+          res.status(idempotentHit ? 200 : 202).json({
+            ok: true,
+            idempotentHit,
+            job,
+          });
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Unable to process uploaded files.';
+          res.status(400).json({ error: sanitizeUserFacingText(msg) });
         }
-
-        const body = (req.body || {}) as {
-          text?: string;
-          source?: 'voice' | 'text';
-          conversationId?: string;
-          language?: AppLanguage;
-          timezone?: string;
-          timezoneOffsetMinutes?: string;
-          idempotencyKey?: string;
-        };
-
-        if (body.language && !VALID_LANGUAGES.includes(body.language)) {
-          res.status(400).json({ error: 'Unsupported language.' });
-          return;
-        }
-
-        const convIdParsed =
-          typeof body.conversationId === 'string' && /^\d+$/.test(body.conversationId.trim())
-            ? Number(body.conversationId.trim())
-            : null;
-        const offsetParsed =
-          typeof body.timezoneOffsetMinutes === 'string' && /^-?\d+$/.test(body.timezoneOffsetMinutes.trim())
-            ? Number(body.timezoneOffsetMinutes.trim())
-            : undefined;
-
-        const { job, idempotentHit } = enqueueDocumentAnalysisJob({
-          files: uploadedFiles.map((f) => ({
-            originalname: f.originalname,
-            mimetype: f.mimetype,
-            buffer: f.buffer,
-          })),
-          promptText: typeof body.text === 'string' ? body.text : undefined,
-          source: body.source === 'voice' ? 'voice' : 'text',
-          conversationId: convIdParsed,
-          language: body.language,
-          timezone: typeof body.timezone === 'string' ? body.timezone.trim() : undefined,
-          timezoneOffsetMinutes: offsetParsed,
-          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
-        });
-
-        res.status(idempotentHit ? 200 : 202).json({
-          ok: true,
-          idempotentHit,
-          job,
-        });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Unable to process uploaded files.';
-        res.status(400).json({ error: sanitizeUserFacingText(msg) });
-      }
+      })();
     });
   });
 
@@ -1384,7 +1471,7 @@ async function startServer(): Promise<void> {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  app.use('/api', (err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: express.NextFunction) => {
     const rawType = (err as { type?: unknown })?.type;
     const status =
       rawType === 'entity.too.large'
@@ -1398,8 +1485,18 @@ async function startServer(): Promise<void> {
         : err instanceof Error
         ? err.message
         : 'Unexpected server error.';
+    console.error(`[SuniO API Error] ${req.method} ${req.originalUrl} (${status}):`, err);
     res.status(status).json({ error: message });
   });
+
+  return app;
+  })();
+
+  return appSingletonPromise;
+}
+
+async function startServer(): Promise<void> {
+  const app = await createApp();
 
   // --- Vite Dev Middleware / Production Static Serving ---
   const isProd = process.env.NODE_ENV === 'production';
@@ -1432,4 +1529,18 @@ async function startServer(): Promise<void> {
   });
 }
 
-void startServer();
+function isDirectServerEntry(): boolean {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  try {
+    const currentPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = fs.realpathSync(path.resolve(entryArg));
+    return currentPath === entryPath;
+  } catch {
+    return path.resolve(entryArg) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (!isServerlessRuntime() && isDirectServerEntry()) {
+  void startServer();
+}

@@ -43,7 +43,9 @@ import {
   sanitizeUserFacingText,
 } from './server/documentSecurity.ts';
 import {
+  getConfiguredDocumentModel,
   getConfiguredIntentModel,
+  getRecentGeminiAttemptDiagnostics,
   hasConfiguredGeminiApiKey,
   invalidateWorkspaceContextCache,
 } from './server/conversationIntelligence.ts';
@@ -396,6 +398,7 @@ export async function createApp(): Promise<express.Express> {
     try {
       const {
         messageId,
+        conversationId,
         approvedItems,
         language,
         timezone,
@@ -403,6 +406,7 @@ export async function createApp(): Promise<express.Express> {
         idempotencyKey,
       } = req.body as {
         messageId?: number;
+        conversationId?: number;
         approvedItems?: ReviewActionDraft[];
         language?: AppLanguage;
         timezone?: string;
@@ -424,8 +428,14 @@ export async function createApp(): Promise<express.Express> {
         return;
       }
 
+      const convIdParsed =
+        typeof conversationId === 'number' && Number.isInteger(conversationId) && conversationId > 0
+          ? conversationId
+          : undefined;
+
       const confirmed = confirmReviewedDocumentActions({
         messageId: msgId,
+        conversationId: convIdParsed,
         approvedItems,
         language,
         timezone: timezone?.trim() || 'UTC',
@@ -455,7 +465,8 @@ export async function createApp(): Promise<express.Express> {
         res.status(400).json({ error: 'Valid assistant message ID is required.' });
         return;
       }
-      const { items, timezone, timezoneOffsetMinutes } = req.body as {
+      const { conversationId, items, timezone, timezoneOffsetMinutes } = req.body as {
+        conversationId?: number;
         items?: ReviewActionDraft[];
         timezone?: string;
         timezoneOffsetMinutes?: number;
@@ -464,8 +475,13 @@ export async function createApp(): Promise<express.Express> {
         res.status(400).json({ error: 'Pending items array is required.' });
         return;
       }
+      const convIdParsed =
+        typeof conversationId === 'number' && Number.isInteger(conversationId) && conversationId > 0
+          ? conversationId
+          : undefined;
       const updated = updatePendingDraftActions({
         messageId: msgId,
+        conversationId: convIdParsed,
         items,
         timezone: timezone?.trim() || 'UTC',
         timezoneOffsetMinutes:
@@ -485,12 +501,22 @@ export async function createApp(): Promise<express.Express> {
 
   app.post('/api/assistant/discard-actions', (req: Request, res: Response) => {
     try {
-      const msgId = Number((req.body as { messageId?: number } | undefined)?.messageId);
+      const body = (req.body || {}) as { messageId?: number; conversationId?: number };
+      const msgId = Number(body.messageId);
       if (!Number.isInteger(msgId) || msgId <= 0) {
         res.status(400).json({ error: 'Valid assistant message ID is required.' });
         return;
       }
-      const discarded = discardPendingDraftActions({ messageId: msgId });
+      const convIdParsed =
+        typeof body.conversationId === 'number' &&
+        Number.isInteger(body.conversationId) &&
+        body.conversationId > 0
+          ? body.conversationId
+          : undefined;
+      const discarded = discardPendingDraftActions({
+        messageId: msgId,
+        conversationId: convIdParsed,
+      });
       res.json(discarded);
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : 'Unable to discard pending items.';
@@ -1328,13 +1354,16 @@ export async function createApp(): Promise<express.Express> {
       configured: hasConfiguredGeminiApiKey(),
       secretName: 'GEMINI_API_KEY',
       model: getConfiguredIntentModel(),
+      documentModel: getConfiguredDocumentModel(),
+      recentAttempts: getRecentGeminiAttemptDiagnostics(),
     });
   });
 
   // --- Durable Background Document & File Jobs ---
   app.get('/api/uploads/config', (_req: Request, res: Response) => {
+    const serverlessMaxBytes = Math.min(MAX_ATTACHMENT_BYTES, 4 * 1024 * 1024);
     res.json({
-      maxFileSizeBytes: MAX_ATTACHMENT_BYTES,
+      maxFileSizeBytes: isServerlessRuntime() ? serverlessMaxBytes : MAX_ATTACHMENT_BYTES,
       maxFiles: MAX_ATTACHMENTS_PER_TURN,
       allowedExtensions: ['.pdf', '.jpg', '.jpeg', '.png', '.webp'],
       allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
@@ -1342,6 +1371,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   app.post('/api/jobs/documents', (req: Request, res: Response) => {
+    res.type('application/json');
     const secFetchSite = (req.header('sec-fetch-site') || '').trim().toLowerCase();
     if (secFetchSite === 'cross-site') {
       res.status(403).json({ error: 'Cross-site upload requests are not permitted.' });
@@ -1374,6 +1404,15 @@ export async function createApp(): Promise<express.Express> {
           if (uploadedFiles.length === 0) {
             res.status(400).json({ error: 'Please upload at least one PDF or image file.' });
             return;
+          }
+          if (isServerlessRuntime()) {
+            const totalUploadBytes = uploadedFiles.reduce((acc, f) => acc + (f.buffer?.length || 0), 0);
+            if (totalUploadBytes > 4.2 * 1024 * 1024) {
+              res.status(413).json({
+                error: 'Total upload size exceeds Vercel 4.5 MB request limit. Please upload files under 4 MB.',
+              });
+              return;
+            }
           }
           if (!hasConfiguredGeminiApiKey()) {
             res.status(503).json({
@@ -1409,7 +1448,7 @@ export async function createApp(): Promise<express.Express> {
               ? Number(body.timezoneOffsetMinutes.trim())
               : undefined;
 
-          const { job, idempotentHit } = enqueueDocumentAnalysisJob({
+          const { job, idempotentHit, inMemoryAttachments } = enqueueDocumentAnalysisJob({
             files: uploadedFiles.map((f) => ({
               originalname: f.originalname,
               mimetype: f.mimetype,
@@ -1428,11 +1467,15 @@ export async function createApp(): Promise<express.Express> {
             const finishedJob =
               job.status === 'completed' || job.status === 'failed'
                 ? job
-                : (await processBackgroundJobNow(job.id)) || job;
+                : (await processBackgroundJobNow(job.id, inMemoryAttachments)) || job;
+            const messages = finishedJob.conversation_id
+              ? getConversationMessages(finishedJob.conversation_id)
+              : undefined;
             res.status(200).json({
               ok: true,
               idempotentHit,
               job: finishedJob,
+              ...(messages ? { messages } : {}),
             });
             return;
           }

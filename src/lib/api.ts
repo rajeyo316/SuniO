@@ -258,6 +258,7 @@ export const api = {
   updatePendingActions: (
     messageId: number,
     payload: {
+      conversationId?: number;
       items: ReviewActionDraft[];
       timezone?: string;
       timezoneOffsetMinutes?: number;
@@ -284,7 +285,7 @@ export const api = {
       }),
     }),
 
-  discardPendingActions: (messageId: number) =>
+  discardPendingActions: (messageId: number, conversationId?: number) =>
     requestJson<{
       ok: boolean;
       conversationId: number;
@@ -293,7 +294,7 @@ export const api = {
       replyText: string;
     }>('/api/assistant/discard-actions', {
       method: 'POST',
-      body: JSON.stringify({ messageId }),
+      body: JSON.stringify({ messageId, conversationId }),
     }),
 
   editConversationTurn: (
@@ -573,7 +574,12 @@ export const api = {
       onUploadProgress?: (percent: number) => void;
       signal?: AbortSignal;
     }
-  ): Promise<{ ok: boolean; idempotentHit: boolean; job: BackgroundJobRecord }> => {
+  ): Promise<{
+    ok: boolean;
+    idempotentHit: boolean;
+    job: BackgroundJobRecord;
+    messages?: ConversationMessage[];
+  }> => {
     const formData = new FormData();
     for (const file of payload.files) {
       formData.append('files', file, file.name);
@@ -605,7 +611,7 @@ export const api = {
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/jobs/documents', true);
-        xhr.timeout = 60_000;
+        xhr.timeout = 65_000;
         xhr.setRequestHeader('Accept', 'application/json');
 
         const onAbortSignal = () => {
@@ -653,7 +659,14 @@ export const api = {
             }
           }
           if (xhr.status >= 200 && xhr.status < 300 && parsed && typeof parsed === 'object') {
-            resolve(parsed as { ok: boolean; idempotentHit: boolean; job: BackgroundJobRecord });
+            resolve(
+              parsed as {
+                ok: boolean;
+                idempotentHit: boolean;
+                job: BackgroundJobRecord;
+                messages?: ConversationMessage[];
+              }
+            );
             return;
           }
           const serverErr =
@@ -699,12 +712,18 @@ export const api = {
         ok?: boolean;
         idempotentHit?: boolean;
         job?: BackgroundJobRecord;
+        messages?: ConversationMessage[];
         error?: string;
       };
       if (!res.ok || !data.job) {
         throw new Error(data.error || `Upload failed (${res.status})`);
       }
-      return { ok: true, idempotentHit: Boolean(data.idempotentHit), job: data.job };
+      return {
+        ok: true,
+        idempotentHit: Boolean(data.idempotentHit),
+        job: data.job,
+        ...(Array.isArray(data.messages) ? { messages: data.messages } : {}),
+      };
     });
   },
 

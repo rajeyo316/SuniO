@@ -203,19 +203,24 @@ function extractTextOperatorsFromStream(chunk: string): string[] {
  */
 export function extractPdfTextFallback(buf: Buffer): string {
   try {
+    // Gemini natively processes PDF pages (including scanned PDFs) via inlineData.
+    // Keep text fallback extraction fast and strictly bounded so large/scanned PDFs never stall the event loop.
     const collected: string[] = [];
-    const rawLatin = buf.toString('latin1');
+    const scanSlice = buf.length > 512 * 1024 ? buf.subarray(0, 512 * 1024) : buf;
+    const rawLatin = scanSlice.toString('latin1');
 
-    // 1) Uncompressed text blocks across multi-page streams
-    for (const block of rawLatin.matchAll(/BT([\s\S]{1,24000}?)ET/g)) {
-      collected.push(...extractTextOperatorsFromStream(block[1]));
-      if (collected.length > 900) break;
+    // 1) Uncompressed text blocks (only if BT/ET markers exist)
+    if (rawLatin.includes('BT') && rawLatin.includes('ET')) {
+      for (const block of rawLatin.matchAll(/BT([\s\S]{1,12000}?)ET/g)) {
+        collected.push(...extractTextOperatorsFromStream(block[1]));
+        if (collected.length > 400) break;
+      }
     }
 
-    // 2) FlateDecode streams across multi-page PDFs (bounded against zip bombs)
+    // 2) FlateDecode text streams across pages (strictly bounded against zip bombs and large image streams)
     let streamCount = 0;
     let searchPos = 0;
-    while (streamCount < 80 && collected.length < 1200) {
+    while (streamCount < 30 && collected.length < 600) {
       const streamStart = buf.indexOf('stream', searchPos);
       if (streamStart === -1) break;
       let dataStart = streamStart + 6;
@@ -228,20 +233,21 @@ export function extractPdfTextFallback(buf: Buffer): string {
       streamCount += 1;
 
       const compressedLen = endIdx - dataStart;
-      if (compressedLen <= 0 || compressedLen > 4 * 1024 * 1024) continue;
+      // Text streams are compact; skip huge binary/image streams (>512 KB compressed)
+      if (compressedLen <= 0 || compressedLen > 512 * 1024) continue;
 
-      const dictWindow = buf.subarray(Math.max(0, streamStart - 400), streamStart).toString('latin1');
-      if (!/\/FlateDecode\b/.test(dictWindow)) continue;
+      const dictWindow = buf.subarray(Math.max(0, streamStart - 320), streamStart).toString('latin1');
+      if (!/\/FlateDecode\b/.test(dictWindow) || /\/Subtype\s*\/Image\b/.test(dictWindow)) continue;
 
       try {
         const inflated = zlib.inflateSync(buf.subarray(dataStart, endIdx), {
-          maxOutputLength: 4 * 1024 * 1024,
+          maxOutputLength: 1024 * 1024,
         });
         const textChunk = inflated.toString('latin1');
         if (textChunk.includes('BT') && textChunk.includes('ET')) {
-          for (const block of textChunk.matchAll(/BT([\s\S]{1,24000}?)ET/g)) {
+          for (const block of textChunk.matchAll(/BT([\s\S]{1,12000}?)ET/g)) {
             collected.push(...extractTextOperatorsFromStream(block[1]));
-            if (collected.length >= 1200) break;
+            if (collected.length >= 600) break;
           }
         }
       } catch {
@@ -249,13 +255,11 @@ export function extractPdfTextFallback(buf: Buffer): string {
       }
     }
 
-    const joined = collected
+    return collected
       .map((s) => s.replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .join('\n')
-      .slice(0, 16000);
-
-    return joined;
+      .slice(0, 6000);
   } catch {
     return '';
   }

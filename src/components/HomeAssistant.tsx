@@ -241,7 +241,7 @@ interface HomeAssistantProps {
   conversationId: number | null;
   messages: ConversationMessage[];
   backgroundJobs?: BackgroundJobRecord[];
-  onJobCreated?: (job: BackgroundJobRecord) => Promise<void>;
+  onJobCreated?: (job: BackgroundJobRecord, inlineMessages?: ConversationMessage[]) => Promise<void>;
   pendingDroppedBatch?: { id: string; files: File[] } | null;
   onDroppedBatchConsumed?: (batchId: string) => void;
   notificationPermission: NotificationPermission | 'unsupported';
@@ -249,7 +249,11 @@ interface HomeAssistantProps {
   onConversationUpdated: (
     conversationId: number,
     newMessages?: ConversationMessage[],
-    replaceFromMessageId?: number
+    replaceFromMessageId?: number,
+    patchMessage?: {
+      matchId: number;
+      patch: Partial<ConversationMessage>;
+    }
   ) => Promise<void>;
   onNavigateSection: (section: WorkspaceSection, highlightId?: number) => void;
   onDataMutated: () => Promise<void>;
@@ -2431,7 +2435,7 @@ function HomeAssistantStage({
           )
         );
         if (onJobCreated) {
-          await onJobCreated(res.job);
+          await onJobCreated(res.job, res.messages);
         }
       } catch (err: unknown) {
         uploadAbortRef.current = null;
@@ -2565,7 +2569,10 @@ function HomeAssistantStage({
     setSavingPendingEditsMsgId(messageId);
     setErrorMessage(null);
     try {
-      const res = await api.updatePendingActions(messageId, { items: cleanedItems });
+      const res = await api.updatePendingActions(messageId, {
+        conversationId: conversationId ?? undefined,
+        items: cleanedItems,
+      });
       setReviewDraftsByMsgId((prev) => ({
         ...prev,
         [messageId]: res.reviewItems.map((it) => ({ ...it, selected: true })),
@@ -2582,7 +2589,15 @@ function HomeAssistantStage({
             : m
         )
       );
-      await onConversationUpdated(res.conversationId);
+      await onConversationUpdated(res.conversationId, undefined, undefined, {
+        matchId: messageId,
+        patch: {
+          id: res.assistantMessageId,
+          raw_text: res.replyText,
+          review_items: res.reviewItems,
+          needs_clarification: res.needsClarification,
+        },
+      });
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to save edits.');
     } finally {
@@ -2613,7 +2628,7 @@ function HomeAssistantStage({
     try {
       const res = await api.confirmReviewedActions({
         messageId,
-        conversationId: convId,
+        conversationId: convId ?? conversationId ?? undefined,
         approvedItems: approved,
         language,
         idempotencyKey: confirmIdemKeyByMsgRef.current[messageId],
@@ -2641,7 +2656,19 @@ function HomeAssistantStage({
         )
       );
 
-      await onConversationUpdated(res.conversationId);
+      await onConversationUpdated(res.conversationId, undefined, undefined, {
+        matchId: messageId,
+        patch: {
+          id: res.assistantMessageId,
+          raw_text: res.replyText,
+          actions: res.actions,
+          review_items: [],
+          review_status: res.reviewStatus ?? 'confirmed',
+          document_status: res.documentStatus,
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      });
       await onDataMutated();
 
       const savedActions = (res.actions || []).filter(
@@ -2711,7 +2738,7 @@ function HomeAssistantStage({
     setDiscardingReviewMsgId(messageId);
     setErrorMessage(null);
     try {
-      const res = await api.discardPendingActions(messageId);
+      const res = await api.discardPendingActions(messageId, conversationId ?? undefined);
       setEditingReviewMsgId((curr) => (curr === messageId ? null : curr));
       setReviewDraftsByMsgId((prev) => {
         const next = { ...prev };
@@ -2731,7 +2758,17 @@ function HomeAssistantStage({
             : m
         )
       );
-      await onConversationUpdated(res.conversationId);
+      await onConversationUpdated(res.conversationId || conversationId || 0, undefined, undefined, {
+        matchId: messageId,
+        patch: {
+          raw_text: res.replyText,
+          review_items: [],
+          review_status: 'discarded',
+          document_status: 'discarded',
+          needs_clarification: false,
+          clarification_question: null,
+        },
+      });
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to discard pending items.');
     } finally {
@@ -3896,6 +3933,8 @@ function HomeAssistantStage({
                                       ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
                                       : msg.document_status === 'needs_review'
                                       ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                                      : msg.document_status === 'discarded'
+                                      ? 'border-white/15 bg-white/[0.04] text-[#8a8f9b]'
                                       : 'border-red-500/35 bg-red-500/10 text-red-300'
                                   }`}
                                 >
@@ -3905,6 +3944,8 @@ function HomeAssistantStage({
                                         ? 'bg-emerald-400'
                                         : msg.document_status === 'needs_review'
                                         ? 'bg-amber-400'
+                                        : msg.document_status === 'discarded'
+                                        ? 'bg-[#8a8f9b]'
                                         : 'bg-red-400'
                                     }`}
                                   />
@@ -3912,6 +3953,8 @@ function HomeAssistantStage({
                                     ? 'Completed'
                                     : msg.document_status === 'needs_review'
                                     ? 'Needs review'
+                                    : msg.document_status === 'discarded'
+                                    ? 'Discarded'
                                     : 'Failed'}
                                 </span>
                               )}

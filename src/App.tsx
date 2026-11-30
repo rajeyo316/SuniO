@@ -703,9 +703,18 @@ export default function App() {
   const handleConversationUpdated = async (
     convId: number,
     newMessages?: ConversationMessage[],
-    replaceFromMessageId?: number
+    replaceFromMessageId?: number,
+    patchMessage?: {
+      matchId: number;
+      patch: Partial<ConversationMessage>;
+    }
   ) => {
     setActiveConversationId(convId);
+    if (patchMessage) {
+      setActiveMessages((prev) =>
+        prev.map((m) => (m.id === patchMessage.matchId ? { ...m, ...patchMessage.patch } : m))
+      );
+    }
     if (newMessages && newMessages.length > 0) {
       setActiveMessages((prev) => {
         const base =
@@ -715,7 +724,12 @@ export default function App() {
         return [...base, ...newMessages];
       });
       // Refresh conversation list silently in background without blocking the message reveal
-      void api.listConversations().then(setConversations).catch(() => {});
+      void api
+        .listConversations()
+        .then((convs) => {
+          if (convs.length > 0) setConversations(convs);
+        })
+        .catch(() => {});
       return;
     }
 
@@ -723,15 +737,30 @@ export default function App() {
       api.listConversations(),
       api.getConversation(convId),
     ]);
-    setConversations(convs);
-    setActiveMessages(convData.messages);
+    if (convs.length > 0) {
+      setConversations(convs);
+    }
+    if (convData.messages.length > 0) {
+      setActiveMessages(convData.messages);
+    }
   };
 
   const handleJobCreated = useCallback(
-    async (job: BackgroundJobRecord) => {
+    async (job: BackgroundJobRecord, inlineMessages?: ConversationMessage[]) => {
       setBackgroundJobs((prev) => mergeJobsList(prev, [job]));
       if (job.conversation_id) {
-        await handleConversationUpdated(job.conversation_id);
+        if (inlineMessages && inlineMessages.length > 0) {
+          setActiveConversationId(job.conversation_id);
+          setActiveMessages(inlineMessages);
+          void api
+            .listConversations()
+            .then((convs) => {
+              if (convs.length > 0) setConversations(convs);
+            })
+            .catch(() => {});
+        } else {
+          await handleConversationUpdated(job.conversation_id);
+        }
       }
       if (job.status === 'completed' || job.status === 'failed') {
         await processObservedJobs([job], false);

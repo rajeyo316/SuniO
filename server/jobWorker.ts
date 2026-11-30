@@ -32,6 +32,7 @@ import type {
 
 let workerRunning = false;
 let workerPendingKick = false;
+const inMemoryJobAttachments = new Map<string, ValidatedAttachment[]>();
 
 function broadcastJobUpdate(job: BackgroundJobRecord | null): void {
   if (!job) return;
@@ -54,15 +55,22 @@ function scheduleWorkerTick(): void {
   });
 }
 
-export async function processBackgroundJobNow(jobId: string): Promise<BackgroundJobRecord | null> {
-  await runSingleBackgroundJob(jobId);
+export async function processBackgroundJobNow(
+  jobId: string,
+  prevalidatedAttachments?: ValidatedAttachment[]
+): Promise<BackgroundJobRecord | null> {
+  await runSingleBackgroundJob(jobId, prevalidatedAttachments);
   return getBackgroundJob(jobId);
 }
 
-async function runSingleBackgroundJob(jobId: string): Promise<void> {
+async function runSingleBackgroundJob(
+  jobId: string,
+  prevalidatedAttachments?: ValidatedAttachment[]
+): Promise<void> {
   const initialJob = getBackgroundJob(jobId);
   if (!initialJob) return;
   if (initialJob.status === 'completed' || initialJob.status === 'failed') {
+    inMemoryJobAttachments.delete(jobId);
     return;
   }
 
@@ -112,22 +120,31 @@ async function runSingleBackgroundJob(jobId: string): Promise<void> {
       return;
     }
 
-    const validatedAttachments: ValidatedAttachment[] = [];
-    for (const meta of initialJob.files) {
-      if (!meta.diskPath) {
-        throw new Error(`Uploaded file "${meta.name}" is no longer available on disk.`);
+    const cachedInMemory =
+      prevalidatedAttachments && prevalidatedAttachments.length > 0
+        ? prevalidatedAttachments
+        : inMemoryJobAttachments.get(jobId);
+
+    const validatedAttachments: ValidatedAttachment[] =
+      cachedInMemory && cachedInMemory.length > 0 ? cachedInMemory : [];
+
+    if (validatedAttachments.length === 0) {
+      for (const meta of initialJob.files) {
+        if (!meta.diskPath) {
+          throw new Error(`Uploaded file "${meta.name}" is no longer available on disk.`);
+        }
+        const buf = readJobAttachmentBuffer(meta.diskPath);
+        if (!buf) {
+          throw new Error(`Uploaded file "${meta.name}" could not be read from disk.`);
+        }
+        validatedAttachments.push(
+          inspectFileBuffer({
+            rawName: meta.name,
+            declaredMime: meta.mimeType,
+            buf,
+          })
+        );
       }
-      const buf = readJobAttachmentBuffer(meta.diskPath);
-      if (!buf) {
-        throw new Error(`Uploaded file "${meta.name}" could not be read from disk.`);
-      }
-      validatedAttachments.push(
-        inspectFileBuffer({
-          rawName: meta.name,
-          declaredMime: meta.mimeType,
-          buf,
-        })
-      );
     }
 
     if (validatedAttachments.length === 0) {
@@ -252,7 +269,10 @@ async function runSingleBackgroundJob(jobId: string): Promise<void> {
     });
     broadcastEventToClients({ type: 'inbox_update' });
   } finally {
-    deleteJobAttachmentsOnDisk(jobId);
+    inMemoryJobAttachments.delete(jobId);
+    if (!isServerlessRuntime()) {
+      deleteJobAttachmentsOnDisk(jobId);
+    }
   }
 }
 
@@ -343,6 +363,7 @@ export function enqueueDocumentAnalysisJob(params: {
 }): {
   job: BackgroundJobRecord;
   idempotentHit: boolean;
+  inMemoryAttachments?: ValidatedAttachment[];
 } {
   const cleanIdempotencyKey =
     (typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()) ||
@@ -354,7 +375,7 @@ export function enqueueDocumentAnalysisJob(params: {
     return { job: existing, idempotentHit: true };
   }
 
-  // Strictly validate raw file bytes BEFORE creating any DB rows or conversation turns
+  // Strictly validate raw file bytes ONCE BEFORE creating any DB rows or conversation turns
   const validatedFiles = validateUploadedMultipartFiles(params.files);
   const profile = getProfile();
   const activeLanguage = params.language || profile.language || 'English';
@@ -367,12 +388,20 @@ export function enqueueDocumentAnalysisJob(params: {
   const promptText = (params.promptText || '').trim();
   const jobId = `job-${crypto.randomUUID()}`;
   const now = new Date().toISOString();
+  const serverless = isServerlessRuntime();
 
-  // Persist file bytes to confined disk storage first
+  const inMemoryAttachments: ValidatedAttachment[] = validatedFiles.map(
+    ({ buffer: _buf, ...rest }) => rest
+  );
+
+  // On persistent local Node server, persist bytes to confined disk storage for restart resilience;
+  // on Vercel serverless, avoid redundant /tmp write+read roundtrips since execution completes in-request.
   const storedFilesMeta: BackgroundJobFileMeta[] = [];
   try {
     validatedFiles.forEach((file, idx) => {
-      const diskPath = writeJobAttachmentToDisk(jobId, idx, file.name, file.buffer);
+      const diskPath = serverless
+        ? ''
+        : writeJobAttachmentToDisk(jobId, idx, file.name, file.buffer);
       storedFilesMeta.push({
         name: file.name,
         mimeType: file.mimeType,
@@ -381,6 +410,10 @@ export function enqueueDocumentAnalysisJob(params: {
         diskPath,
       });
     });
+
+    if (!serverless) {
+      inMemoryJobAttachments.set(jobId, inMemoryAttachments);
+    }
 
     const job = db.transaction((): BackgroundJobRecord => {
       let conversationId =
@@ -442,8 +475,9 @@ export function enqueueDocumentAnalysisJob(params: {
 
     broadcastJobUpdate(job);
     scheduleWorkerTick();
-    return { job, idempotentHit: false };
+    return { job, idempotentHit: false, inMemoryAttachments };
   } catch (err) {
+    inMemoryJobAttachments.delete(jobId);
     deleteJobAttachmentsOnDisk(jobId);
     throw err;
   }

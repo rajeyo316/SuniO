@@ -5,6 +5,7 @@ import {
   type RetrievedKnowledgeContext,
 } from './knowledgeBase.ts';
 import {
+  getConfiguredDocumentModel,
   getConfiguredIntentModel,
   getRelevantContextFromDb,
   hasConfiguredGeminiApiKey,
@@ -47,6 +48,7 @@ import {
   retrieveRelevantLearningMemory,
 } from './learningMemory.ts';
 import { resolveExpenseQuantityAndPrice, type PriceMode } from './quantityPriceResolver.ts';
+import { isServerlessRuntime } from './runtimeEnv.ts';
 import type {
   ActionSource,
   ActionTargetSection,
@@ -2505,6 +2507,16 @@ export async function processAssistantCommand(params: {
   }
 
   let conversationId = params.existingConversationId ?? params.conversationId ?? null;
+  let existingUserMessageId = params.existingUserMessageId ?? 0;
+  if (conversationId) {
+    const convExists = db
+      .prepare(`SELECT id FROM conversations WHERE id = ?`)
+      .get(conversationId) as { id: number } | undefined;
+    if (!convExists) {
+      conversationId = null;
+      existingUserMessageId = 0;
+    }
+  }
 
   let attachmentsToAnalyze: ValidatedAttachment[] = validatedAttachments;
   const duplicateHits: Array<{
@@ -2548,7 +2560,7 @@ export async function processAssistantCommand(params: {
       }
 
       const attachmentTag = `[Attached: ${validatedAttachments.map((a) => a.name).join(', ')}]`;
-      let userMessageId = params.existingUserMessageId ?? 0;
+      let userMessageId = existingUserMessageId;
       if (!userMessageId) {
         const dupMsg = db
           .prepare(
@@ -2624,9 +2636,16 @@ export async function processAssistantCommand(params: {
       });
     }
   }
-  const recentActionHints = getRecentActionHintsForConversation(conversationId);
-  const pendingClarification = getPendingClarificationForConversation(conversationId);
-  const knowledgeContext = retrieveKnowledgeContext(effectiveText, activeLanguage);
+  const isStandaloneDocumentTurn = hasAttachments && !effectiveText;
+  const recentActionHints = isStandaloneDocumentTurn
+    ? []
+    : getRecentActionHintsForConversation(conversationId);
+  const pendingClarification = isStandaloneDocumentTurn
+    ? null
+    : getPendingClarificationForConversation(conversationId);
+  const knowledgeContext = effectiveText
+    ? retrieveKnowledgeContext(effectiveText, activeLanguage)
+    : undefined;
   const learningMemoryHints = effectiveText
     ? retrieveRelevantLearningMemory({
         queryText: effectiveText,
@@ -2644,7 +2663,7 @@ export async function processAssistantCommand(params: {
 
   let recentContext = '';
   let conversationContextCacheHit = false;
-  if (conversationId) {
+  if (conversationId && !isStandaloneDocumentTurn) {
     const ctx = getRecentConversationContext(conversationId);
     recentContext = ctx.contextText;
     conversationContextCacheHit = ctx.cacheHit;
@@ -2660,7 +2679,7 @@ export async function processAssistantCommand(params: {
       : null;
 
   const currencyOnlyMatch =
-    !passAudioToParser && !hasAttachments && effectiveText
+    !passAudioToParser && !hasAttachments && effectiveText && knowledgeContext
       ? tryDeterministicCurrencyQuery(knowledgeContext.numberNormalizedText, defaultCurrency)
       : null;
 
@@ -2730,7 +2749,14 @@ export async function processAssistantCommand(params: {
 
   // Fast deterministic parser for crystal-clear unambiguous commands, inline corrections, and contextual follow-ups
   const runDeterministicUtteranceMatch = (minConfidence = 0.85) => {
-    if (passAudioToParser || hasAttachments || currencyOnlyMatch || useFastMathPath || !effectiveText) {
+    if (
+      passAudioToParser ||
+      hasAttachments ||
+      currencyOnlyMatch ||
+      useFastMathPath ||
+      !effectiveText ||
+      !knowledgeContext
+    ) {
       return null;
     }
     const candidate = parseUtteranceV2Deterministically({
@@ -2833,7 +2859,7 @@ export async function processAssistantCommand(params: {
   }
 
   const runOfflineKbFallback = () =>
-    !passAudioToParser && !currencyOnlyMatch && !useFastMathPath && effectiveText
+    !passAudioToParser && !currencyOnlyMatch && !useFastMathPath && effectiveText && knowledgeContext
       ? tryKnowledgeBaseMultiOrCorrectionFallback({
           rawText: effectiveText,
           kb: knowledgeContext,
@@ -3099,9 +3125,11 @@ export async function processAssistantCommand(params: {
       v2Output: fastDeterministicMatch.v2Output,
     };
   } else if (hasGeminiKey) {
-    const snap = getWorkspaceSnapshotWithCache(defaultCurrency);
+    const snap = isStandaloneDocumentTurn
+      ? { snapshot: '', cacheHit: false }
+      : getWorkspaceSnapshotWithCache(defaultCurrency);
     snapshotCacheHit = snap.cacheHit;
-    modelUsed = getConfiguredIntentModel();
+    modelUsed = hasAttachments ? getConfiguredDocumentModel() : getConfiguredIntentModel();
     if (hasAttachments) {
       params.onStageChange?.({
         status: 'understanding',
@@ -3352,7 +3380,7 @@ export async function processAssistantCommand(params: {
       .join('\n') || parsed.transcript || '';
   const deterministicCalc = preCalc || parseLiveUtteranceDeterministically(finalUserTranscript);
 
-  let userMessageId = params.existingUserMessageId ?? 0;
+  let userMessageId = existingUserMessageId;
   if (!userMessageId) {
     const userMsgInfo = db
       .prepare(
@@ -4397,8 +4425,109 @@ function validateAndSanitizePendingDraft(
   };
 }
 
+function recoverMissingReviewAssistantMessage(params: {
+  messageId: number;
+  conversationId?: number;
+  language?: AppLanguage;
+  pendingItems?: ReviewActionDraft[];
+}): {
+  id: number;
+  conversation_id: number;
+  source: ActionSource;
+  raw_text: string;
+  actions_json: string;
+  review_status: PendingReviewStatus | null;
+  confirm_results_json: string;
+  transcript_language: AppLanguage;
+} {
+  const nowIso = new Date().toISOString();
+  const profileForRecovery = getProfile();
+  const recoveryLang = params.language || profileForRecovery.language || 'English';
+
+  let targetConvId =
+    typeof params.conversationId === 'number' &&
+    Number.isInteger(params.conversationId) &&
+    params.conversationId > 0
+      ? params.conversationId
+      : null;
+
+  const firstLabel =
+    (Array.isArray(params.pendingItems) && params.pendingItems[0]?.label) ||
+    'SuniO Voice Action';
+
+  if (targetConvId) {
+    const convExists = db
+      .prepare(`SELECT id FROM conversations WHERE id = ?`)
+      .get(targetConvId) as { id: number } | undefined;
+    if (!convExists) {
+      db.prepare(
+        `INSERT OR IGNORE INTO conversations (id, title, language, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(targetConvId, String(firstLabel).slice(0, 40), recoveryLang, nowIso, nowIso);
+    }
+  } else {
+    const convInfo = db
+      .prepare(
+        `INSERT INTO conversations (title, language, created_at, updated_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(String(firstLabel).slice(0, 40), recoveryLang, nowIso, nowIso);
+    targetConvId = Number(convInfo.lastInsertRowid);
+  }
+
+  const existingCollision = db
+    .prepare(`SELECT id FROM messages WHERE id = ?`)
+    .get(params.messageId) as { id: number } | undefined;
+
+  let recoveredMsgId = params.messageId;
+  if (!existingCollision) {
+    db.prepare(
+      `INSERT INTO messages (
+         id, conversation_id, role, source, raw_text, transcript_language,
+         needs_clarification, clarification_question, actions_json, review_items_json,
+         review_status, confirm_results_json, document_status, created_at
+       ) VALUES (?, ?, 'assistant', 'voice', '', ?, 0, NULL, '[]', ?, 'pending', '[]', 'needs_review', ?)`
+    ).run(
+      params.messageId,
+      targetConvId,
+      recoveryLang,
+      JSON.stringify(params.pendingItems || []),
+      nowIso
+    );
+  } else {
+    const inserted = db
+      .prepare(
+        `INSERT INTO messages (
+           conversation_id, role, source, raw_text, transcript_language,
+           needs_clarification, clarification_question, actions_json, review_items_json,
+           review_status, confirm_results_json, document_status, created_at
+         ) VALUES (?, 'assistant', 'voice', '', ?, 0, NULL, '[]', ?, 'pending', '[]', 'needs_review', ?)`
+      )
+      .run(targetConvId, recoveryLang, JSON.stringify(params.pendingItems || []), nowIso);
+    recoveredMsgId = Number(inserted.lastInsertRowid);
+  }
+
+  return db
+    .prepare(
+      `SELECT id, conversation_id, source, raw_text, actions_json, review_status, confirm_results_json, transcript_language
+       FROM messages
+       WHERE id = ? AND role = 'assistant'`
+    )
+    .get(recoveredMsgId) as {
+    id: number;
+    conversation_id: number;
+    source: ActionSource;
+    raw_text: string;
+    actions_json: string;
+    review_status: PendingReviewStatus | null;
+    confirm_results_json: string;
+    transcript_language: AppLanguage;
+  };
+}
+
 export function updatePendingDraftActions(params: {
   messageId: number;
+  conversationId?: number;
   items: ReviewActionDraft[];
   timezone?: string;
   timezoneOffsetMinutes?: number;
@@ -4410,13 +4539,26 @@ export function updatePendingDraftActions(params: {
   replyText: string;
   needsClarification: boolean;
 } {
-  const msg = db
+  let msg = db
     .prepare(
       `SELECT id, conversation_id, review_status FROM messages WHERE id = ? AND role = 'assistant'`
     )
     .get(params.messageId) as
     | { id: number; conversation_id: number; review_status: PendingReviewStatus | null }
     | undefined;
+
+  if (!msg && isServerlessRuntime()) {
+    const recovered = recoverMissingReviewAssistantMessage({
+      messageId: params.messageId,
+      conversationId: params.conversationId,
+      pendingItems: params.items,
+    });
+    msg = {
+      id: recovered.id,
+      conversation_id: recovered.conversation_id,
+      review_status: recovered.review_status,
+    };
+  }
 
   if (!msg) {
     throw new Error('Pending action message was not found.');
@@ -4483,6 +4625,7 @@ export function updatePendingDraftActions(params: {
 
 export function discardPendingDraftActions(params: {
   messageId: number;
+  conversationId?: number;
 }): {
   ok: boolean;
   conversationId: number;
@@ -4499,6 +4642,15 @@ export function discardPendingDraftActions(params: {
     | undefined;
 
   if (!msg) {
+    if (isServerlessRuntime()) {
+      return {
+        ok: true,
+        conversationId: params.conversationId || 0,
+        assistantMessageId: params.messageId,
+        reviewStatus: 'discarded',
+        replyText: 'Discarded pending changes — nothing was saved.',
+      };
+    }
     throw new Error('Pending action message was not found.');
   }
   if (msg.review_status === 'confirmed') {
@@ -4529,6 +4681,7 @@ export function discardPendingDraftActions(params: {
 
 export function confirmReviewedDocumentActions(params: {
   messageId: number;
+  conversationId?: number;
   approvedItems: ReviewActionDraft[];
   language?: AppLanguage;
   timezone?: string;
@@ -4564,7 +4717,7 @@ export function confirmReviewedDocumentActions(params: {
     }
   }
 
-  const msg = db
+  let msg = db
     .prepare(
       `SELECT id, conversation_id, source, raw_text, actions_json, review_status, confirm_results_json, transcript_language
        FROM messages
@@ -4582,6 +4735,15 @@ export function confirmReviewedDocumentActions(params: {
         transcript_language: AppLanguage;
       }
     | undefined;
+
+  if (!msg && isServerlessRuntime() && Array.isArray(params.approvedItems) && params.approvedItems.length > 0) {
+    msg = recoverMissingReviewAssistantMessage({
+      messageId: params.messageId,
+      conversationId: params.conversationId,
+      language: params.language,
+      pendingItems: params.approvedItems,
+    });
+  }
 
   if (!msg) {
     throw new Error('Assistant message for review was not found.');

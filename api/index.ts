@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { hydrateCloudSnapshotIfNeeded } from '../server/dbSnapshotSync.ts';
+import { getDatabasePersistenceMode } from '../server/runtimeEnv.ts';
 
 function normalizeVercelApiUrl(req: IncomingMessage): void {
   const rawUrl = req.url || '/api/health';
@@ -45,6 +46,26 @@ export default async function handler(
     const method = (req.method || 'GET').toUpperCase();
     const isMutating =
       method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+    const persistenceMode = getDatabasePersistenceMode();
+    const shouldFlushBeforeEnd =
+      isMutating && persistenceMode !== 'local-sqlite' && persistenceMode !== 'tmp-ephemeral';
+
+    if (shouldFlushBeforeEnd) {
+      const origEnd = res.end.bind(res);
+      let endFlushed = false;
+      res.end = ((...args: Parameters<ServerResponse['end']>) => {
+        if (endFlushed) {
+          return origEnd(...args);
+        }
+        endFlushed = true;
+        void flushDatabaseSnapshotIfNeeded()
+          .catch(() => {})
+          .finally(() => {
+            origEnd(...args);
+          });
+        return res;
+      }) as ServerResponse['end'];
+    }
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -79,7 +100,7 @@ export default async function handler(
       });
     });
 
-    if (isMutating) {
+    if (isMutating && !shouldFlushBeforeEnd) {
       await flushDatabaseSnapshotIfNeeded();
     }
   } catch (err: unknown) {

@@ -64,7 +64,7 @@ export function MessageActionButton({
       disabled={disabled}
       title={label}
       aria-label={label}
-      className={`group relative w-7 h-7 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+      className={`group relative w-9 h-9 sm:w-7 sm:h-7 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
         active
           ? 'text-[#2F6BFF] bg-[#2F6BFF]/12'
           : 'text-[#686c76] hover:text-white hover:bg-[#060608]'
@@ -73,7 +73,7 @@ export function MessageActionButton({
       {children}
       <span
         role="tooltip"
-        className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#030304] border border-[#121215] px-2 py-0.5 text-[11px] text-white z-30"
+        className="hidden sm:block pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#030304] border border-[#121215] px-2 py-0.5 text-[11px] text-white z-30"
       >
         {label}
       </span>

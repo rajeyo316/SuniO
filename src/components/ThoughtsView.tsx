@@ -53,12 +53,12 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
   };
 
   return (
-    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="border-b border-[#121215] pb-6">
-        <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+    <div className="max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-7">
+      <div className="border-b border-[#121215] pb-5 sm:pb-6">
+        <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
           Notes &amp; Reflections
         </p>
-        <SplitHeading revealKey="thoughts" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+        <SplitHeading revealKey="thoughts" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
           THOUGHTS
         </SplitHeading>
       </div>
@@ -73,16 +73,16 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
           value={content}
           onChange={(e) => setContent(e.target.value)}
           required
-          className="flex-1 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+          className="flex-1 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
         />
         <input
           type="text"
           placeholder="Topic (optional)"
           value={topic}
           onChange={(e) => setTopic(e.target.value)}
-          className="sm:w-40 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+          className="sm:w-40 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
         />
-        <MagneticButton type="submit">
+        <MagneticButton type="submit" className="min-h-[42px] justify-center">
           <Plus className="w-4 h-4" />
           Save Note
         </MagneticButton>
@@ -118,19 +118,19 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                       rows={2}
                       className="w-full bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white scroll-fade scrollbar-none"
                     />
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <input
                         type="text"
                         value={editTopic}
                         onChange={(e) => setEditTopic(e.target.value)}
                         placeholder="Topic"
-                        className="w-44 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-1.5 text-[13px] text-white"
+                        className="w-full sm:w-44 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2 sm:py-1.5 text-[13px] text-white"
                       />
-                      <div className="flex gap-2">
+                      <div className="flex items-center gap-2 ml-auto">
                         <button
                           type="button"
                           onClick={() => setEditingId(null)}
-                          className="p-1.5 text-[#686c76] hover:text-white cursor-pointer"
+                          className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1.5 rounded-md text-[#686c76] hover:text-white inline-flex items-center justify-center cursor-pointer"
                           aria-label="Cancel edit"
                         >
                           <X className="w-4 h-4" />
@@ -138,7 +138,7 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                         <button
                           type="button"
                           onClick={() => void handleSaveEdit(row.id)}
-                          className="p-1.5 rounded-md bg-[#2F6BFF] text-white cursor-pointer"
+                          className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1.5 rounded-md bg-[#2F6BFF] text-white inline-flex items-center justify-center cursor-pointer"
                           aria-label="Save thought"
                         >
                           <Check className="w-4 h-4" />
@@ -147,10 +147,10 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-start justify-between gap-3 sm:gap-4">
                     <div className="min-w-0">
-                      <p className="text-[14.5px] text-white leading-relaxed">{row.content}</p>
-                      <div className="mt-1.5 text-[12.5px] text-[#686c76] flex items-center gap-2 tabular-nums">
+                      <p className="text-[14.5px] text-white leading-relaxed break-words">{row.content}</p>
+                      <div className="mt-1.5 text-[12.5px] text-[#686c76] flex flex-wrap items-center gap-2 tabular-nums">
                         <span>{row.topic}</span>
                         <span>·</span>
                         <span>{new Date(row.created_at).toLocaleDateString()}</span>
@@ -166,17 +166,17 @@ export function ThoughtsView({ items, highlightId, onUpdated }: ThoughtsViewProp
                           setEditTopic(row.topic);
                         }}
                         aria-label="Edit thought"
-                        className="p-1.5 rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                        className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.06] cursor-pointer"
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleDelete(row.id)}
                         aria-label="Delete thought"
-                        className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
+                        className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                       </button>
                     </div>
                   </div>

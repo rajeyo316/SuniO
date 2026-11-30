@@ -12,10 +12,12 @@ interface GlassIrisOrbProps {
   onClick: () => void;
   disabled?: boolean;
   agentConnected?: boolean;
+  compactSize?: 'xs' | 'sm' | 'default';
+  idleOffsetY?: number;
 }
 
 const DOCKED_SCALE = 0.44;
-const IDLE_OFFSET_Y = 24;
+const DEFAULT_IDLE_OFFSET_Y = 24;
 
 export function GlassIrisOrb({
   state,
@@ -25,6 +27,8 @@ export function GlassIrisOrb({
   onClick,
   disabled,
   agentConnected,
+  compactSize = 'default',
+  idleOffsetY = DEFAULT_IDLE_OFFSET_Y,
 }: GlassIrisOrbProps) {
   const wrapperRef = useRef<HTMLButtonElement>(null);
   const ringRef = useRef<SVGCircleElement>(null);
@@ -42,7 +46,7 @@ export function GlassIrisOrb({
     if (!wrapper || !gsap) return;
 
     const targetScale = docked ? DOCKED_SCALE : 1;
-    const targetY = docked ? dockedOffsetY : IDLE_OFFSET_Y;
+    const targetY = docked ? dockedOffsetY : idleOffsetY;
 
     if (!mountedRef.current || prefersReducedMotion()) {
       mountedRef.current = true;
@@ -69,7 +73,7 @@ export function GlassIrisOrb({
         ease: 'power3.out',
         overwrite: 'auto',
       });
-    } else if (docked) {
+    } else {
       gsap.set(wrapper, {
         xPercent: -50,
         yPercent: -50,
@@ -78,7 +82,7 @@ export function GlassIrisOrb({
         scale: targetScale,
       });
     }
-  }, [docked, dockedOffsetY]);
+  }, [docked, dockedOffsetY, idleOffsetY]);
 
   // Understanding minimal arc rotation & Completed DrawSVG tick
   useEffect(() => {
@@ -126,6 +130,13 @@ export function GlassIrisOrb({
       ? 0.35
       : 0;
 
+  const sizeClasses =
+    compactSize === 'xs'
+      ? 'w-[144px] h-[144px]'
+      : compactSize === 'sm'
+      ? 'w-[168px] h-[168px] sm:w-[196px] sm:h-[196px]'
+      : 'w-[184px] h-[184px] sm:w-[228px] sm:h-[228px]';
+
   return (
     <button
       ref={wrapperRef}
@@ -134,7 +145,7 @@ export function GlassIrisOrb({
       disabled={disabled || state === 'understanding'}
       aria-label={ariaLabel}
       style={{ position: 'absolute', left: '50%', top: '50%' }}
-      className="pointer-events-auto group flex items-center justify-center w-[192px] h-[192px] sm:w-[228px] sm:h-[228px] rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 disabled:cursor-wait select-none will-change-transform"
+      className={`pointer-events-auto group flex items-center justify-center ${sizeClasses} rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#296cff]/70 disabled:cursor-wait select-none will-change-transform`}
     >
       <div className="relative w-full h-full pointer-events-none">
         <CrystalizedBall

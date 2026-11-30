@@ -65,21 +65,21 @@ export function MoneyLentView({
   };
 
   return (
-    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
+    <div className="max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-7">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-5 sm:pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
             Personal Balances
           </p>
-          <SplitHeading revealKey="money_lent" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+          <SplitHeading revealKey="money_lent" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
             MONEY LENT
           </SplitHeading>
         </div>
 
-        <div className="flex items-end gap-6">
-          <div className="text-right">
+        <div className="flex flex-wrap items-center sm:items-end justify-between sm:justify-end gap-4 sm:gap-6">
+          <div className="text-left sm:text-right">
             <div className="text-[12px] text-[#686c76]">Pending</div>
-            <div className="text-[26px] font-medium text-white tabular-nums leading-tight">
+            <div className="text-[24px] sm:text-[26px] font-medium text-white tabular-nums leading-tight">
               {currency} {pendingTotal.toFixed(2)}
             </div>
             <div className="text-[12px] text-[#686c76] tabular-nums">
@@ -87,7 +87,7 @@ export function MoneyLentView({
             </div>
           </div>
 
-          <MagneticButton type="button" onClick={() => setShowAdd((v) => !v)}>
+          <MagneticButton type="button" onClick={() => setShowAdd((v) => !v)} className="min-h-[42px]">
             <Plus className="w-4 h-4" />
             Record Lent
           </MagneticButton>
@@ -97,7 +97,7 @@ export function MoneyLentView({
       {showAdd && (
         <form
           onSubmit={(e) => void handleAdd(e)}
-          className="bg-[#030304] border border-[#121215] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-4 gap-3"
+          className="bg-[#030304] border border-[#121215] rounded-xl p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"
         >
           <input
             type="text"
@@ -105,7 +105,7 @@ export function MoneyLentView({
             value={person}
             onChange={(e) => setPerson(e.target.value)}
             required
-            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
           />
           <input
             type="number"
@@ -115,18 +115,18 @@ export function MoneyLentView({
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
             required
-            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] tabular-nums focus:outline-none focus:border-[#2F6BFF]"
+            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] tabular-nums focus:outline-none focus:border-[#2F6BFF]"
           />
-          <div className="flex gap-2">
+          <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="date"
               value={date}
               onChange={(e) => setDate(e.target.value)}
-              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2.5 sm:py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
             />
             <button
               type="submit"
-              className="px-4 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] cursor-pointer shrink-0"
+              className="min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] cursor-pointer shrink-0"
             >
               Save
             </button>
@@ -152,14 +152,14 @@ export function MoneyLentView({
                 ref={(el) => {
                   rowRefs.current[row.id] = el;
                 }}
-                className={`px-4 py-3.5 flex items-center justify-between gap-4 transition-colors ${
+                className={`px-3.5 sm:px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 transition-colors ${
                   isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#050506]'
                 }`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span
-                      className={`text-[14.5px] font-medium ${
+                      className={`text-[14.5px] font-medium break-words ${
                         isRepaid ? 'line-through text-[#686c76]' : 'text-white'
                       }`}
                     >
@@ -175,37 +175,39 @@ export function MoneyLentView({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3 shrink-0">
+                <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2.5 sm:gap-3 shrink-0">
                   <span className="text-[15px] font-medium text-white tabular-nums">
                     {formatCurrencyLabel(row.currency)} {Number(row.amount).toFixed(2)}
                   </span>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleRepaid(row)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#121215] text-[12.5px] text-white hover:border-[#2F6BFF] transition-colors cursor-pointer"
-                  >
-                    {isRepaid ? (
-                      <>
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        Reopen
-                      </>
-                    ) : (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        Mark Paid
-                      </>
-                    )}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleRepaid(row)}
+                      className="min-h-[38px] sm:min-h-0 inline-flex items-center gap-1.5 px-3 sm:px-2.5 py-1.5 rounded-lg border border-[#121215] text-[12.5px] text-white hover:border-[#2F6BFF] transition-colors cursor-pointer"
+                    >
+                      {isRepaid ? (
+                        <>
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Reopen
+                        </>
+                      ) : (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          Mark Paid
+                        </>
+                      )}
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(row.id)}
-                    aria-label={`Delete entry for ${row.person}`}
-                    className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(row.id)}
+                      aria-label={`Delete entry for ${row.person}`}
+                      className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             );

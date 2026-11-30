@@ -52,7 +52,7 @@ import {
   inferAttachmentMimeType,
   SUPPORTED_UPLOAD_MIME_TYPES,
 } from '../lib/fileUploadValidation';
-import { playBubblePopSoundOnce } from '../lib/soundEffects';
+import { playBubblePopSoundOnce, unlockAudioContext } from '../lib/soundEffects';
 import { formatCurrencyLabel, formatCurrencySymbol } from '../lib/utils';
 import { LiveTranscribeFallbackClient } from '../lib/liveAudioClient';
 import {
@@ -2289,6 +2289,7 @@ function HomeAssistantStage({
             'audio/webm;codecs=opus',
             'audio/webm',
             'audio/ogg;codecs=opus',
+            'audio/mp4;codecs=mp4a.40.2',
             'audio/mp4',
           ];
           const chosenMime =
@@ -2490,6 +2491,7 @@ function HomeAssistantStage({
     if (isOrbStartingRef.current) {
       return;
     }
+    unlockAudioContext();
     isOrbStartingRef.current = true;
 
     // Ensure Tap to Speak hardware/context is completely torn down first
@@ -2604,6 +2606,7 @@ function HomeAssistantStage({
       return;
     }
 
+    unlockAudioContext();
     const popGen = ++dictatePopGenRef.current;
     dictatePendingPopRef.current = true;
     dictateCancelledDuringPopRef.current = false;
@@ -3349,17 +3352,17 @@ function HomeAssistantStage({
     const selectedCount = drafts.filter((d) => d.selected).length;
 
     return (
-      <div className="mt-3 rounded-xl bg-[#050507] border border-white/[0.1] p-3.5 space-y-3">
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.07]">
+      <div className="mt-3 rounded-xl bg-[#050507] border border-white/[0.1] p-3 sm:p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.07]">
           <div className="flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#2F6BFF]" />
+            <span className="w-1.5 h-1.5 rounded-full bg-[#2F6BFF] shrink-0" />
             <span className="text-[13px] font-medium text-white">
               I understood the following:
             </span>
           </div>
           {flaggedCount > 0 && (
             <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-md">
-              <CircleAlertIcon className="w-3 h-3" />
+              <CircleAlertIcon className="w-3 h-3 shrink-0" />
               {flaggedCount} {flaggedCount === 1 ? 'item needs' : 'items need'} details
             </span>
           )}
@@ -3461,7 +3464,7 @@ function HomeAssistantStage({
                             : 'bg-white/[0.02] border-white/[0.06]'
                         }`}
                       >
-                        <label className="flex items-start gap-2.5 cursor-pointer min-w-0 flex-1">
+                        <label className="flex items-start gap-2.5 cursor-pointer min-w-0 flex-1 py-0.5">
                           <input
                             type="checkbox"
                             checked={draft.selected}
@@ -3470,7 +3473,7 @@ function HomeAssistantStage({
                                 selected: e.target.checked,
                               })
                             }
-                            className="mt-1 rounded border-[#252730] bg-[#000000] accent-[#2F6BFF] shrink-0"
+                            className="mt-0.5 w-4 h-4 rounded border-[#252730] bg-[#000000] accent-[#2F6BFF] shrink-0"
                           />
                           <div className="min-w-0 flex-1">
                             <div className="text-[13.5px] text-white leading-snug">
@@ -3520,7 +3523,7 @@ function HomeAssistantStage({
                                   reason: undefined,
                                 })
                               }
-                              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.14] text-white transition-colors cursor-pointer"
+                              className="px-3 py-1.5 rounded-md text-[12px] font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.14] text-white transition-colors cursor-pointer"
                             >
                               {sym}
                               {formatNum(draft.candidateAmount!)} Total
@@ -3537,7 +3540,7 @@ function HomeAssistantStage({
                                   reason: undefined,
                                 })
                               }
-                              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-[#2F6BFF]/20 hover:bg-[#2F6BFF]/35 border border-[#2F6BFF]/40 text-white transition-colors cursor-pointer"
+                              className="px-3 py-1.5 rounded-md text-[12px] font-medium bg-[#2F6BFF]/20 hover:bg-[#2F6BFF]/35 border border-[#2F6BFF]/40 text-white transition-colors cursor-pointer"
                             >
                               {sym}
                               {formatNum(draft.candidateAmount!)} Each ({sym}
@@ -3581,10 +3584,10 @@ function HomeAssistantStage({
                     <button
                       type="button"
                       onClick={() => removeReviewDraft(messageId, items, draft.id)}
-                      className="inline-flex items-center gap-1 text-[11px] text-[#686c76] hover:text-red-300 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] text-[#686c76] hover:text-red-300 cursor-pointer"
                       aria-label={`Remove ${draft.label || 'item'}`}
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-3.5 h-3.5" />
                       Remove
                     </button>
                   </div>
@@ -3758,7 +3761,7 @@ function HomeAssistantStage({
                     return next;
                   });
                 }}
-                className="px-3 py-1.5 rounded-lg border border-white/[0.1] text-[12.5px] text-[#9ea3b0] hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-[40px] sm:min-h-0 flex-1 sm:flex-initial px-3 py-1.5 rounded-lg border border-white/[0.1] text-[12.5px] text-[#9ea3b0] hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -3766,7 +3769,7 @@ function HomeAssistantStage({
                 type="button"
                 disabled={isBusy}
                 onClick={() => void handleSavePendingEdits(messageId, items)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2F6BFF] text-white text-[12.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-[40px] sm:min-h-0 flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2F6BFF] text-white text-[12.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Check className="w-3.5 h-3.5" />
                 {isSavingEdits ? 'Updating Preview…' : 'Update Preview'}
@@ -3778,7 +3781,7 @@ function HomeAssistantStage({
                 type="button"
                 disabled={isBusy}
                 onClick={() => void handleDiscardReviewItems(messageId)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.1] text-[12.5px] text-[#9ea3b0] hover:text-red-300 hover:border-red-500/35 hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-[40px] sm:min-h-0 flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.1] text-[12.5px] text-[#9ea3b0] hover:text-red-300 hover:border-red-500/35 hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
               >
                 <X className="w-3.5 h-3.5" />
                 {isDiscarding ? 'Discarding…' : 'Discard'}
@@ -3787,7 +3790,7 @@ function HomeAssistantStage({
                 type="button"
                 disabled={isBusy}
                 onClick={() => setEditingReviewMsgId(messageId)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.12] bg-white/[0.03] text-[12.5px] text-white hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-[40px] sm:min-h-0 flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/[0.12] bg-white/[0.03] text-[12.5px] text-white hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Pencil className="w-3.5 h-3.5" />
                 Edit
@@ -3798,7 +3801,7 @@ function HomeAssistantStage({
                 size="sm"
                 disabled={isBusy || selectedCount === 0}
                 onClick={() => void handleConfirmReviewItems(messageId, convId, items)}
-                className="h-8 gap-1.5 rounded-lg border-white/20 bg-white/[0.06] text-white hover:bg-white/[0.14] hover:border-white/30 px-3.5 text-[12.5px] font-medium"
+                className="min-h-[40px] sm:min-h-0 sm:h-8 w-full sm:w-auto justify-center gap-1.5 rounded-lg border-white/20 bg-white/[0.06] text-white hover:bg-white/[0.14] hover:border-white/30 px-3.5 text-[12.5px] font-medium"
               >
                 <Check className="w-3.5 h-3.5" />
                 {isConfirming ? 'Saving…' : 'Confirm & Save'}
@@ -3842,7 +3845,7 @@ function HomeAssistantStage({
               type="button"
               onClick={() => (isEditing ? setEditingActionId(null) : startEditingAction(action))}
               aria-label={`Edit ${action.summary}`}
-              className="w-7 h-7 rounded-md flex items-center justify-center text-[#52555e] hover:text-white hover:bg-white/[0.06] cursor-pointer shrink-0"
+              className="w-9 h-9 sm:w-7 sm:h-7 rounded-md flex items-center justify-center text-[#52555e] hover:text-white hover:bg-white/[0.06] cursor-pointer shrink-0"
             >
               {isEditing ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
             </button>
@@ -3900,7 +3903,11 @@ function HomeAssistantStage({
     isAgentActive || (agentPanelOpen && (agentMessages.length > 0 || Boolean(agentError)));
   const isOrbDocked =
     orbState !== 'idle' || hasConversationHistory || isEditingTranscript || hasAgentView;
-  const dockedOffsetY = Math.max(60, Math.round(stageHeight / 2 - DOCKED_BOTTOM_CLEARANCE));
+  const orbCompactSize: 'xs' | 'sm' | 'default' =
+    stageHeight < 370 ? 'xs' : stageHeight < 460 ? 'sm' : 'default';
+  const idleOrbOffsetY = stageHeight < 370 ? 10 : stageHeight < 460 ? 16 : 24;
+  const activeDockedClearance = stageHeight < 420 ? 48 : DOCKED_BOTTOM_CLEARANCE;
+  const dockedOffsetY = Math.max(54, Math.round(stageHeight / 2 - activeDockedClearance));
 
   const effectiveOrbState: OrbState = isAgentConnecting
     ? 'understanding'
@@ -3911,17 +3918,17 @@ function HomeAssistantStage({
 
   return (
     <div
-      className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-4 sm:px-8 py-4 sm:py-6 overflow-hidden bg-transparent"
+      className="relative flex flex-col h-full w-full max-w-[980px] mx-auto px-3 sm:px-8 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:py-6 overflow-hidden bg-transparent"
     >
       {/* Top atmospheric blue-violet subtle light */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[560px] h-[220px] bg-[radial-gradient(ellipse_at_top,rgba(47,107,255,0.14),rgba(90,76,245,0.05)_45%,transparent_75%)]"
+        className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[min(560px,100%)] h-[220px] bg-[radial-gradient(ellipse_at_top,rgba(47,107,255,0.14),rgba(90,76,245,0.05)_45%,transparent_75%)]"
       />
 
       {/* Minimal Conversation Header */}
-      <div className="relative z-20 shrink-0 mb-2">
-        <p className="text-[18px] text-[#d6d8df] leading-snug">
+      <div className="relative z-20 shrink-0 mb-1 sm:mb-2">
+        <p className="text-[15.5px] sm:text-[18px] text-[#d6d8df] leading-snug">
           <GreetingText name={profile?.name} language={language} />
         </p>
       </div>
@@ -3935,28 +3942,28 @@ function HomeAssistantStage({
             style={
               isOrbDocked
                 ? {
-                    maskImage: `radial-gradient(circle 86px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
-                    WebkitMaskImage: `radial-gradient(circle 86px at 50% calc(100% - ${DOCKED_BOTTOM_CLEARANCE}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
+                    maskImage: `radial-gradient(circle 82px at 50% calc(100% - ${activeDockedClearance}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
+                    WebkitMaskImage: `radial-gradient(circle 82px at 50% calc(100% - ${activeDockedClearance}px), rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.22) 48%, rgba(0,0,0,0.72) 78%, rgba(0,0,0,1) 100%)`,
                   }
                 : undefined
             }
           >
-            <div className="h-full w-full scroll-fade scrollbar-none overflow-y-auto px-1 sm:px-2">
+            <div className="h-full w-full scroll-fade scrollbar-none overflow-y-auto px-0.5 sm:px-2">
               <div
-                className={`min-h-full max-w-[740px] mx-auto flex flex-col justify-between py-3 ${
-                  isOrbDocked ? 'pb-[124px]' : ''
+                className={`min-h-full max-w-[740px] mx-auto flex flex-col justify-between py-2 sm:py-3 ${
+                  isOrbDocked ? 'pb-[108px] sm:pb-[124px]' : ''
                 }`}
               >
                 {/* Idle Sunio Headline when no conversation active */}
                 {!isOrbDocked && (
-                  <div className="text-center pt-1 sm:pt-3">
+                  <div className="text-center pt-0.5 sm:pt-3">
                     <SplitHeading
                       revealKey="home-headline"
-                      className="text-[32px] sm:text-[46px] lg:text-[52px] leading-[1.02] text-white tracking-[-0.03em]"
+                      className="text-[28px] sm:text-[46px] lg:text-[52px] leading-[1.02] text-white tracking-[-0.03em]"
                     >
                       I'M ALL EARS.
                     </SplitHeading>
-                    <p className="mt-2.5 text-[13.5px] sm:text-[14.5px] text-[#5c606b]">
+                    <p className="mt-1.5 sm:mt-2.5 text-[13px] sm:text-[14.5px] text-[#5c606b]">
                       Say it. Sunio Reminds You When It Matters
                     </p>
                   </div>
@@ -4015,12 +4022,12 @@ function HomeAssistantStage({
                             className="w-full bg-[#000000] border border-[#121215] rounded-xl px-4 py-3 text-[16px] text-white focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none disabled:opacity-60"
                           />
                         )}
-                        <div className="flex items-center justify-center gap-3">
+                        <div className="flex flex-wrap items-center justify-center gap-3">
                           <button
                             type="button"
                             disabled={isSubmittingDictate}
                             onClick={() => void stopListening('cancel')}
-                            className="px-4 py-2 text-[13px] text-[#686c76] hover:text-white cursor-pointer disabled:opacity-40"
+                            className="min-h-[42px] px-4 py-2 text-[13.5px] text-[#686c76] hover:text-white cursor-pointer disabled:opacity-40"
                           >
                             Discard
                           </button>
@@ -4028,14 +4035,15 @@ function HomeAssistantStage({
                             type="submit"
                             disabled={isTranscribingEdit || isSubmittingDictate || !liveTranscript.trim()}
                             showArrow
+                            className="min-h-[42px]"
                           >
                             {isSubmittingDictate ? 'Saving…' : 'Confirm & Run'}
                           </MagneticButton>
                         </div>
                       </form>
                     ) : (
-                      <div className="bg-[#030304]/90 backdrop-blur-md border border-[#121215] rounded-2xl px-5 py-4 text-center space-y-3">
-                        <div className="text-[19px] sm:text-[23px] leading-[1.45] text-white font-normal">
+                      <div className="bg-[#030304]/90 backdrop-blur-md border border-[#121215] rounded-2xl px-4 sm:px-5 py-4 text-center space-y-3">
+                        <div className="text-[18px] sm:text-[23px] leading-[1.45] text-white font-normal break-words">
                           {liveTranscript ? (
                             <TextReveal
                               as="div"
@@ -4159,7 +4167,7 @@ function HomeAssistantStage({
                         }`}
                       >
                         <div
-                          className={`max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md border ${
+                          className={`max-w-[94%] sm:max-w-[90%] break-words rounded-2xl px-3.5 sm:px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md border ${
                             item.role === 'user'
                               ? 'bg-[#030304] text-white border-[#121215]'
                               : 'bg-[#030304]/90 text-white border-white/[0.12]'
@@ -4241,7 +4249,7 @@ function HomeAssistantStage({
                       if (msg.role === 'user') {
                         return (
                           <Message key={msg.id} from="user">
-                            <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#030304] text-white border border-[#121215]">
+                            <div className="max-w-[94%] sm:max-w-[90%] break-words rounded-2xl px-3.5 sm:px-4 py-3 text-[14.5px] leading-relaxed backdrop-blur-md bg-[#030304] text-white border border-[#121215]">
                               <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                                 <span>You</span>
                                 <span>·</span>
@@ -4456,7 +4464,7 @@ function HomeAssistantStage({
                     {/* Immediate Optimistic Uploading User Message (before server returns 202) */}
                     {uploadProgress !== null && uploadingFileNames.length > 0 && !pendingUserTurn && (
                       <div className="flex flex-col items-end">
-                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#030304] backdrop-blur-md text-white border border-[#121215]">
+                        <div className="max-w-[94%] sm:max-w-[90%] break-words rounded-2xl px-3.5 sm:px-4 py-3 text-[14.5px] leading-relaxed bg-[#030304] backdrop-blur-md text-white border border-[#121215]">
                           <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                             <span>You</span>
                             <span>·</span>
@@ -4472,7 +4480,7 @@ function HomeAssistantStage({
                     {/* Immediate Optimistic User Message */}
                     {pendingUserTurn && (
                       <div className="flex flex-col items-end">
-                        <div className="max-w-[90%] rounded-2xl px-4 py-3 text-[14.5px] leading-relaxed bg-[#030304] backdrop-blur-md text-white border border-[#121215]">
+                        <div className="max-w-[94%] sm:max-w-[90%] break-words rounded-2xl px-3.5 sm:px-4 py-3 text-[14.5px] leading-relaxed bg-[#030304] backdrop-blur-md text-white border border-[#121215]">
                           <div className="flex items-center gap-2 mb-1 text-[11px] uppercase tracking-[0.08em] text-[#686c76]">
                             <span>You</span>
                             <span>·</span>
@@ -4595,11 +4603,21 @@ function HomeAssistantStage({
               onClick={handleOrbClick}
               disabled={isAgentConnecting}
               agentConnected={isAgentConnected}
+              compactSize={orbCompactSize}
+              idleOffsetY={idleOrbOffsetY}
             />
           </div>
 
           {!isOrbDocked && (
-            <p className="pointer-events-none absolute left-1/2 -translate-x-1/2 top-[calc(50%+128px)] sm:top-[calc(50%+148px)] text-[13px] text-[#686c76] tracking-[0.01em] whitespace-nowrap select-none">
+            <p
+              className={`pointer-events-none absolute left-1/2 -translate-x-1/2 ${
+                orbCompactSize === 'xs'
+                  ? 'top-[calc(50%+88px)]'
+                  : orbCompactSize === 'sm'
+                  ? 'top-[calc(50%+108px)]'
+                  : 'top-[calc(50%+124px)] sm:top-[calc(50%+148px)]'
+              } text-[12.5px] sm:text-[13px] text-[#686c76] tracking-[0.01em] whitespace-nowrap select-none`}
+            >
               Speak with Agent
             </p>
           )}
@@ -4608,15 +4626,15 @@ function HomeAssistantStage({
 
       {/* Inline Error Message (Command Mode or ElevenLabs Agent) */}
       {(agentError || errorMessage) && (
-        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#030304] border border-red-500/40 px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
-          <span>{agentError || errorMessage}</span>
+        <div className="relative z-20 shrink-0 mt-2 max-w-[720px] mx-auto w-full rounded-xl bg-[#030304] border border-red-500/40 px-3.5 sm:px-4 py-2.5 text-[13px] text-red-300 flex items-center justify-between gap-3">
+          <span className="min-w-0 break-words">{agentError || errorMessage}</span>
           <button
             type="button"
             onClick={() => {
               setAgentError(null);
               setErrorMessage(null);
             }}
-            className="text-[#686c76] hover:text-white cursor-pointer"
+            className="w-8 h-8 -mr-1 rounded-md inline-flex items-center justify-center text-[#686c76] hover:text-white cursor-pointer shrink-0"
             aria-label="Dismiss error"
           >
             <X className="w-4 h-4" />
@@ -4626,19 +4644,19 @@ function HomeAssistantStage({
 
       {/* Docked Controls While ElevenLabs Agent Session is Active */}
       {isAgentActive && orbState !== 'listening' && (
-        <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
+        <div className="relative z-20 shrink-0 pt-2.5 sm:pt-3 flex flex-col items-center gap-2.5">
           <div className="w-44 h-[2px] bg-[#121215] rounded-full overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
               style={{ width: `${Math.max(8, Math.round(agentAudioLevel * 100))}%` }}
             />
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">
             {isAgentConnected && (
               <button
                 type="button"
                 onClick={() => setUserAgentMicMuted((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.16] bg-white/[0.06] backdrop-blur-xl px-4 py-2 text-[13px] text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
+                className="min-h-[42px] inline-flex items-center gap-1.5 rounded-full border border-white/[0.16] bg-white/[0.06] backdrop-blur-xl px-4 py-2 text-[13px] text-white hover:bg-white/[0.12] transition-colors cursor-pointer"
               >
                 {userAgentMicMuted ? (
                   <>
@@ -4656,7 +4674,7 @@ function HomeAssistantStage({
             <button
               type="button"
               onClick={handleStopAgentSession}
-              className="inline-flex items-center gap-1.5 rounded-full border border-red-500/40 bg-red-500/15 backdrop-blur-xl px-4 py-2 text-[13px] text-red-200 hover:bg-red-500/25 transition-colors cursor-pointer"
+              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-full border border-red-500/40 bg-red-500/15 backdrop-blur-xl px-4 py-2 text-[13px] text-red-200 hover:bg-red-500/25 transition-colors cursor-pointer"
             >
               <PhoneOff className="w-3.5 h-3.5" />
               {isAgentConnecting ? 'Cancel' : 'End Conversation'}
@@ -4667,19 +4685,19 @@ function HomeAssistantStage({
 
       {/* Voice Controls Docked Above Composer While Listening in Voice Command Mode */}
       {orbState === 'listening' && !isEditingTranscript && (
-        <div className="relative z-20 shrink-0 pt-3 flex flex-col items-center gap-2.5">
+        <div className="relative z-20 shrink-0 pt-2.5 sm:pt-3 flex flex-col items-center gap-2.5">
           <div className="w-44 h-[2px] bg-[#121215] rounded-full overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#2F6BFF] to-[#5A4CF5] transition-[width] duration-75"
               style={{ width: `${Math.max(6, Math.round(audioLevel * 100))}%` }}
             />
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center justify-center gap-3">
             <button
               type="button"
               disabled={isSubmittingDictate}
               onClick={() => void stopListening('edit')}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#121215] bg-[#030304] px-4 py-2 text-[13px] text-white hover:bg-[#060608] transition-colors cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-full border border-[#121215] bg-[#030304] px-4 py-2 text-[13px] text-white hover:bg-[#060608] transition-colors cursor-pointer disabled:opacity-50"
             >
               <Pencil className="w-3.5 h-3.5" />
               Stop &amp; Edit
@@ -4732,7 +4750,7 @@ function HomeAssistantStage({
           <input
             ref={composerFileInputRef}
             type="file"
-            accept="application/pdf,.pdf,image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            accept="application/pdf,.pdf,image/*,image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
             multiple
             className="sr-only"
             tabIndex={-1}
@@ -4853,9 +4871,9 @@ function HomeAssistantStage({
                             }}
                             aria-label={`Replace ${card.name}`}
                             title="Replace file"
-                            className="w-6 h-6 rounded-md flex items-center justify-center text-[#9ea3b0] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                            className="w-8 h-8 sm:w-6 sm:h-6 rounded-md flex items-center justify-center text-[#9ea3b0] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
                           >
-                            <RefreshCcwIcon className="w-3 h-3" />
+                            <RefreshCcwIcon className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                           </button>
                           <button
                             type="button"
@@ -4866,9 +4884,9 @@ function HomeAssistantStage({
                             }}
                             aria-label={`Remove ${card.name}`}
                             title={isUploadingCard ? 'Cancel upload' : 'Remove'}
-                            className="w-6 h-6 rounded-md flex items-center justify-center text-[#9ea3b0] hover:text-red-300 hover:bg-red-500/15 transition-colors cursor-pointer"
+                            className="w-8 h-8 sm:w-6 sm:h-6 rounded-md flex items-center justify-center text-[#9ea3b0] hover:text-red-300 hover:bg-red-500/15 transition-colors cursor-pointer"
                           >
-                            <X className="w-3.5 h-3.5" />
+                            <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                           </button>
                         </div>
                       </div>
@@ -4925,7 +4943,7 @@ function HomeAssistantStage({
                   accentColor="#ffffff"
                   iconColor="#ffffff"
                   background="#000000"
-                  size={28}
+                  size={30}
                   shape="pill"
                   reach={8}
                   showTime
@@ -4987,7 +5005,7 @@ function HomeAssistantStage({
               value={editUserMsgDraft}
               onChange={(e) => setEditUserMsgDraft(e.target.value)}
               rows={4}
-              className="w-full rounded-xl bg-[#000000] border border-[#121215] px-3.5 py-2.5 text-[14.5px] text-white placeholder:text-[#686c76]/70 focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
+              className="w-full rounded-xl bg-[#000000] border border-[#121215] px-3.5 py-2.5 text-[16px] sm:text-[14.5px] text-white placeholder:text-[#686c76]/70 focus:outline-none focus:border-[#2F6BFF] resize-none scroll-fade scrollbar-none"
               placeholder="Edit your request..."
             />
             <DialogFooter>

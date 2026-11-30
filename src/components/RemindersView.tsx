@@ -136,19 +136,19 @@ export function RemindersView({
   };
 
   return (
-    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
+    <div className="max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-7">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-5 sm:pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
             Schedule &amp; Alerts
           </p>
-          <SplitHeading revealKey="reminders" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+          <SplitHeading revealKey="reminders" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
             REMINDERS
           </SplitHeading>
         </div>
 
-        <MagneticButton type="button" onClick={() => setShowAdd((v) => !v)}>
+        <MagneticButton type="button" onClick={() => setShowAdd((v) => !v)} className="self-start sm:self-auto min-h-[42px]">
           <Plus className="w-4 h-4" />
           New Reminder
         </MagneticButton>
@@ -183,7 +183,7 @@ export function RemindersView({
       {showAdd && (
         <form
           onSubmit={(e) => void handleAdd(e)}
-          className="bg-[#030304] border border-[#121215] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3"
+          className="bg-[#030304] border border-[#121215] rounded-xl p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-3 gap-3"
         >
           <input
             type="text"
@@ -191,20 +191,20 @@ export function RemindersView({
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             required
-            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
           />
-          <div className="flex gap-2">
+          <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="datetime-local"
               value={dueAt}
               onChange={(e) => setDueAt(e.target.value)}
               required
-              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2.5 sm:py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
             />
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] cursor-pointer shrink-0 disabled:opacity-60"
+              className="min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] cursor-pointer shrink-0 disabled:opacity-60"
             >
               {submitting ? 'Saving...' : 'Save'}
             </button>
@@ -225,7 +225,7 @@ export function RemindersView({
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-3.5 py-1.5 rounded-lg text-[13.5px] transition-colors cursor-pointer ${
+            className={`px-3.5 py-2 sm:py-1.5 rounded-lg text-[13.5px] whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               tab === t.id
                 ? 'bg-[#050506] text-white border border-[#121215]'
                 : 'text-[#686c76] hover:text-white border border-transparent'
@@ -297,18 +297,18 @@ export function RemindersView({
                 ref={(el) => {
                   rowRefs.current[r.id] = el;
                 }}
-                className={`px-4 py-3.5 flex items-center justify-between gap-4 transition-colors ${
+                className={`px-3.5 sm:px-4 py-3.5 flex items-start sm:items-center justify-between gap-3 sm:gap-4 transition-colors ${
                   isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#050506]'
                 }`}
               >
-                <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
                   <button
                     type="button"
                     onClick={() => void handleToggle(r)}
                     aria-label={`Mark ${r.title} as ${
                       r.status === 'completed' ? 'upcoming' : 'completed'
                     }`}
-                    className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                    className={`mt-0.5 sm:mt-0 w-6 h-6 sm:w-5 sm:h-5 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
                       r.status === 'completed'
                         ? 'bg-[#2F6BFF] border-[#2F6BFF] text-white'
                         : 'border-white/25 hover:border-[#2F6BFF]'
@@ -319,7 +319,7 @@ export function RemindersView({
 
                   <div className="min-w-0">
                     <div
-                      className={`text-[14.5px] font-medium truncate ${
+                      className={`text-[14.5px] font-medium break-words ${
                         r.status === 'completed' ? 'line-through text-[#686c76]' : 'text-white'
                       }`}
                     >
@@ -370,9 +370,9 @@ export function RemindersView({
                   type="button"
                   onClick={() => void handleDelete(r.id)}
                   aria-label={`Delete ${r.title}`}
-                  className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer shrink-0"
+                  className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer shrink-0"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
               </div>
             );

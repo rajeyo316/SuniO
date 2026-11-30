@@ -238,29 +238,29 @@ export function ExpensesView({
   };
 
   return (
-    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-8">
+    <div className="max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-8">
       {/* Header & Summary */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-5 sm:pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
             Spending Ledger
           </p>
-          <SplitHeading revealKey="expenses" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+          <SplitHeading revealKey="expenses" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
             EXPENSES
           </SplitHeading>
         </div>
 
-        <div className="flex items-end gap-6">
-          <div className="text-right">
+        <div className="flex flex-wrap items-center sm:items-end justify-between sm:justify-end gap-4 sm:gap-6">
+          <div className="text-left sm:text-right">
             <div className="text-[12px] text-[#686c76]">
               {selectedCategory === 'All' ? 'Total Spent' : selectedCategory}
             </div>
-            <div className="text-[28px] font-medium text-white tabular-nums leading-tight">
+            <div className="text-[24px] sm:text-[28px] font-medium text-white tabular-nums leading-tight">
               {displayCurrency} {(selectedCategory === 'All' ? total : filteredTotal).toFixed(2)}
             </div>
           </div>
 
-          <MagneticButton type="button" onClick={() => setShowAdd((v) => !v)}>
+          <MagneticButton type="button" onClick={() => setShowAdd((v) => !v)} className="min-h-[42px]">
             <Plus className="w-4 h-4" />
             Add Expense
           </MagneticButton>
@@ -271,7 +271,7 @@ export function ExpensesView({
       {showAdd && (
         <form
           onSubmit={(e) => void handleAdd(e)}
-          className="bg-[#030304] border border-[#121215] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-5 gap-3"
+          className="bg-[#030304] border border-[#121215] rounded-xl p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3"
         >
           <input
             type="text"
@@ -279,7 +279,7 @@ export function ExpensesView({
             value={newItem}
             onChange={(e) => setNewItem(e.target.value)}
             required
-            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+            className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
           />
           <input
             type="number"
@@ -289,12 +289,12 @@ export function ExpensesView({
             value={newAmount}
             onChange={(e) => setNewAmount(e.target.value)}
             required
-            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] tabular-nums focus:outline-none focus:border-[#2F6BFF]"
+            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] tabular-nums focus:outline-none focus:border-[#2F6BFF]"
           />
           <select
             value={newCategory}
             onChange={(e) => setNewCategory(e.target.value)}
-            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
+            className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF]"
           >
             {CATEGORIES.filter((c) => c !== 'All').map((c) => (
               <option key={c} value={c} className="bg-[#030304]">
@@ -302,17 +302,17 @@ export function ExpensesView({
               </option>
             ))}
           </select>
-          <div className="flex gap-2">
+          <div className="flex flex-col sm:flex-row lg:col-span-1 sm:col-span-2 gap-2">
             <input
               type="date"
               value={newDate}
               onChange={(e) => setNewDate(e.target.value)}
-              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
+              className="flex-1 min-w-0 bg-[#000000] border border-[#121215] rounded-lg px-2.5 py-2.5 sm:py-2 text-[13px] text-white focus:outline-none focus:border-[#2F6BFF]"
             />
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer shrink-0"
+              className="min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer shrink-0"
             >
               Save
             </button>
@@ -396,14 +396,14 @@ export function ExpensesView({
                 }`}
               >
                 {isEditing ? (
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-center">
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-2.5 items-center">
                       <input
                         type="text"
                         value={editForm.item}
                         onChange={(e) => setEditForm((f) => ({ ...f, item: e.target.value }))}
                         placeholder="Item"
-                        className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white"
+                        className="sm:col-span-2 bg-[#000000] border border-[#121215] rounded-md px-2.5 py-2 sm:py-1.5 text-[13.5px] text-white"
                       />
                       <input
                         type="number"
@@ -421,14 +421,14 @@ export function ExpensesView({
                           setEditForm((f) => ({ ...f, quantity: qStr, amount: nextAmt }));
                         }}
                         placeholder="Qty"
-                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-2 sm:py-1.5 text-[13.5px] text-white tabular-nums"
                       />
                       <input
                         type="text"
                         value={editForm.unit}
                         onChange={(e) => setEditForm((f) => ({ ...f, unit: e.target.value }))}
                         placeholder="Unit"
-                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white"
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-2 sm:py-1.5 text-[13.5px] text-white"
                       />
                       <input
                         type="number"
@@ -446,7 +446,7 @@ export function ExpensesView({
                           setEditForm((f) => ({ ...f, unitPrice: upStr, amount: nextAmt }));
                         }}
                         placeholder={`Unit (${inputCurrencyLabel})`}
-                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-2 sm:py-1.5 text-[13.5px] text-white tabular-nums"
                       />
                       <input
                         type="number"
@@ -456,14 +456,14 @@ export function ExpensesView({
                           setEditForm((f) => ({ ...f, amount: e.target.value, unitPrice: '' }))
                         }
                         placeholder={`Total (${inputCurrencyLabel})`}
-                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13.5px] text-white tabular-nums"
+                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-2 sm:py-1.5 text-[13.5px] text-white tabular-nums"
                       />
                     </div>
-                    <div className="flex items-center justify-end gap-2">
+                    <div className="flex flex-wrap items-center justify-end gap-2">
                       <select
                         value={editForm.category}
                         onChange={(e) => setEditForm((f) => ({ ...f, category: e.target.value }))}
-                        className="bg-[#000000] border border-[#121215] rounded-md px-2.5 py-1.5 text-[13px] text-white"
+                        className="flex-1 sm:flex-initial min-w-[130px] bg-[#000000] border border-[#121215] rounded-md px-2.5 py-2 sm:py-1.5 text-[13px] text-white"
                       >
                         {CATEGORIES.filter((c) => c !== 'All').map((c) => (
                           <option key={c} value={c} className="bg-[#030304]">
@@ -475,38 +475,40 @@ export function ExpensesView({
                         type="date"
                         value={editForm.date}
                         onChange={(e) => setEditForm((f) => ({ ...f, date: e.target.value }))}
-                        className="w-32 bg-[#000000] border border-[#121215] rounded-md px-2 py-1.5 text-[12px] text-white"
+                        className="flex-1 sm:flex-initial sm:w-36 bg-[#000000] border border-[#121215] rounded-md px-2 py-2 sm:py-1.5 text-[12px] text-white"
                       />
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveEdit(row.id)}
-                        className="p-1.5 rounded-md bg-[#2F6BFF] text-white cursor-pointer"
-                        aria-label="Save expense"
-                      >
-                        <Check className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingId(null)}
-                        className="p-1.5 rounded-md text-[#686c76] hover:text-white cursor-pointer"
-                        aria-label="Cancel edit"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveEdit(row.id)}
+                          className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1.5 rounded-md bg-[#2F6BFF] text-white inline-flex items-center justify-center cursor-pointer"
+                          aria-label="Save expense"
+                        >
+                          <Check className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1.5 rounded-md text-[#686c76] hover:text-white inline-flex items-center justify-center cursor-pointer"
+                          aria-label="Cancel edit"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
                     <div className="min-w-0">
-                      <div className="flex items-baseline gap-2 min-w-0">
-                        <span className="text-[14.5px] font-medium text-white truncate">{row.item}</span>
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                        <span className="text-[14.5px] font-medium text-white break-words">{row.item}</span>
                         {formatExpenseBreakdown(row) && (
                           <span className="text-[12px] text-[#87CEFA]/90 tabular-nums shrink-0">
                             {formatExpenseBreakdown(row)}
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 text-[12.5px] text-[#686c76] flex items-center gap-2">
+                      <div className="mt-0.5 text-[12.5px] text-[#686c76] flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span>{row.category}</span>
                         <span>·</span>
                         <span className="tabular-nums">
@@ -516,7 +518,7 @@ export function ExpensesView({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-4 shrink-0">
+                    <div className="flex items-center justify-between sm:justify-end gap-3 sm:gap-4 shrink-0">
                       <span className="text-[15px] font-medium text-white tabular-nums">
                         {formatCurrencyLabel(row.currency)} {Number(row.amount).toFixed(2)}
                       </span>
@@ -525,17 +527,17 @@ export function ExpensesView({
                           type="button"
                           onClick={() => startEdit(row)}
                           aria-label={`Edit ${row.item}`}
-                          className="p-1.5 rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                          className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.06] cursor-pointer"
                         >
-                          <Pencil className="w-3.5 h-3.5" />
+                          <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleDelete(row.id)}
                           aria-label={`Delete ${row.item}`}
-                          className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
+                          className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                         </button>
                       </div>
                     </div>

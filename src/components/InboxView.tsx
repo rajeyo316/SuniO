@@ -44,18 +44,18 @@ export function InboxView({
   };
 
   return (
-    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
+    <div className="max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-7">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4 border-b border-[#121215] pb-5 sm:pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
             Notifications &amp; Scheduled Alerts
           </p>
-          <SplitHeading revealKey="inbox" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+          <SplitHeading revealKey="inbox" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
             INBOX
           </SplitHeading>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <span className="text-[13px] text-[#686c76] tabular-nums">
             {unreadCount === 0 ? 'All caught up' : `${unreadCount} unread`}
           </span>
@@ -63,7 +63,7 @@ export function InboxView({
             <button
               type="button"
               onClick={() => void onMarkAllRead()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#121215] bg-[#030304] px-3 py-1.5 text-[12.5px] text-white hover:bg-[#060608] hover:border-[#18181c] transition-colors cursor-pointer"
+              className="min-h-[38px] sm:min-h-0 inline-flex items-center gap-1.5 rounded-lg border border-[#121215] bg-[#030304] px-3 py-1.5 text-[12.5px] text-white hover:bg-[#060608] hover:border-[#18181c] transition-colors cursor-pointer"
             >
               <CheckCheck className="w-3.5 h-3.5 text-[#686c76]" />
               Mark all read
@@ -90,7 +90,7 @@ export function InboxView({
             return (
               <div
                 key={item.id}
-                className={`rounded-2xl border px-5 py-4 flex items-start justify-between gap-4 transition-colors ${
+                className={`rounded-2xl border px-3.5 sm:px-5 py-3.5 sm:py-4 flex items-start justify-between gap-3 sm:gap-4 transition-colors ${
                   isUnread
                     ? 'bg-[#030304] border-[#18181c] hover:bg-[#050506]'
                     : 'bg-[#030304] border-[#121215] hover:bg-[#050506] hover:border-[#18181c]'
@@ -99,7 +99,7 @@ export function InboxView({
                 <button
                   type="button"
                   onClick={() => void handleItemClick(item)}
-                  className="flex-1 text-left flex items-start gap-3.5 min-w-0 cursor-pointer group"
+                  className="flex-1 text-left flex items-start gap-3 sm:gap-3.5 min-w-0 cursor-pointer group"
                 >
                   <div className="mt-0.5 shrink-0 relative w-8 h-8 rounded-lg bg-[#060608] border border-[#121215] flex items-center justify-center">
                     {delivery.isError ? (
@@ -120,14 +120,14 @@ export function InboxView({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span
-                        className={`text-[14.5px] truncate transition-colors group-hover:text-white ${
+                        className={`text-[14.5px] break-words transition-colors group-hover:text-white ${
                           isUnread ? 'font-medium text-white' : 'font-normal text-[#d6d8df]'
                         }`}
                       >
                         {item.title}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-[13px] text-[#686c76] leading-relaxed">
+                    <p className="mt-0.5 text-[13px] text-[#686c76] leading-relaxed break-words">
                       {item.message}
                     </p>
                     <div className="mt-1.5 text-[12px] text-[#52555e] flex flex-wrap items-center gap-2 tabular-nums">
@@ -152,9 +152,9 @@ export function InboxView({
                     onClick={() => void onMarkRead(item.id)}
                     title="Mark as read"
                     aria-label="Mark as read"
-                    className="w-7 h-7 rounded-md flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#08080a] cursor-pointer shrink-0 mt-0.5"
+                    className="w-9 h-9 sm:w-7 sm:h-7 rounded-md flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#08080a] cursor-pointer shrink-0 mt-0.5"
                   >
-                    <Check className="w-3.5 h-3.5" />
+                    <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                   </button>
                 )}
               </div>

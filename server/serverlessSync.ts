@@ -5,9 +5,21 @@ import { bumpSyncRevision, db } from './db.ts';
 import { isServerlessRuntime } from './runtimeEnv.ts';
 
 const COOKIE_PREFIX = 'sunio_ws_v1';
+const GUEST_SID_COOKIE = 'sunio_guest_sid';
 const CHUNK_SIZE = 3200;
 const MAX_COOKIE_CHUNKS = 4;
-const REMOTE_STATE_KEY = 'sunio:workspace:v1';
+const KV_ROW_LIMIT = 1000;
+const COOKIE_ROW_LIMIT = 120;
+
+interface RequestWithGuestSession extends Request {
+  __sunioGuestSession?: {
+    guestId: string;
+    isNew: boolean;
+  };
+}
+
+let activeContainerGuestId: string | null = null;
+let lastKvHealthOkAt = 0;
 
 interface SyncProfile {
   name: string;
@@ -225,6 +237,83 @@ function readSnapshotFromCookies(req: Request): WorkspaceSyncSnapshot | null {
   return decodeSnapshot(combined);
 }
 
+function createGuestSessionToken(guestId: string): string {
+  return `${guestId}.${signPayload(guestId)}`;
+}
+
+function parseGuestSessionToken(token: string | undefined): string | null {
+  if (!token) return null;
+  const dotIdx = token.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const guestId = token.slice(0, dotIdx).trim();
+  const sig = token.slice(dotIdx + 1).trim();
+  if (!/^[a-f0-9]{16,64}$/.test(guestId) || !sig) return null;
+  if (!verifySignature(guestId, sig)) return null;
+  return guestId;
+}
+
+function resolveOrCreateGuestSession(req: Request): { guestId: string; isNew: boolean } {
+  const reqWithGuest = req as RequestWithGuestSession;
+  if (reqWithGuest.__sunioGuestSession) {
+    return reqWithGuest.__sunioGuestSession;
+  }
+
+  const cookies = parseCookies(req);
+  const existingGuestId = parseGuestSessionToken(cookies[GUEST_SID_COOKIE]);
+  if (existingGuestId) {
+    reqWithGuest.__sunioGuestSession = { guestId: existingGuestId, isNew: false };
+    return reqWithGuest.__sunioGuestSession;
+  }
+
+  const newGuestId = crypto.randomBytes(16).toString('hex');
+  reqWithGuest.__sunioGuestSession = { guestId: newGuestId, isNew: true };
+  return reqWithGuest.__sunioGuestSession;
+}
+
+function buildCookieAttributes(req: Request, maxAgeSeconds = 2592000): string {
+  const isHttps =
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
+  const isCrossSite =
+    String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site';
+  const sameSiteAttr = isHttps && isCrossSite ? 'SameSite=None' : 'SameSite=Lax';
+  const secureAttr = isHttps ? '; Secure' : '';
+  return `Path=/; HttpOnly; Max-Age=${maxAgeSeconds}; ${sameSiteAttr}${secureAttr}`;
+}
+
+function mergeSetCookieHeaders(res: Response, cookiesToSet: string[]): void {
+  if (res.headersSent || cookiesToSet.length === 0) return;
+  const existingRaw = res.getHeader('Set-Cookie');
+  const existing: string[] = Array.isArray(existingRaw)
+    ? existingRaw.map(String)
+    : typeof existingRaw === 'string' && existingRaw
+    ? [existingRaw]
+    : [];
+
+  const nextMap = new Map<string, string>();
+  for (const c of [...existing, ...cookiesToSet]) {
+    const eq = c.indexOf('=');
+    const name = eq > 0 ? c.slice(0, eq).trim() : c;
+    nextMap.set(name, c);
+  }
+  res.setHeader('Set-Cookie', Array.from(nextMap.values()));
+}
+
+export function ensureGuestSessionCookie(req: Request, res: Response): string {
+  const session = resolveOrCreateGuestSession(req);
+  if (session.isNew && !res.headersSent) {
+    const token = createGuestSessionToken(session.guestId);
+    const attrs = buildCookieAttributes(req, 2592000);
+    mergeSetCookieHeaders(res, [`${GUEST_SID_COOKIE}=${encodeURIComponent(token)}; ${attrs}`]);
+    session.isNew = false;
+  }
+  return session.guestId;
+}
+
+function getRemoteStateKey(guestId: string): string {
+  return `sunio:guest:${guestId}:workspace:v1`;
+}
+
 function getRedisRestConfig(): { url: string; token: string } | null {
   const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
   const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
@@ -236,38 +325,101 @@ export function hasRemoteServerlessStore(): boolean {
   return Boolean(getRedisRestConfig());
 }
 
-async function fetchRemoteSnapshot(): Promise<WorkspaceSyncSnapshot | null> {
+async function runRedisCommand<T = unknown>(command: unknown[]): Promise<T> {
   const redis = getRedisRestConfig();
-  if (!redis) return null;
-  try {
-    const res = await fetch(`${redis.url}/get/${encodeURIComponent(REMOTE_STATE_KEY)}`, {
-      headers: { Authorization: `Bearer ${redis.token}` },
-    });
-    if (!res.ok) return null;
-    const body = (await res.json()) as { result?: string | null };
-    if (!body?.result || typeof body.result !== 'string') return null;
-    return decodeSnapshot(body.result);
-  } catch {
-    return null;
+  if (!redis) {
+    throw new Error('KV store is not configured.');
   }
-}
-
-export async function persistRemoteServerlessState(): Promise<void> {
-  const redis = getRedisRestConfig();
-  if (!redis) return;
-  const snapshot = buildWorkspaceSnapshot();
-  const encoded = encodeSnapshot(snapshot);
-  await fetch(`${redis.url}/set/${encodeURIComponent(REMOTE_STATE_KEY)}`, {
+  const res = await fetch(redis.url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${redis.token}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(encoded),
+    body: JSON.stringify(command),
   });
+  const text = await res.text();
+  let parsed: { result?: T; error?: string } | null = null;
+  try {
+    parsed = JSON.parse(text) as { result?: T; error?: string };
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok || parsed?.error) {
+    throw new Error(parsed?.error || `KV request failed (HTTP ${res.status})`);
+  }
+  return (parsed?.result ?? null) as T;
 }
 
-function buildWorkspaceSnapshot(maxBytesBudget?: number): WorkspaceSyncSnapshot {
+export async function verifyRemoteServerlessStoreConnection(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  error?: string;
+}> {
+  if (!hasRemoteServerlessStore()) {
+    return { configured: false, connected: false };
+  }
+  if (Date.now() - lastKvHealthOkAt < 60_000) {
+    return { configured: true, connected: true };
+  }
+  try {
+    const pong = await runRedisCommand<string>(['PING']);
+    if (String(pong || '').toUpperCase() !== 'PONG') {
+      return {
+        configured: true,
+        connected: false,
+        error: `Unexpected KV PING response: ${String(pong || 'empty')}`,
+      };
+    }
+    lastKvHealthOkAt = Date.now();
+    return { configured: true, connected: true };
+  } catch (err: unknown) {
+    lastKvHealthOkAt = 0;
+    return {
+      configured: true,
+      connected: false,
+      error: err instanceof Error ? err.message : 'Unable to connect to KV store.',
+    };
+  }
+}
+
+async function fetchRemoteSnapshot(guestId: string): Promise<WorkspaceSyncSnapshot | null> {
+  if (!hasRemoteServerlessStore()) return null;
+  const raw = await runRedisCommand<string | null>(['GET', getRemoteStateKey(guestId)]);
+  if (!raw || typeof raw !== 'string') return null;
+  const direct = decodeSnapshot(raw);
+  if (direct) return direct;
+  // Handle legacy double-JSON-encoded values gracefully if any exist
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    try {
+      const unwrapped = JSON.parse(raw) as unknown;
+      if (typeof unwrapped === 'string') {
+        return decodeSnapshot(unwrapped);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export async function persistRemoteServerlessState(req: Request): Promise<void> {
+  if (!hasRemoteServerlessStore()) return;
+  const { guestId } = resolveOrCreateGuestSession(req);
+  const snapshot = buildWorkspaceSnapshot(undefined, KV_ROW_LIMIT);
+  const encoded = encodeSnapshot(snapshot);
+  const result = await runRedisCommand<string>(['SET', getRemoteStateKey(guestId), encoded]);
+  if (String(result || '').toUpperCase() !== 'OK') {
+    throw new Error(`KV persistence did not acknowledge write (${String(result || 'empty')}).`);
+  }
+  lastKvHealthOkAt = Date.now();
+}
+
+function buildWorkspaceSnapshot(
+  maxBytesBudget?: number,
+  rowLimit = maxBytesBudget ? COOKIE_ROW_LIMIT : KV_ROW_LIMIT
+): WorkspaceSyncSnapshot {
+  const safeLimit = Math.max(20, Math.round(rowLimit));
   const meta = db.prepare(`SELECT rev, updated_at FROM sync_meta WHERE id = 1`).get() as
     | { rev: number; updated_at: string }
     | undefined;
@@ -278,37 +430,37 @@ function buildWorkspaceSnapshot(maxBytesBudget?: number): WorkspaceSyncSnapshot 
   const expenses = db
     .prepare(
       `SELECT id, conversation_id, message_id, item, canonical_item, amount, amount_paise, unit_price, unit_price_paise, price_mode, currency, category, quantity, unit, date, expense_time, notes, created_at, updated_at
-       FROM expenses ORDER BY id DESC LIMIT 120`
+       FROM expenses ORDER BY id DESC LIMIT ?`
     )
-    .all() as SyncExpenseRow[];
+    .all(safeLimit) as SyncExpenseRow[];
 
   const reminders = db
     .prepare(
       `SELECT id, conversation_id, message_id, title, due_at, timezone, timezone_offset_minutes, is_all_day, status, notified_at, source, created_at, updated_at
-       FROM reminders ORDER BY id DESC LIMIT 100`
+       FROM reminders ORDER BY id DESC LIMIT ?`
     )
-    .all() as SyncReminderRow[];
+    .all(safeLimit) as SyncReminderRow[];
 
   const groceries = db
     .prepare(
       `SELECT id, conversation_id, message_id, item, canonical_item, quantity, quantity_value, unit, needed_date, category, completed, created_at, updated_at
-       FROM groceries ORDER BY id DESC LIMIT 120`
+       FROM groceries ORDER BY id DESC LIMIT ?`
     )
-    .all() as SyncGroceryRow[];
+    .all(safeLimit) as SyncGroceryRow[];
 
   const money_lent = db
     .prepare(
       `SELECT id, conversation_id, message_id, person, amount, amount_paise, currency, date, status, repaid_at, note, created_at, updated_at
-       FROM money_lent ORDER BY id DESC LIMIT 100`
+       FROM money_lent ORDER BY id DESC LIMIT ?`
     )
-    .all() as SyncMoneyLentRow[];
+    .all(safeLimit) as SyncMoneyLentRow[];
 
   const thoughts = db
     .prepare(
       `SELECT id, conversation_id, message_id, content, topic, created_at, updated_at
-       FROM thoughts ORDER BY id DESC LIMIT 100`
+       FROM thoughts ORDER BY id DESC LIMIT ?`
     )
-    .all() as SyncThoughtRow[];
+    .all(safeLimit) as SyncThoughtRow[];
 
   const pendingRow = db
     .prepare(
@@ -329,8 +481,8 @@ function buildWorkspaceSnapshot(maxBytesBudget?: number): WorkspaceSyncSnapshot 
     | undefined;
 
   const tombstones = db
-    .prepare(`SELECT table_name, record_id, deleted_at FROM sync_tombstones ORDER BY deleted_at DESC LIMIT 100`)
-    .all() as SyncTombstone[];
+    .prepare(`SELECT table_name, record_id, deleted_at FROM sync_tombstones ORDER BY deleted_at DESC LIMIT ?`)
+    .all(safeLimit) as SyncTombstone[];
 
   const snapshot: WorkspaceSyncSnapshot = {
     v: 1,
@@ -747,11 +899,77 @@ function applySnapshotToDatabase(snapshot: WorkspaceSyncSnapshot): boolean {
   return changed;
 }
 
-export async function reconcileServerlessRequest(req: Request): Promise<void> {
+function resetWorkspaceForGuestSwitch(): void {
+  const tx = db.transaction(() => {
+    const tablesToClear = [
+      'expenses',
+      'reminders',
+      'groceries',
+      'money_lent',
+      'thoughts',
+      'activity_log',
+      'inbox_events',
+      'notification_schedules',
+      'push_subscriptions',
+      'processed_documents',
+      'background_jobs',
+      'recognized_intents',
+      'user_corrections',
+      'learning_memory',
+      'messages',
+      'conversations',
+      'idempotency_keys',
+      'sync_tombstones',
+    ];
+    for (const table of tablesToClear) {
+      db.prepare(`DELETE FROM ${table}`).run();
+    }
+    const placeholders = tablesToClear.map(() => '?').join(', ');
+    db.prepare(`DELETE FROM sqlite_sequence WHERE name IN (${placeholders})`).run(...tablesToClear);
+    db.prepare(
+      `INSERT INTO sync_meta (id, rev, updated_at) VALUES (1, 0, '1970-01-01T00:00:00.000Z')
+       ON CONFLICT(id) DO UPDATE SET rev = 0, updated_at = '1970-01-01T00:00:00.000Z'`
+    ).run();
+    db.prepare(
+      `INSERT INTO profile (id, name, language, currency, timezone, updated_at)
+       VALUES (1, '', 'English', 'INR', 'Asia/Kolkata', '1970-01-01T00:00:00.000Z')
+       ON CONFLICT(id) DO UPDATE SET
+         name = '',
+         language = 'English',
+         currency = 'INR',
+         timezone = 'Asia/Kolkata',
+         updated_at = '1970-01-01T00:00:00.000Z'`
+    ).run();
+  });
+  tx();
+  invalidateAllCaches();
+}
+
+export async function reconcileServerlessRequest(req: Request, res?: Response): Promise<void> {
   if (!isServerlessRuntime()) return;
 
+  const { guestId, isNew } = resolveOrCreateGuestSession(req);
+  if (res) {
+    ensureGuestSessionCookie(req, res);
+  }
+
+  if (activeContainerGuestId !== null && activeContainerGuestId !== guestId) {
+    resetWorkspaceForGuestSwitch();
+  }
+  activeContainerGuestId = guestId;
+
   const cookieSnapshot = readSnapshotFromCookies(req);
-  const remoteSnapshot = hasRemoteServerlessStore() ? await fetchRemoteSnapshot() : null;
+  let remoteSnapshot: WorkspaceSyncSnapshot | null = null;
+  if (hasRemoteServerlessStore() && !isNew) {
+    try {
+      remoteSnapshot = await fetchRemoteSnapshot(guestId);
+    } catch (err) {
+      console.warn('[SuniO Sync] Failed to read remote guest snapshot from KV:', err);
+    }
+  } else if (hasRemoteServerlessStore() && isNew && cookieSnapshot) {
+    // Also check in case guest ID is new and only cookie has prior state
+    remoteSnapshot = null;
+  }
 
   const candidates = [remoteSnapshot, cookieSnapshot].filter(
     (s): s is WorkspaceSyncSnapshot => Boolean(s)
@@ -765,22 +983,17 @@ export async function reconcileServerlessRequest(req: Request): Promise<void> {
 export function applyServerlessStateCookie(req: Request, res: Response): void {
   if (!isServerlessRuntime()) return;
   try {
+    ensureGuestSessionCookie(req, res);
     bumpSyncRevision();
     const maxBudget = CHUNK_SIZE * MAX_COOKIE_CHUNKS;
-    const snapshot = buildWorkspaceSnapshot(maxBudget);
+    const snapshot = buildWorkspaceSnapshot(maxBudget, COOKIE_ROW_LIMIT);
     const encoded = encodeSnapshot(snapshot);
     if (encoded.length > maxBudget) {
       return;
     }
 
-    const isHttps =
-      req.secure ||
-      String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
-    const isCrossSite =
-      String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site';
-    const sameSiteAttr = isHttps && isCrossSite ? 'SameSite=None' : 'SameSite=Lax';
-    const secureAttr = isHttps ? '; Secure' : '';
-    const attrs = `Path=/; HttpOnly; Max-Age=2592000; ${sameSiteAttr}${secureAttr}`;
+    const attrs = buildCookieAttributes(req, 2592000);
+    const clearAttrs = buildCookieAttributes(req, 0);
 
     const cookiesToSet: string[] = [];
     for (let i = 0; i < MAX_COOKIE_CHUNKS; i++) {
@@ -789,10 +1002,10 @@ export function applyServerlessStateCookie(req: Request, res: Response): void {
       if (chunk) {
         cookiesToSet.push(`${name}=${encodeURIComponent(chunk)}; ${attrs}`);
       } else {
-        cookiesToSet.push(`${name}=; Path=/; HttpOnly; Max-Age=0; ${sameSiteAttr}${secureAttr}`);
+        cookiesToSet.push(`${name}=; ${clearAttrs}`);
       }
     }
-    res.setHeader('Set-Cookie', cookiesToSet);
+    mergeSetCookieHeaders(res, cookiesToSet);
   } catch (err) {
     console.warn('[SuniO Sync] Failed to write serverless sync cookie:', err);
   }

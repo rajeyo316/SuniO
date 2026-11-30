@@ -89,7 +89,7 @@ export function DialogContent({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-xs"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) {
           ctx.onOpenChange(false);
@@ -100,13 +100,13 @@ export function DialogContent({
     >
       <div
         ref={contentRef}
-        className={`relative w-full max-w-[520px] max-h-[90dvh] scroll-fade scrollbar-none overflow-y-auto rounded-2xl bg-[#030304] border border-[#121215] p-5 text-white shadow-2xl ${className}`}
+        className={`relative w-full max-w-[520px] max-h-[88dvh] scroll-fade scrollbar-none overflow-y-auto rounded-2xl bg-[#030304] border border-[#121215] p-4 sm:p-5 text-white shadow-2xl ${className}`}
       >
         <button
           type="button"
           onClick={() => ctx.onOpenChange(false)}
           aria-label="Close dialog"
-          className="absolute right-4 top-4 w-7 h-7 rounded-md flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#060608] cursor-pointer"
+          className="absolute right-3 top-3 w-9 h-9 sm:w-7 sm:h-7 rounded-md flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#060608] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -118,7 +118,7 @@ export function DialogContent({
 }
 
 export function DialogHeader({ children, className = '' }: { children: React.ReactNode; className?: string }) {
-  return <div className={`space-y-1.5 pr-8 ${className}`}>{children}</div>;
+  return <div className={`space-y-1.5 pr-9 ${className}`}>{children}</div>;
 }
 
 export function DialogTitle({ children, className = '' }: { children: React.ReactNode; className?: string }) {
@@ -136,7 +136,7 @@ export function DialogDescription({
 }
 
 export function DialogFooter({ children, className = '' }: { children: React.ReactNode; className?: string }) {
-  return <div className={`mt-4 flex items-center justify-end gap-2 ${className}`}>{children}</div>;
+  return <div className={`mt-4 flex flex-wrap items-center justify-end gap-2 ${className}`}>{children}</div>;
 }
 
 export function DialogClose({

@@ -44,13 +44,13 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
   const pendingCount = items.filter((g) => !g.completed).length;
 
   return (
-    <div className="max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-7">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#121215] pb-6">
+    <div className="max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-7">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4 border-b border-[#121215] pb-5 sm:pb-6">
         <div>
-          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+          <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
             Shopping List
           </p>
-          <SplitHeading revealKey="grocery" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+          <SplitHeading revealKey="grocery" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
             GROCERY
           </SplitHeading>
         </div>
@@ -71,16 +71,16 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
           value={item}
           onChange={(e) => setItem(e.target.value)}
           required
-          className="flex-1 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+          className="flex-1 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
         />
         <input
           type="text"
           placeholder="Quantity (optional)"
           value={quantity}
           onChange={(e) => setQuantity(e.target.value)}
-          className="sm:w-40 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+          className="sm:w-40 bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
         />
-        <MagneticButton type="submit">
+        <MagneticButton type="submit" className="min-h-[42px] justify-center">
           <Plus className="w-4 h-4" />
           Add Item
         </MagneticButton>
@@ -103,16 +103,16 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
                 ref={(el) => {
                   rowRefs.current[g.id] = el;
                 }}
-                className={`px-4 py-3.5 flex items-center justify-between gap-4 transition-colors ${
+                className={`px-3.5 sm:px-4 py-3.5 flex items-center justify-between gap-3 sm:gap-4 transition-colors ${
                   isHighlighted ? 'bg-[#2F6BFF]/10' : 'hover:bg-[#050506]'
                 }`}
               >
-                <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex items-center gap-3 sm:gap-3.5 min-w-0">
                   <button
                     type="button"
                     onClick={() => void handleToggle(g)}
                     aria-label={`Toggle ${g.item}`}
-                    className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                    className={`w-6 h-6 sm:w-5 sm:h-5 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
                       g.completed
                         ? 'bg-[#2F6BFF] border-[#2F6BFF] text-white'
                         : 'border-white/25 hover:border-[#2F6BFF]'
@@ -123,7 +123,7 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
 
                   <div className="min-w-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                     <span
-                      className={`text-[14.5px] font-medium truncate ${
+                      className={`text-[14.5px] font-medium break-words ${
                         g.completed ? 'line-through text-[#686c76]' : 'text-white'
                       }`}
                     >
@@ -147,9 +147,9 @@ export function GroceryView({ items, highlightId, onUpdated }: GroceryViewProps)
                   type="button"
                   onClick={() => void handleDelete(g.id)}
                   aria-label={`Remove ${g.item}`}
-                  className="p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer shrink-0"
+                  className="p-2.5 sm:p-1.5 rounded-md text-[#686c76] hover:text-red-400 hover:bg-white/[0.06] cursor-pointer shrink-0"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
               </div>
             );

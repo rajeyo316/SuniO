@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   HandCoins,
@@ -96,6 +96,18 @@ export function HomeView({
   onNavigateSection,
 }: HomeViewProps) {
   const currency = formatCurrencyLabel(profile?.currency);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const sync = () => setIsCompactViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   const overview = useMemo(() => {
     const { today, month } = getLocalDatePrefix();
@@ -224,7 +236,7 @@ export function HomeView({
           <div className="flex flex-col justify-end h-full min-h-0">
             <div className="magic-bento__figure">
               <span className="magic-bento__figure-value">{overview.pendingRemindersCount}</span>
-              <span className="magic-bento__figure-note truncate max-w-[140px]">
+              <span className="magic-bento__figure-note truncate">
                 {overview.nextReminder ? overview.nextReminder.title : 'Upcoming'}
               </span>
             </div>
@@ -322,9 +334,9 @@ export function HomeView({
         <MagicBento
           items={bentoItems}
           columns={3}
-          rowHeight={180}
-          gap={12}
-          radius={20}
+          rowHeight={isCompactViewport ? 148 : 180}
+          gap={isCompactViewport ? 10 : 12}
+          radius={isCompactViewport ? 16 : 20}
           enableBorderGlow
           enableSpotlight
           spotlightRadius={300}

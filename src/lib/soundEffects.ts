@@ -22,6 +22,13 @@ function getAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+export function unlockAudioContext(): void {
+  const ctx = getAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {});
+  }
+}
+
 async function ensureBubblePopBuffer(): Promise<AudioBuffer | null> {
   if (cachedBuffer) return cachedBuffer;
   if (loadPromise) return loadPromise;

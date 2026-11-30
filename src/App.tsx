@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Paperclip } from 'lucide-react';
+import { MessageSquarePlus, Paperclip } from 'lucide-react';
 import { api, type HealthResponse } from './lib/api';
 import {
   DEFAULT_UPLOAD_LIMITS,
@@ -15,6 +15,7 @@ import { InboxView } from './components/InboxView';
 import { MoneyLentView } from './components/MoneyLentView';
 import { RemindersView } from './components/RemindersView';
 import { SettingsView } from './components/SettingsView';
+import { SunioLogo } from './components/SunioMotion';
 import { ThoughtsView } from './components/ThoughtsView';
 import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
 import { toast, Toaster } from '@/components/ui/toast';
@@ -998,7 +999,27 @@ export default function App() {
         />
 
         <SidebarInset>
-          <SidebarTrigger className="md:hidden fixed top-3 left-3 z-30 bg-[#050507]/85 border border-white/[0.12] backdrop-blur-md" />
+          {/* In-flow Mobile Top Navigation Bar (prevents floating trigger overlap) */}
+          <header className="md:hidden shrink-0 z-30 flex items-center justify-between gap-2 px-3 min-h-[52px] pt-[env(safe-area-inset-top)] bg-[#000000]/85 backdrop-blur-md border-b border-white/[0.06]">
+            <SidebarTrigger className="w-10 h-10 border border-white/[0.1] bg-[#050507]" />
+            <button
+              type="button"
+              onClick={handleNewConversation}
+              aria-label="Go to Sunio conversation"
+              className="inline-flex items-center justify-center py-1 px-2 rounded-lg active:opacity-80 cursor-pointer"
+            >
+              <SunioLogo className="h-[19px]" />
+            </button>
+            <button
+              type="button"
+              onClick={handleNewConversation}
+              aria-label="New conversation"
+              title="New conversation"
+              className="w-10 h-10 rounded-lg inline-flex items-center justify-center text-[#9ea3b0] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+            >
+              <MessageSquarePlus className="w-[18px] h-[18px]" />
+            </button>
+          </header>
 
           <div className="relative flex-1 min-h-0 overflow-hidden">
             {activeSection !== 'settings' && (
@@ -1025,13 +1046,13 @@ export default function App() {
 
             <div className="absolute inset-0 z-10 overflow-y-auto scroll-fade scrollbar-none">
               {healthInfo?.persistenceWarning && !dismissedPersistenceWarn && (
-                <div className="mx-auto max-w-[760px] px-4 pt-3">
-                  <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-4 py-2.5 text-[12.5px] text-amber-200 flex items-center justify-between gap-3">
-                    <span>{healthInfo.persistenceWarning}</span>
+                <div className="mx-auto max-w-[760px] px-3 sm:px-4 pt-3">
+                  <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 sm:px-4 py-2.5 text-[12.5px] text-amber-200 flex flex-wrap items-center justify-between gap-2.5">
+                    <span className="min-w-0 flex-1">{healthInfo.persistenceWarning}</span>
                     <button
                       type="button"
                       onClick={() => setDismissedPersistenceWarn(true)}
-                      className="text-amber-200/70 hover:text-white text-[11px] shrink-0 cursor-pointer"
+                      className="text-amber-200/80 hover:text-white text-[12px] px-2 py-1 rounded-md shrink-0 cursor-pointer"
                     >
                       Dismiss
                     </button>
@@ -1164,7 +1185,7 @@ export default function App() {
       {isGlobalDraggingFiles && (
         <div
           aria-live="polite"
-          className="fixed inset-4 z-[100] rounded-2xl bg-[#030304]/92 backdrop-blur-md border-2 border-dashed border-[#2F6BFF]/80 flex flex-col items-center justify-center gap-3 pointer-events-none shadow-[0_24px_80px_rgba(0,0,0,0.85)]"
+          className="fixed inset-2 sm:inset-4 z-[100] px-4 text-center rounded-2xl bg-[#030304]/92 backdrop-blur-md border-2 border-dashed border-[#2F6BFF]/80 flex flex-col items-center justify-center gap-3 pointer-events-none shadow-[0_24px_80px_rgba(0,0,0,0.85)]"
         >
           <div className="w-12 h-12 rounded-full bg-[#2F6BFF]/15 border border-[#2F6BFF]/45 flex items-center justify-center text-[#87CEFA]">
             <Paperclip className="w-5 h-5" />

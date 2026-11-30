@@ -88,7 +88,7 @@ export const InputGroupTextarea = React.forwardRef<
       data-slot="input-group-textarea"
       rows={rows}
       value={value}
-      className={`w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-white placeholder:text-[#686c76]/70 focus:outline-none min-h-[44px] max-h-[160px] scroll-fade scrollbar-none ${className}`}
+      className={`w-full resize-none bg-transparent text-[16px] sm:text-[14.5px] leading-relaxed text-white placeholder:text-[#686c76]/70 focus:outline-none min-h-[44px] max-h-[160px] scroll-fade scrollbar-none ${className}`}
       {...props}
     />
   );
@@ -107,12 +107,12 @@ export const InputGroupButton = React.forwardRef<
 >(({ size = 'sm', variant = 'outline', type = 'button', className = '', children, ...props }, ref) => {
   const sizeClasses =
     size === 'icon-sm'
-      ? 'h-8 w-8 p-0 [&>svg]:w-4 [&>svg]:h-4'
+      ? 'h-9 w-9 sm:h-8 sm:w-8 p-0 [&>svg]:w-4 [&>svg]:h-4'
       : size === 'icon-xs'
-        ? 'h-7 w-7 p-0 [&>svg]:w-3.5 [&>svg]:h-3.5'
+        ? 'h-8 w-8 sm:h-7 sm:w-7 p-0 [&>svg]:w-3.5 [&>svg]:h-3.5'
         : size === 'xs'
-          ? 'h-7 px-2 text-[12px] gap-1 [&>svg]:w-3.5 [&>svg]:h-3.5'
-          : 'h-8 px-2.5 text-[12.5px] gap-1.5 [&>svg]:w-3.5 [&>svg]:h-3.5';
+          ? 'h-8 sm:h-7 px-2.5 sm:px-2 text-[12px] gap-1 [&>svg]:w-3.5 [&>svg]:h-3.5'
+          : 'h-9 sm:h-8 px-3 sm:px-2.5 text-[12.5px] gap-1.5 [&>svg]:w-3.5 [&>svg]:h-3.5';
 
   const variantClasses =
     variant === 'default'

@@ -548,7 +548,7 @@ export default function VoicePill({
   }, [idleLabel, size]);
 
   const radius = shape === 'rounded' ? Math.round(size * 0.29) : size / 2;
-  const hit = Math.max(0, Math.min(10, (44 - size) / 2));
+  const hit = Math.max(0, (44 - size) / 2);
   const timeSize = Math.max(10, Math.round(size * 0.36));
   const clockW = showTime ? Math.round(timeSize * 2.5) + 4 : 0;
   const waveW = waveform ? Math.round(size * 1.9) : 0;

@@ -114,7 +114,7 @@ function ToastCard({ item }: { item: ToastItem }) {
           type="button"
           onClick={() => toast.close(item.id)}
           aria-label="Close notification"
-          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+          className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md text-[#686c76] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -139,7 +139,7 @@ export function Toaster() {
   return (
     <div
       aria-label="Notifications"
-      className="fixed bottom-4 right-4 z-[120] flex w-[min(360px,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
+      className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] left-3 right-3 sm:left-auto sm:right-4 sm:bottom-4 z-[120] flex sm:w-[360px] flex-col gap-2.5 pointer-events-none"
     >
       {items.map((item) => (
         <ToastCard key={item.id} item={item} />

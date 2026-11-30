@@ -102,6 +102,7 @@ import {
   persistRemoteServerlessState,
   reconcileServerlessRequest,
   registerServerlessCacheInvalidator,
+  verifyRemoteServerlessStoreConnection,
 } from './server/serverlessSync.ts';
 import type {
   ActionTargetSection,
@@ -238,64 +239,84 @@ export async function createApp(): Promise<express.Express> {
       });
 
       if (serverless) {
-        const isMutatingMethod =
-          req.method === 'POST' ||
-          req.method === 'PUT' ||
-          req.method === 'PATCH' ||
-          req.method === 'DELETE';
+        const isMachineRoute =
+          req.path === '/cron/reminders' || req.path === '/whatsapp/webhook';
 
-        if (isMutatingMethod) {
-          const origJson = res.json.bind(res);
-          let wrappedJsonSent = false;
-          res.json = ((body: unknown) => {
-            if (wrappedJsonSent || res.headersSent) {
-              return origJson(body);
-            }
-            wrappedJsonSent = true;
-            const statusCode = res.statusCode || 200;
-            if (statusCode < 400) {
-              applyServerlessStateCookie(req, res);
-              if (hasRemoteServerlessStore()) {
-                void persistRemoteServerlessState()
-                  .catch((err) => {
-                    console.warn('[SuniO Sync] Failed to persist remote serverless state:', err);
-                  })
-                  .finally(() => {
-                    if (!res.writableEnded) {
-                      origJson(body);
-                    }
-                  });
-                return res;
+        if (!isMachineRoute) {
+          const isMutatingMethod =
+            req.method === 'POST' ||
+            req.method === 'PUT' ||
+            req.method === 'PATCH' ||
+            req.method === 'DELETE';
+
+          if (isMutatingMethod) {
+            const origJson = res.json.bind(res);
+            let wrappedJsonSent = false;
+            res.json = ((body: unknown) => {
+              if (wrappedJsonSent || res.headersSent) {
+                return origJson(body);
               }
-            }
-            return origJson(body);
-          }) as Response['json'];
-        }
+              wrappedJsonSent = true;
+              const statusCode = res.statusCode || 200;
+              if (statusCode < 400) {
+                applyServerlessStateCookie(req, res);
+                if (hasRemoteServerlessStore()) {
+                  void persistRemoteServerlessState(req)
+                    .then(() => {
+                      if (!res.writableEnded) {
+                        origJson(body);
+                      }
+                    })
+                    .catch((err: unknown) => {
+                      const errMsg =
+                        err instanceof Error
+                          ? err.message
+                          : 'Failed to persist data to KV storage.';
+                      console.error('[SuniO Sync] Failed to persist remote serverless state:', err);
+                      if (!res.headersSent && !res.writableEnded) {
+                        res.status(503);
+                        origJson({
+                          ok: false,
+                          error: `Could not save to persistent KV storage: ${errMsg}`,
+                        });
+                      }
+                    });
+                  return res;
+                }
+              }
+              return origJson(body);
+            }) as Response['json'];
+          }
 
-        void reconcileServerlessRequest(req)
-          .then(() => {
-            next();
-          })
-          .catch(next);
-        return;
+          void reconcileServerlessRequest(req, res)
+            .then(() => {
+              next();
+            })
+            .catch(next);
+          return;
+        }
       }
 
       next();
     });
 
-    app.get('/api/health', (_req: Request, res: Response) => {
+    app.get('/api/health', async (_req: Request, res: Response) => {
       const elevenLabs = getElevenLabsStatus();
       const serverlessRuntime = isServerlessRuntime();
       const dbPersistence = getDatabasePersistenceMode();
       const storageDetails = getSqliteStorageDetails();
-      const remoteStoreConfigured = hasRemoteServerlessStore();
+      const kvStatus = serverlessRuntime
+        ? await verifyRemoteServerlessStoreConnection()
+        : { configured: false, connected: false };
       const persistentStorageConfigured =
         (!serverlessRuntime && storageDetails.durable) ||
-        (serverlessRuntime && remoteStoreConfigured);
+        (serverlessRuntime && kvStatus.configured && kvStatus.connected);
       const persistenceWarning =
-        serverlessRuntime && !remoteStoreConfigured
+        serverlessRuntime && !kvStatus.configured
           ? 'Vercel serverless runs SQLite in ephemeral /tmp storage, synchronized across requests via signed browser cookies. Configure KV_REST_API_URL/TOKEN (or UPSTASH_REDIS_REST_URL/TOKEN) for cross-device persistence.'
-          : !storageDetails.durable
+          : serverlessRuntime && kvStatus.configured && !kvStatus.connected
+          ? `KV storage environment variables are set, but connection verification failed (${kvStatus.error || 'unreachable'}). Data is temporarily falling back to signed browser cookies.`
+          : !serverlessRuntime && !storageDetails.durable
           ? 'Database opened in in-memory fallback mode; changes will not persist after server restart.'
           : undefined;
 

@@ -197,7 +197,7 @@ export function Sidebar({
             type="button"
             onClick={() => setOpenMobile(false)}
             aria-label="Close sidebar"
-            className="absolute right-3 top-3.5 z-20 w-8 h-8 rounded-lg flex items-center justify-center text-[#686c76] hover:text-white hover:bg-[#060608] cursor-pointer"
+            className="absolute right-2.5 top-2.5 z-20 w-10 h-10 rounded-lg flex items-center justify-center text-[#8c919e] hover:text-white hover:bg-[#060608] cursor-pointer"
           >
             <X className="w-4 h-4 stroke-[1.75]" />
           </button>
@@ -283,7 +283,7 @@ export function SidebarTrigger({
         onClick?.(event);
         toggleSidebar();
       }}
-      className={`inline-flex items-center justify-center w-8 h-8 rounded-lg text-white hover:text-white hover:bg-white/[0.1] border border-transparent hover:border-white/[0.16] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6BFF]/60 ${className}`}
+      className={`inline-flex items-center justify-center w-10 h-10 md:w-8 md:h-8 rounded-lg text-white hover:text-white hover:bg-white/[0.1] border border-transparent hover:border-white/[0.16] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6BFF]/60 ${className}`}
       {...props}
     >
       <PanelLeft className="w-[17px] h-[17px] stroke-[1.85] text-white" />
@@ -577,14 +577,14 @@ export function SidebarMenuButton({
     size === 'lg'
       ? isCollapsed
         ? 'h-10 w-10 p-0 justify-center'
-        : 'h-12 px-2.5 py-2'
+        : 'min-h-[48px] md:min-h-0 md:h-12 px-2.5 py-2'
       : size === 'sm'
         ? isCollapsed
           ? 'h-8 w-8 p-0 justify-center'
-          : 'h-8 px-2.5 py-1.5'
+          : 'min-h-[40px] md:min-h-0 md:h-8 px-2.5 py-1.5'
         : isCollapsed
           ? 'h-10 w-10 p-0 justify-center mx-auto'
-          : 'h-9 px-3 py-2';
+          : 'min-h-[44px] md:min-h-0 md:h-9 px-3 py-2';
 
   return (
     <button
@@ -617,9 +617,9 @@ export function SidebarMenuAction({
       type="button"
       data-slot="sidebar-menu-action"
       data-sidebar="menu-action"
-      className={`absolute right-1.5 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded-md text-[#686c76] hover:text-white hover:bg-[#101014] transition-opacity cursor-pointer ${
+      className={`absolute right-1 top-1/2 -translate-y-1/2 flex h-8 w-8 md:h-6 md:w-6 items-center justify-center rounded-md text-[#686c76] hover:text-white hover:bg-[#101014] transition-opacity cursor-pointer ${
         showOnHover
-          ? 'opacity-0 group-hover/menu-item:opacity-100 focus-visible:opacity-100'
+          ? 'opacity-75 md:opacity-0 md:group-hover/menu-item:opacity-100 focus-visible:opacity-100'
           : 'opacity-100'
       } ${className}`}
       {...props}

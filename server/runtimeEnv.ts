@@ -91,12 +91,22 @@ export function resolveUploadsRootDir(): string {
   return path.resolve(process.cwd(), 'data', 'uploads');
 }
 
-export type DatabasePersistenceMode = 'local-sqlite' | 'ephemeral-serverless-sqlite';
+export function hasConfiguredKvStore(): boolean {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
+  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  return Boolean(url && token);
+}
+
+export type DatabasePersistenceMode =
+  | 'local-sqlite'
+  | 'serverless-kv-sqlite'
+  | 'ephemeral-serverless-sqlite';
 
 export function getDatabasePersistenceMode(): DatabasePersistenceMode {
-  return isServerlessRuntime() ? 'ephemeral-serverless-sqlite' : 'local-sqlite';
+  if (!isServerlessRuntime()) return 'local-sqlite';
+  return hasConfiguredKvStore() ? 'serverless-kv-sqlite' : 'ephemeral-serverless-sqlite';
 }
 
 export function isPersistentDatabaseConfigured(): boolean {
-  return !isServerlessRuntime();
+  return !isServerlessRuntime() || hasConfiguredKvStore();
 }

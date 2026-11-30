@@ -155,7 +155,9 @@ export function SettingsView({
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveProfile({ name, language, timezone });
+    const cleanedName = name.trim();
+    setName(cleanedName);
+    await onSaveProfile({ name: cleanedName, language, timezone });
     setSavedBanner(true);
     setTimeout(() => setSavedBanner(false), 2500);
   };
@@ -165,12 +167,12 @@ export function SettingsView({
   const timezoneOptions = Array.from(new Set([timezone, detectedTz, ...COMMON_TIMEZONES].filter(Boolean)));
 
   return (
-    <div className="settings-view max-w-[960px] mx-auto px-4 sm:px-8 py-8 space-y-8">
-      <div className="border-b border-[#121215] pb-6">
-        <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-2">
+    <div className="settings-view max-w-[960px] mx-auto px-3.5 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-8">
+      <div className="border-b border-[#121215] pb-5 sm:pb-6">
+        <p className="text-[12px] uppercase tracking-[0.12em] text-[#686c76] mb-1.5 sm:mb-2">
           Preferences &amp; Integrations
         </p>
-        <SplitHeading revealKey="settings" className="text-[36px] sm:text-[46px] leading-[0.95] text-white">
+        <SplitHeading revealKey="settings" className="text-[32px] sm:text-[46px] leading-[0.95] text-white">
           SETTINGS
         </SplitHeading>
       </div>
@@ -178,7 +180,7 @@ export function SettingsView({
       {/* Profile & Language */}
       <form
         onSubmit={(e) => void handleProfileSubmit(e)}
-        className="bg-[#030304] border border-[#121215] rounded-2xl p-6 space-y-5"
+        className="bg-[#030304] border border-[#121215] rounded-2xl p-4 sm:p-6 space-y-5"
       >
         <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
           <User className="w-4 h-4 text-[#2F6BFF]" />
@@ -191,15 +193,15 @@ export function SettingsView({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <label className="flex flex-col gap-1.5">
-            <span className="text-[12px] text-[#686c76]">Your Name</span>
+            <span className="text-[12px] text-[#686c76]">Your Name (optional)</span>
             <input
               type="text"
-              placeholder="Enter your name"
+              placeholder="Enter preferred name (optional)"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
+              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white placeholder:text-[#686c76] focus:outline-none focus:border-[#2F6BFF]"
             />
           </label>
 
@@ -219,7 +221,7 @@ export function SettingsView({
                   setTimeout(() => setSavedBanner(false), 2000);
                 });
               }}
-              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF] cursor-pointer"
+              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF] cursor-pointer"
             >
               {APP_LANGUAGES.map((l) => (
                 <option key={l} value={l} className="bg-[#030304]">
@@ -229,13 +231,13 @@ export function SettingsView({
             </select>
           </label>
 
-          <label className="flex flex-col gap-1.5">
+          <label className="flex flex-col gap-1.5 sm:col-span-2 lg:col-span-1">
             <span className="text-[12px] text-[#686c76]">Timezone</span>
             <select
               aria-label="Timezone"
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
-              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF] cursor-pointer"
+              className="bg-[#000000] border border-[#121215] rounded-lg px-3 py-2.5 sm:py-2 text-[14px] text-white focus:outline-none focus:border-[#2F6BFF] cursor-pointer"
             >
               {timezoneOptions.map((tz) => (
                 <option key={tz} value={tz} className="bg-[#030304]">
@@ -246,7 +248,7 @@ export function SettingsView({
           </label>
         </div>
 
-        <div className="flex items-center justify-between pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="text-[13px] text-emerald-400">
             {savedBanner && (
               <span className="inline-flex items-center gap-1.5">
@@ -255,15 +257,15 @@ export function SettingsView({
               </span>
             )}
           </div>
-          <MagneticButton type="submit">Save Preferences</MagneticButton>
+          <MagneticButton type="submit" className="min-h-[42px]">Save Preferences</MagneticButton>
         </div>
       </form>
 
       {/* Laptop Notifications & Web Push */}
-      <div className="bg-[#030304] border border-[#121215] rounded-2xl p-6 space-y-4">
-        <div className="flex items-center justify-between gap-4">
+      <div className="bg-[#030304] border border-[#121215] rounded-2xl p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
-            <Bell className="w-4 h-4 text-[#2F6BFF]" />
+            <Bell className="w-4 h-4 text-[#2F6BFF] shrink-0" />
             Laptop Notifications
           </div>
           <span className="text-[12.5px] text-[#686c76] capitalize">
@@ -303,7 +305,7 @@ export function SettingsView({
               type="button"
               disabled={pushBusy}
               onClick={() => void onRequestNotificationPermission()}
-              className="px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-[#2F6BFF] text-white text-[13.5px] font-medium hover:bg-[#5A4CF5] transition-colors cursor-pointer disabled:opacity-50"
             >
               Allow Desktop Notifications
             </button>
@@ -313,7 +315,7 @@ export function SettingsView({
               type="button"
               disabled={pushBusy}
               onClick={() => void handleEnablePushClick()}
-              className="px-4 py-2 rounded-lg bg-[#050506] border border-[#121215] text-white text-[13.5px] font-medium hover:border-[#2F6BFF] transition-colors cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-[#050506] border border-[#121215] text-white text-[13.5px] font-medium hover:border-[#2F6BFF] transition-colors cursor-pointer disabled:opacity-50"
             >
               Register Background Push
             </button>
@@ -323,7 +325,7 @@ export function SettingsView({
               type="button"
               disabled={pushBusy}
               onClick={() => void handleSendTestNotification()}
-              className="px-4 py-2 rounded-lg bg-[#000000] border border-[#121215] text-white text-[13.5px] font-medium hover:border-[#2F6BFF] transition-colors cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-[#000000] border border-[#121215] text-white text-[13.5px] font-medium hover:border-[#2F6BFF] transition-colors cursor-pointer disabled:opacity-50"
             >
               {pushBusy ? 'Sending…' : 'Send Test Notification'}
             </button>
@@ -332,10 +334,10 @@ export function SettingsView({
       </div>
 
       {/* WhatsApp Connection Status */}
-      <div className="bg-[#030304] border border-[#121215] rounded-2xl p-6">
-        <div className="flex items-center justify-between gap-4">
+      <div className="bg-[#030304] border border-[#121215] rounded-2xl p-4 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
-            <MessageSquare className="w-4 h-4 text-[#2F6BFF]" />
+            <MessageSquare className="w-4 h-4 text-[#2F6BFF] shrink-0" />
             WhatsApp
           </div>
           <span
@@ -355,13 +357,13 @@ export function SettingsView({
       </div>
 
       {/* User-Specific Learning Memory */}
-      <div className="bg-[#030304] border border-[#121215] rounded-2xl p-6 space-y-4">
-        <div className="flex items-center justify-between gap-4">
+      <div className="bg-[#030304] border border-[#121215] rounded-2xl p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
           <div className="flex items-center gap-2.5 text-[15px] font-medium text-white">
-            <Brain className="w-4 h-4 text-[#2F6BFF]" />
+            <Brain className="w-4 h-4 text-[#2F6BFF] shrink-0" />
             Learning Memory
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="text-[12px] text-[#686c76]">
               Profile scope: <span className="text-white">{memoryUserKey}</span> · {memoryItems.length} learned
             </span>
@@ -370,7 +372,7 @@ export function SettingsView({
                 type="button"
                 disabled={memoryBusy}
                 onClick={() => void handleClearMemory()}
-                className="px-3 py-1.5 rounded-lg bg-[#000000] border border-[#121215] text-[12.5px] text-rose-300 hover:border-rose-400/60 transition-colors cursor-pointer disabled:opacity-50"
+                className="min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg bg-[#000000] border border-[#121215] text-[12.5px] text-rose-300 hover:border-rose-400/60 transition-colors cursor-pointer disabled:opacity-50"
               >
                 Clear All Memory
               </button>
@@ -391,7 +393,7 @@ export function SettingsView({
             {memoryItems.map((entry) => (
               <div
                 key={entry.id}
-                className="px-4 py-3 flex items-start justify-between gap-4 text-[13px]"
+                className="px-3.5 sm:px-4 py-3 flex items-start justify-between gap-3 sm:gap-4 text-[13px]"
               >
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -434,7 +436,7 @@ export function SettingsView({
                   disabled={memoryBusy}
                   onClick={() => void handleDeleteMemory(entry.id)}
                   aria-label={`Delete learned phrase ${entry.original_phrase}`}
-                  className="p-1.5 rounded-lg text-[#52555e] hover:text-rose-300 hover:bg-white/[0.05] transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                  className="p-2.5 sm:p-1.5 rounded-lg text-[#52555e] hover:text-rose-300 hover:bg-white/[0.05] transition-colors shrink-0 cursor-pointer disabled:opacity-50"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>

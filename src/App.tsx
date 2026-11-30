@@ -32,6 +32,7 @@ import type {
   ThoughtRecord,
   UserProfile,
   WorkspaceSection,
+  WorkspaceUpdates,
 } from './types';
 
 const NOTIFIED_JOBS_STORAGE_KEY = 'sunio_notified_jobs_v1';
@@ -154,7 +155,31 @@ export default function App() {
     pushSubscribedRef.current = pushSubscribed;
   }, [pushSubscribed]);
 
-  const refreshAllData = useCallback(async () => {
+  const applyWorkspaceUpdates = useCallback((updates?: WorkspaceUpdates) => {
+    if (!updates) return;
+    if (updates.expenses) {
+      setExpensesData(updates.expenses);
+      setSectionErrors((prev) => ({ ...prev, expenses: null }));
+    }
+    if (updates.reminders) {
+      setReminders(updates.reminders);
+      setSectionErrors((prev) => ({ ...prev, reminders: null }));
+    }
+    if (updates.groceries) {
+      setGroceries(updates.groceries);
+      setSectionErrors((prev) => ({ ...prev, grocery: null }));
+    }
+    if (updates.moneyLent) {
+      setMoneyLentData(updates.moneyLent);
+      setSectionErrors((prev) => ({ ...prev, money_lent: null }));
+    }
+    if (updates.thoughts) {
+      setThoughts(updates.thoughts);
+      setSectionErrors((prev) => ({ ...prev, thoughts: null }));
+    }
+  }, []);
+
+  const refreshAllData = useCallback(async (): Promise<WorkspaceUpdates> => {
     setSectionLoading({
       expenses: true,
       reminders: true,
@@ -199,29 +224,35 @@ export default function App() {
     const nextErrors: Partial<
       Record<'expenses' | 'reminders' | 'grocery' | 'money_lent' | 'thoughts' | 'inbox', string | null>
     > = {};
+    const fetchedUpdates: WorkspaceUpdates = {};
 
     if (expRes.status === 'fulfilled') {
       setExpensesData(expRes.value);
+      fetchedUpdates.expenses = expRes.value;
     } else {
       nextErrors.expenses = captureErr(expRes.reason, 'Failed to load expenses.');
     }
     if (remRes.status === 'fulfilled') {
       setReminders(remRes.value);
+      fetchedUpdates.reminders = remRes.value;
     } else {
       nextErrors.reminders = captureErr(remRes.reason, 'Failed to load reminders.');
     }
     if (grocRes.status === 'fulfilled') {
       setGroceries(grocRes.value);
+      fetchedUpdates.groceries = grocRes.value;
     } else {
       nextErrors.grocery = captureErr(grocRes.reason, 'Failed to load grocery list.');
     }
     if (lentRes.status === 'fulfilled') {
       setMoneyLentData(lentRes.value);
+      fetchedUpdates.moneyLent = lentRes.value;
     } else {
       nextErrors.money_lent = captureErr(lentRes.reason, 'Failed to load money lent.');
     }
     if (thRes.status === 'fulfilled') {
       setThoughts(thRes.value);
+      fetchedUpdates.thoughts = thRes.value;
     } else {
       nextErrors.thoughts = captureErr(thRes.reason, 'Failed to load thoughts.');
     }
@@ -234,9 +265,17 @@ export default function App() {
     setSectionErrors(nextErrors);
     setSectionLoading({});
 
-    if (firstError) {
+    const allCoreFailed =
+      expRes.status === 'rejected' &&
+      remRes.status === 'rejected' &&
+      grocRes.status === 'rejected' &&
+      lentRes.status === 'rejected' &&
+      thRes.status === 'rejected';
+    if (allCoreFailed && firstError) {
       throw firstError;
     }
+
+    return fetchedUpdates;
   }, []);
 
   const refreshSectionData = useCallback(
@@ -840,11 +879,6 @@ export default function App() {
     }
   ) => {
     setActiveConversationId(convId);
-    if (patchMessage) {
-      setActiveMessages((prev) =>
-        prev.map((m) => (m.id === patchMessage.matchId ? { ...m, ...patchMessage.patch } : m))
-      );
-    }
     if (newMessages && newMessages.length > 0) {
       setActiveMessages((prev) => {
         const base =
@@ -879,9 +913,24 @@ export default function App() {
       setConversations(convs);
     }
     if (convData.messages.length === 0) {
+      if (patchMessage) {
+        setActiveMessages((prev) =>
+          prev.map((m) => (m.id === patchMessage.matchId ? { ...m, ...patchMessage.patch } : m))
+        );
+        return;
+      }
       throw new Error('Saved conversation could not be verified in the database.');
     }
-    setActiveMessages(convData.messages);
+    setActiveMessages(
+      patchMessage
+        ? convData.messages.map((m) =>
+            m.id === patchMessage.matchId ||
+            (patchMessage.patch.id !== undefined && m.id === patchMessage.patch.id)
+              ? { ...m, ...patchMessage.patch }
+              : m
+          )
+        : convData.messages
+    );
   };
 
   const handleJobCreated = useCallback(
@@ -1021,6 +1070,7 @@ export default function App() {
                   onConversationUpdated={handleConversationUpdated}
                   onNavigateSection={handleSelectSection}
                   onDataMutated={refreshAllData}
+                  onWorkspaceUpdates={applyWorkspaceUpdates}
                 />
               )}
 

@@ -396,6 +396,14 @@ export interface ElevenLabsSessionInfo {
   cacheHit?: boolean;
 }
 
+export interface WorkspaceUpdates {
+  expenses?: { items: ExpenseRecord[]; total: number; byCategory: Record<string, number> };
+  reminders?: ReminderRecord[];
+  groceries?: GroceryRecord[];
+  moneyLent?: { items: MoneyLentRecord[]; pendingTotal: number; repaidTotal: number };
+  thoughts?: ThoughtRecord[];
+}
+
 export interface ElevenLabsToolResponse {
   ok: boolean;
   conversationId: number;
@@ -411,6 +419,7 @@ export interface ElevenLabsToolResponse {
   reviewStatus?: PendingReviewStatus | null;
   v2Actions?: ProcessCommandResponse['v2Actions'];
   data?: Record<string, unknown>;
+  workspaceUpdates?: WorkspaceUpdates;
   timings?: ProcessCommandResponse['timings'];
 }
 
@@ -440,6 +449,7 @@ export interface ProcessCommandResponse {
   clarificationQuestion: string | null;
   actions: ExecutedActionRecord[];
   reviewStatus?: PendingReviewStatus | null;
+  workspaceUpdates?: WorkspaceUpdates;
   v2Actions?: Array<{
     intent: string;
     entities: {

@@ -85,6 +85,25 @@ export function ExpensesView({
     }, 60);
   }, [highlightId]);
 
+  const availableCategories = useMemo(() => {
+    const present = new Set<string>();
+    for (const row of items) {
+      if (row.category) present.add(row.category);
+    }
+    for (const [k, v] of Object.entries(byCategory || {})) {
+      if (v > 0) present.add(k);
+    }
+    const base = CATEGORIES.filter((cat) => cat === 'All' || present.has(cat));
+    const extras = [...present].filter((c) => !CATEGORIES.includes(c));
+    return [...base, ...extras];
+  }, [byCategory, items]);
+
+  useEffect(() => {
+    if (selectedCategory !== 'All' && !availableCategories.includes(selectedCategory)) {
+      setSelectedCategory('All');
+    }
+  }, [availableCategories, selectedCategory]);
+
   const filtered = useMemo(() => {
     if (selectedCategory === 'All') return items;
     return items.filter((e) => e.category === selectedCategory);
@@ -289,7 +308,7 @@ export function ExpensesView({
       {/* Category Filter Tabs */}
       {items.length > 0 && (
         <div className="flex items-center gap-1.5 scroll-fade scrollbar-none overflow-x-auto pb-1">
-          {CATEGORIES.filter((cat) => cat === 'All' || byCategory[cat]).map((cat) => (
+          {availableCategories.map((cat) => (
             <button
               key={cat}
               type="button"

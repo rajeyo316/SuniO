@@ -76,6 +76,7 @@ import type {
   ReviewActionDraft,
   UserProfile,
   WorkspaceSection,
+  WorkspaceUpdates,
 } from '../types';
 import { GlassIrisOrb, type OrbState } from './GlassIrisOrb';
 import { GreetingText } from './GreetingText';
@@ -257,7 +258,66 @@ interface HomeAssistantProps {
     }
   ) => Promise<void>;
   onNavigateSection: (section: WorkspaceSection, highlightId?: number) => void;
-  onDataMutated: () => Promise<void>;
+  onDataMutated: () => Promise<WorkspaceUpdates | void>;
+  onWorkspaceUpdates?: (updates?: WorkspaceUpdates) => void;
+}
+
+function verifyRefreshedActions(
+  actions: ExecutedActionRecord[],
+  refreshed: WorkspaceUpdates | void
+): void {
+  if (!refreshed || actions.length === 0) return;
+  for (const act of actions) {
+    if (act.actionType.endsWith('_delete') || act.actionType === 'grocery_remove') {
+      continue;
+    }
+    if (act.targetSection === 'expenses') {
+      if (!refreshed.expenses) {
+        throw new Error('Could not reload Expenses from the database after saving.');
+      }
+      if (!refreshed.expenses.items.some((item) => item.id === act.recordId)) {
+        throw new Error(
+          'Saved record could not be verified on the Expenses endpoint (ephemeral serverless instance mismatch).'
+        );
+      }
+    } else if (act.targetSection === 'reminders') {
+      if (!refreshed.reminders) {
+        throw new Error('Could not reload Reminders from the database after saving.');
+      }
+      if (!refreshed.reminders.some((item) => item.id === act.recordId)) {
+        throw new Error(
+          'Saved reminder could not be verified on the Reminders endpoint (ephemeral serverless instance mismatch).'
+        );
+      }
+    } else if (act.targetSection === 'grocery') {
+      if (!refreshed.groceries) {
+        throw new Error('Could not reload Grocery list from the database after saving.');
+      }
+      if (!refreshed.groceries.some((item) => item.id === act.recordId)) {
+        throw new Error(
+          'Saved grocery item could not be verified on the Grocery endpoint (ephemeral serverless instance mismatch).'
+        );
+      }
+    } else if (act.targetSection === 'money_lent') {
+      if (!refreshed.moneyLent) {
+        throw new Error('Could not reload Money Lent from the database after saving.');
+      }
+      if (!refreshed.moneyLent.items.some((item) => item.id === act.recordId)) {
+        throw new Error(
+          'Saved lending record could not be verified on the Money Lent endpoint (ephemeral serverless instance mismatch).'
+        );
+      }
+    } else if (act.targetSection === 'thoughts') {
+      if (!refreshed.thoughts) {
+        throw new Error('Could not reload Thoughts from the database after saving.');
+      }
+      if (!refreshed.thoughts.some((item) => item.id === act.recordId)) {
+        throw new Error(
+          'Saved thought could not be verified on the Thoughts endpoint (ephemeral serverless instance mismatch).'
+        );
+      }
+    }
+  }
 }
 
 interface HomeAssistantStageProps extends HomeAssistantProps {
@@ -280,6 +340,7 @@ function HomeAssistantStage({
   onConversationUpdated,
   onNavigateSection,
   onDataMutated,
+  onWorkspaceUpdates,
   agentMicMuted,
   onSetAgentMicMuted,
 }: HomeAssistantStageProps) {
@@ -638,15 +699,11 @@ function HomeAssistantStage({
         };
 
         skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
-        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
-          await onConversationUpdated(res.conversationId);
-        } else {
-          await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
-        }
-
         if (res.actions.length > 0) {
+          onWorkspaceUpdates?.(res.workspaceUpdates);
           try {
-            await onDataMutated();
+            const refreshed = await onDataMutated();
+            verifyRefreshedActions(res.actions, refreshed);
           } catch (refreshErr: unknown) {
             const refreshMsg =
               refreshErr instanceof Error
@@ -655,6 +712,12 @@ function HomeAssistantStage({
             setAgentError(refreshMsg);
           }
           notifyExecutedActions(res.actions);
+        }
+
+        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+          await onConversationUpdated(res.conversationId);
+        } else {
+          await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
         }
 
         setAgentMessages((prev) =>
@@ -746,7 +809,7 @@ function HomeAssistantStage({
         }
       }
     },
-    [notifyExecutedActions, onConversationUpdated, onDataMutated]
+    [notifyExecutedActions, onConversationUpdated, onDataMutated, onWorkspaceUpdates]
   );
 
   const invokeElevenLabsClientTool = useCallback(
@@ -899,8 +962,10 @@ function HomeAssistantStage({
         }
 
         if (res.actions.length > 0) {
+          onWorkspaceUpdates?.(res.workspaceUpdates);
           try {
-            await onDataMutated();
+            const refreshed = await onDataMutated();
+            verifyRefreshedActions(res.actions, refreshed);
           } catch (refreshErr: unknown) {
             const refreshMsg =
               refreshErr instanceof Error
@@ -960,7 +1025,7 @@ function HomeAssistantStage({
         });
       }
     },
-    [notifyExecutedActions, onConversationUpdated, onDataMutated]
+    [notifyExecutedActions, onConversationUpdated, onDataMutated, onWorkspaceUpdates]
   );
 
   const agentClientTools = useMemo(
@@ -1608,14 +1673,11 @@ function HomeAssistantStage({
           skipReplayVoiceMsgIdsRef.current.add(res.userMessageId);
         }
 
-        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
-          await onConversationUpdated(res.conversationId);
-        } else {
-          await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
-        }
         if (res.actions.length > 0) {
+          onWorkspaceUpdates?.(res.workspaceUpdates);
           try {
-            await onDataMutated();
+            const refreshed = await onDataMutated();
+            verifyRefreshedActions(res.actions, refreshed);
           } catch (refreshErr: unknown) {
             const refreshMsg =
               refreshErr instanceof Error
@@ -1624,6 +1686,12 @@ function HomeAssistantStage({
             setErrorMessage(refreshMsg);
           }
           notifyExecutedActions(res.actions);
+        }
+
+        if (res.actions.length > 0 || res.reviewStatus === 'discarded') {
+          await onConversationUpdated(res.conversationId);
+        } else {
+          await onConversationUpdated(res.conversationId, [userMsg, assistantMsg]);
         }
 
         // Reset Dictate / composer state ONLY after confirmed backend processing & DB save
@@ -1672,6 +1740,7 @@ function HomeAssistantStage({
       notifyExecutedActions,
       onConversationUpdated,
       onDataMutated,
+      onWorkspaceUpdates,
     ]
   );
 
@@ -1760,10 +1829,19 @@ function HomeAssistantStage({
           feedback: null,
           created_at: nowIso,
         };
+        if (res.actions.length > 0) {
+          onWorkspaceUpdates?.(res.workspaceUpdates);
+        }
         await onConversationUpdated(res.conversationId, [userMsg, assistantMsg], targetUserId);
         setPendingUserTurn(null);
         setOrbState('completed');
-        void onDataMutated().catch(() => {});
+        try {
+          await onDataMutated();
+        } catch (refreshErr: unknown) {
+          setErrorMessage(
+            refreshErr instanceof Error ? refreshErr.message : 'Failed to refresh workspace lists.'
+          );
+        }
         setTimeout(() => {
           setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
         }, 900);
@@ -1773,7 +1851,15 @@ function HomeAssistantStage({
         setOrbState('idle');
       }
     },
-    [conversationId, editUserMsgDraft, editingUserMsg, language, onConversationUpdated, onDataMutated]
+    [
+      conversationId,
+      editUserMsgDraft,
+      editingUserMsg,
+      language,
+      onConversationUpdated,
+      onDataMutated,
+      onWorkspaceUpdates,
+    ]
   );
 
   const handleRetryAssistantMessage = useCallback(
@@ -1840,10 +1926,19 @@ function HomeAssistantStage({
           feedback: null,
           created_at: nowIso,
         };
+        if (res.actions.length > 0) {
+          onWorkspaceUpdates?.(res.workspaceUpdates);
+        }
         await onConversationUpdated(res.conversationId, [userMsg, assistantMsg], precedingUserMsg.id);
         setPendingUserTurn(null);
         setOrbState('completed');
-        void onDataMutated().catch(() => {});
+        try {
+          await onDataMutated();
+        } catch (refreshErr: unknown) {
+          setErrorMessage(
+            refreshErr instanceof Error ? refreshErr.message : 'Failed to refresh workspace lists.'
+          );
+        }
         setTimeout(() => {
           setOrbState((curr) => (curr === 'completed' ? 'idle' : curr));
         }, 900);
@@ -1855,7 +1950,15 @@ function HomeAssistantStage({
         setRetryingMsgId(null);
       }
     },
-    [conversationId, language, messages, onConversationUpdated, onDataMutated, orbState]
+    [
+      conversationId,
+      language,
+      messages,
+      onConversationUpdated,
+      onDataMutated,
+      onWorkspaceUpdates,
+      orbState,
+    ]
   );
 
   const blobToBase64 = (blob: Blob): Promise<string> =>
@@ -2957,6 +3060,14 @@ function HomeAssistantStage({
         idempotencyKey: confirmIdemKeyByMsgRef.current[messageId],
       });
 
+      if (!res.ok || !Array.isArray(res.actions) || res.actions.length === 0) {
+        throw new Error('Confirmation did not save any records to the database.');
+      }
+
+      onWorkspaceUpdates?.(res.workspaceUpdates);
+      const refreshed = await onDataMutated();
+      verifyRefreshedActions(res.actions, refreshed);
+
       setEditingReviewMsgId((curr) => (curr === messageId ? null : curr));
       setReviewDraftsByMsgId((prev) => {
         const next = { ...prev };
@@ -2987,12 +3098,12 @@ function HomeAssistantStage({
           actions: res.actions,
           review_items: [],
           review_status: res.reviewStatus ?? 'confirmed',
+          confirm_results: res.results,
           document_status: res.documentStatus,
           needs_clarification: false,
           clarification_question: null,
         },
       });
-      await onDataMutated();
       notifyExecutedActions(res.actions, res.results);
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to confirm selected items.');

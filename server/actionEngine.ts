@@ -1,4 +1,13 @@
-import { db, getProfile, pruneOldIdempotencyKeys } from './db.ts';
+import {
+  db,
+  getProfile,
+  listExpenses,
+  listGroceries,
+  listMoneyLent,
+  listReminders,
+  listThoughts,
+  pruneOldIdempotencyKeys,
+} from './db.ts';
 import {
   initKnowledgeBase,
   retrieveKnowledgeContext,
@@ -31,6 +40,7 @@ import {
 } from '../src/lib/liveCalculator.ts';
 import {
   mapV2CategoryToUiCategory,
+  normalizeExpenseUiCategory,
   normalizeV2Category,
   parseSmartReminderTime,
   parseUtteranceV2Deterministically,
@@ -62,6 +72,7 @@ import type {
   ProcessCommandResponse,
   ProcessTraceStep,
   ReviewActionDraft,
+  WorkspaceUpdates,
 } from '../src/types.ts';
 
 interface CachedContextTurn {
@@ -599,7 +610,7 @@ function executeOperationsInTx(params: {
 
       if (op.type === 'expense_add' && op.item && op.amount) {
         const currency = (op.currency || params.defaultCurrency || 'INR').toUpperCase();
-        const category = op.category?.trim() || 'Other';
+        const category = normalizeExpenseUiCategory(op.category, op.item);
         const date = validateAndNormalizeDate(op.date, today);
         const expenseTime =
           op.expense_time?.trim() || localNow.toISOString().slice(11, 16);
@@ -640,7 +651,7 @@ function executeOperationsInTx(params: {
         const duplicateExpense = db
           .prepare(
             `SELECT id, item, amount, currency, category, date, quantity, unit, unit_price, price_mode FROM expenses
-             WHERE message_id != ?
+             WHERE COALESCE(message_id, 0) != ?
                AND LOWER(TRIM(item)) = LOWER(TRIM(?))
                AND ABS(amount - ?) < 0.01
                AND date = ?
@@ -780,7 +791,9 @@ function executeOperationsInTx(params: {
               : existing.amount_paise ?? Math.round(existing.amount * 100);
           const nextAmount = Number((nextPaise / 100).toFixed(2));
           const nextCurrency = (op.currency || existing.currency).toUpperCase();
-          const nextCat = op.category?.trim() || existing.category;
+          const nextCat = op.category?.trim()
+            ? normalizeExpenseUiCategory(op.category, nextItem)
+            : normalizeExpenseUiCategory(existing.category, nextItem);
           const nextDate = validateAndNormalizeDate(op.date, existing.date);
           db.prepare(
             `UPDATE expenses SET item = ?, canonical_item = ?, amount = ?, amount_paise = ?, unit_price = ?, unit_price_paise = ?, price_mode = ?, quantity = ?, unit = ?, currency = ?, category = ?, date = ?, updated_at = ? WHERE id = ?`
@@ -1196,7 +1209,7 @@ function executeOperationsInTx(params: {
         const duplicateLent = db
           .prepare(
             `SELECT id, person, amount, currency, date FROM money_lent
-             WHERE message_id != ?
+             WHERE COALESCE(message_id, 0) != ?
                AND LOWER(TRIM(person)) = LOWER(TRIM(?))
                AND ABS(amount - ?) < 0.01
                AND date = ?
@@ -1365,7 +1378,7 @@ function executeOperationsInTx(params: {
         const duplicateThought = db
           .prepare(
             `SELECT id, content, topic FROM thoughts
-             WHERE message_id != ?
+             WHERE COALESCE(message_id, 0) != ?
                AND LOWER(TRIM(content)) = LOWER(TRIM(?))
                AND created_at >= ?
              ORDER BY id DESC LIMIT 1`
@@ -1529,6 +1542,27 @@ function verifyExecutedRecordsInDb(executed: ExecutedActionRecord[]): void {
       }
     }
   }
+}
+
+function areExecutedRecordsInDb(executed: ExecutedActionRecord[]): boolean {
+  try {
+    verifyExecutedRecordsInDb(executed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildWorkspaceUpdatesForActions(executed: ExecutedActionRecord[]): WorkspaceUpdates | undefined {
+  if (!Array.isArray(executed) || executed.length === 0) return undefined;
+  const sections = new Set(executed.map((a) => a.targetSection));
+  const updates: WorkspaceUpdates = {};
+  if (sections.has('expenses')) updates.expenses = listExpenses();
+  if (sections.has('reminders')) updates.reminders = listReminders();
+  if (sections.has('grocery')) updates.groceries = listGroceries();
+  if (sections.has('money_lent')) updates.moneyLent = listMoneyLent();
+  if (sections.has('thoughts')) updates.thoughts = listThoughts();
+  return Object.keys(updates).length > 0 ? updates : undefined;
 }
 
 const GENERIC_GREETING_REPLY_RE =
@@ -3830,6 +3864,9 @@ export async function processAssistantCommand(params: {
     pendingCount: pendingDrafts.length,
   });
 
+  const workspaceUpdates =
+    executedActions.length > 0 ? buildWorkspaceUpdatesForActions(executedActions) : undefined;
+
   const responsePayload: ProcessCommandResponse = {
     conversationId,
     userMessageId,
@@ -3839,6 +3876,7 @@ export async function processAssistantCommand(params: {
     needsClarification,
     clarificationQuestion,
     actions: executedActions,
+    ...(workspaceUpdates ? { workspaceUpdates } : {}),
     v2Actions: parsed.v2Output?.actions,
     structuredActions: parsed.structuredActions,
     processSteps: sanitizedSteps,
@@ -3888,7 +3926,7 @@ function operationsToPendingDrafts(params: {
         unitPrice: op.unitPrice ?? null,
         priceMode: op.priceMode ?? (op.unitPrice ? 'unit' : 'total'),
         currency: (op.currency || defaultCur).toUpperCase(),
-        category: op.category?.trim() || 'Other',
+        category: normalizeExpenseUiCategory(op.category, op.item),
         date: validateAndNormalizeDate(op.date, params.todayYmd),
         content: op.notes?.trim() || null,
         confidence: 0.95,
@@ -3907,7 +3945,9 @@ function operationsToPendingDrafts(params: {
         unitPrice: op.unitPrice ?? null,
         priceMode: op.priceMode ?? undefined,
         currency: (op.currency || defaultCur).toUpperCase(),
-        category: op.category?.trim() || undefined,
+        category: op.category?.trim()
+          ? normalizeExpenseUiCategory(op.category, op.item || op.matchQuery)
+          : undefined,
         date: op.date ? validateAndNormalizeDate(op.date, params.todayYmd) : null,
         confidence: 0.92,
       });
@@ -4136,7 +4176,7 @@ function operationsToPendingDrafts(params: {
           priceMode: mode,
           candidateAmount: candidateAmtVal,
           currency: (e.currency || defaultCur).toUpperCase(),
-          category: e.category || 'Other',
+          category: normalizeExpenseUiCategory(e.category, e.item_name),
           date: params.todayYmd,
           confidence: act.confidence ?? 0.65,
           reason: act.clarification_question || 'Please complete missing details before saving.',
@@ -4283,7 +4323,7 @@ function validateAndSanitizePendingDraft(
       unitPrice: priceMode === 'ambiguous' ? null : effectiveUnitPrice,
       priceMode,
       currency: (draft.currency || defaultCurrency).toUpperCase(),
-      category: draft.category?.trim() || 'Other',
+      category: normalizeExpenseUiCategory(draft.category, cleanLabel),
       date: validateAndNormalizeDate(draft.date ?? undefined, todayYmd),
       needsClarification: missing.length > 0,
       missingFields: missing,
@@ -4374,7 +4414,9 @@ function validateAndSanitizePendingDraft(
         unitQuantity: unitQty ?? undefined,
         unit: unitStr ?? undefined,
         currency: (draft.currency || defaultCurrency).toUpperCase(),
-        category: draft.category?.trim() || undefined,
+        category: draft.category?.trim()
+          ? normalizeExpenseUiCategory(draft.category, cleanLabel || draft.matchQuery)
+          : undefined,
         date: draft.date ? validateAndNormalizeDate(draft.date, todayYmd) : undefined,
       },
     };
@@ -4910,6 +4952,7 @@ export function confirmReviewedDocumentActions(params: {
   replyText: string;
   documentStatus: DocumentProcessingStatus;
   reviewStatus: PendingReviewStatus;
+  workspaceUpdates?: WorkspaceUpdates;
 } {
   const cleanIdempotencyKey = params.idempotencyKey?.trim();
   if (cleanIdempotencyKey) {
@@ -4921,7 +4964,13 @@ export function confirmReviewedDocumentActions(params: {
         const cached = JSON.parse(existingIdem.response_json) as ReturnType<
           typeof confirmReviewedDocumentActions
         >;
-        return { ...cached, alreadyConfirmed: true };
+        if (Array.isArray(cached.actions) && cached.actions.length > 0 && areExecutedRecordsInDb(cached.actions)) {
+          return {
+            ...cached,
+            alreadyConfirmed: true,
+            workspaceUpdates: buildWorkspaceUpdatesForActions(cached.actions),
+          };
+        }
       } catch {
         // Ignore malformed cache entry
       }
@@ -4978,7 +5027,12 @@ export function confirmReviewedDocumentActions(params: {
     existingResults = [];
   }
 
-  if (msg.review_status === 'confirmed') {
+  const existingVerifiedInDb =
+    msg.review_status === 'confirmed' &&
+    existingActions.length > 0 &&
+    areExecutedRecordsInDb(existingActions);
+
+  if (existingVerifiedInDb) {
     return {
       ok: true,
       alreadyConfirmed: true,
@@ -4991,7 +5045,13 @@ export function confirmReviewedDocumentActions(params: {
       replyText: msg.raw_text,
       documentStatus: 'completed',
       reviewStatus: 'confirmed',
+      workspaceUpdates: buildWorkspaceUpdatesForActions(existingActions),
     };
+  }
+
+  // If message was previously marked confirmed without matching DB rows (e.g. cross-container recovery), clear stale action refs before re-saving
+  if (msg.review_status === 'confirmed' && !existingVerifiedInDb) {
+    existingActions = [];
   }
 
   if (!Array.isArray(params.approvedItems) || params.approvedItems.length === 0) {
@@ -5088,6 +5148,12 @@ export function confirmReviewedDocumentActions(params: {
   if (savedCount === 0 && failedItems.length > 0) {
     throw new Error(failedItems[0].error || 'Could not save any items. Please review and try again.');
   }
+  if (savedCount === 0) {
+    throw new Error('No records were saved to the database.');
+  }
+
+  // Explicitly verify every newly executed action exists in SQLite before marking confirmed
+  verifyExecutedRecordsInDb(newlyExecuted);
 
   const mergedActions = [...existingActions, ...newlyExecuted];
   let confirmedText =
@@ -5141,6 +5207,10 @@ export function confirmReviewedDocumentActions(params: {
   }
 
   invalidateConversationContextCache(msg.conversation_id);
+  invalidateWorkspaceContextCache();
+  invalidateWorkspaceSnapshotCache();
+
+  const workspaceUpdates = buildWorkspaceUpdatesForActions(mergedActions);
 
   const payload = {
     ok: true,
@@ -5154,6 +5224,7 @@ export function confirmReviewedDocumentActions(params: {
     replyText: confirmedText,
     documentStatus: 'completed' as DocumentProcessingStatus,
     reviewStatus: 'confirmed' as PendingReviewStatus,
+    ...(workspaceUpdates ? { workspaceUpdates } : {}),
   };
 
   if (cleanIdempotencyKey) {
@@ -5244,7 +5315,9 @@ export function updateExistingActionRecord(params: {
       }
       const nextAmount = Number((nextPaise / 100).toFixed(2));
       const nextCurrency = params.updates.currency?.trim().toUpperCase() || existing.currency;
-      const nextCategory = params.updates.category?.trim() || existing.category;
+      const nextCategory = params.updates.category?.trim()
+        ? normalizeExpenseUiCategory(params.updates.category, nextItem)
+        : normalizeExpenseUiCategory(existing.category, nextItem);
       const nextDate = params.updates.date?.trim() || existing.date;
 
       db.prepare(
@@ -5581,6 +5654,7 @@ export async function executeElevenLabsToolCommand(params: {
   reviewStatus?: PendingReviewStatus | null;
   v2Actions?: ProcessCommandResponse['v2Actions'];
   data?: Record<string, unknown>;
+  workspaceUpdates?: WorkspaceUpdates;
   timings?: ProcessCommandResponse['timings'];
 }> {
   const args = params.arguments || {};
@@ -5644,6 +5718,7 @@ export async function executeElevenLabsToolCommand(params: {
         reviewStatus: processed.reviewStatus,
         v2Actions: processed.v2Actions,
         data: context,
+        ...(processed.workspaceUpdates ? { workspaceUpdates: processed.workspaceUpdates } : {}),
         timings: processed.timings,
       };
     }
@@ -5756,7 +5831,10 @@ export async function executeElevenLabsToolCommand(params: {
           unitQuantity: qtyVal,
           unit: unitStr,
           currency: typeof args.currency === 'string' ? args.currency.toUpperCase() : defaultCurrency,
-          category: typeof args.category === 'string' ? args.category : 'Other',
+          category: normalizeExpenseUiCategory(
+            typeof args.category === 'string' ? args.category : undefined,
+            item
+          ),
           date: tzCtx.todayYmd,
           expense_time: tzCtx.localTimeHm,
         });
@@ -5922,19 +6000,22 @@ export async function executeElevenLabsToolCommand(params: {
       } catch {
         existingActions = [];
       }
-      return {
-        ok: true,
-        conversationId: params.conversationId,
-        assistantMessageId: latestPendingMsg.id,
-        transcript: rawTranscript || 'Confirm pending action',
-        replyText: latestPendingMsg.raw_text,
-        speechResponse: latestPendingMsg.raw_text,
-        needsClarification: false,
-        clarificationQuestion: null,
-        actions: existingActions,
-        reviewItems: [],
-        reviewStatus: 'confirmed',
-      };
+      if (existingActions.length > 0 && areExecutedRecordsInDb(existingActions)) {
+        return {
+          ok: true,
+          conversationId: params.conversationId,
+          assistantMessageId: latestPendingMsg.id,
+          transcript: rawTranscript || 'Confirm pending action',
+          replyText: latestPendingMsg.raw_text,
+          speechResponse: latestPendingMsg.raw_text,
+          needsClarification: false,
+          clarificationQuestion: null,
+          actions: existingActions,
+          reviewItems: [],
+          reviewStatus: 'confirmed',
+          workspaceUpdates: buildWorkspaceUpdatesForActions(existingActions),
+        };
+      }
     }
 
     if (latestPendingMsg && latestPendingMsg.review_status === 'pending') {
@@ -5987,6 +6068,7 @@ export async function executeElevenLabsToolCommand(params: {
           actions: confirmed.actions,
           reviewItems: [],
           reviewStatus: confirmed.reviewStatus,
+          ...(confirmed.workspaceUpdates ? { workspaceUpdates: confirmed.workspaceUpdates } : {}),
         };
       }
     } else if (!rawTranscript) {
@@ -6052,6 +6134,7 @@ export async function executeElevenLabsToolCommand(params: {
     reviewItems: processed.reviewItems,
     reviewStatus: processed.reviewStatus,
     v2Actions: processed.v2Actions,
+    ...(processed.workspaceUpdates ? { workspaceUpdates: processed.workspaceUpdates } : {}),
     timings: processed.timings,
   };
 }

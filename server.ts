@@ -59,7 +59,7 @@ import {
   recordCorrectionLearningMemory,
   resolveActiveUserKey,
 } from './server/learningMemory.ts';
-import { resolveTimezoneContext } from './server/deterministicParser.ts';
+import { normalizeExpenseUiCategory, resolveTimezoneContext } from './server/deterministicParser.ts';
 import { attachWebSocketHandlers } from './server/liveTalk.ts';
 import {
   clearScheduledReminderTimer,
@@ -874,7 +874,7 @@ export async function createApp(): Promise<express.Express> {
       const profile = getProfile();
       const tzCtx = resolveTimezoneContext({ profileTimezone: profile.timezone });
       const cur = (currency || profile.currency || 'INR').toUpperCase();
-      const cat = category?.trim() || 'Other';
+      const cat = normalizeExpenseUiCategory(category, item);
       const expDate = date?.trim() || tzCtx.todayYmd;
       const expTime = expense_time?.trim() || tzCtx.localTimeHm;
 

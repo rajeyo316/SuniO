@@ -316,20 +316,171 @@ const EXPENSE_CATEGORY_MAP: Array<{ re: RegExp; category: SunioV2Category }> = [
   },
 ];
 
+export const CANONICAL_EXPENSE_UI_CATEGORIES = [
+  'Food & Dining',
+  'Transport',
+  'Groceries',
+  'Utilities',
+  'Shopping',
+  'Health',
+  'Entertainment',
+  'Other',
+] as const;
+
 export function normalizeV2Category(rawCategory?: string | null): SunioV2Category {
   const lower = (rawCategory || '').trim().toLowerCase();
   if (!lower) return 'Other';
-  if (lower === 'groceries' || lower === 'grocery') return 'Groceries';
-  if (lower === 'food' || lower === 'food & dining') return 'Food';
-  if (lower === 'shopping') return 'Shopping';
-  if (lower === 'travel' || lower === 'transport') return 'Travel';
-  if (lower === 'bills' || lower === 'utilities') return 'Bills';
+  if (lower === 'groceries' || lower === 'grocery' || lower === 'dairy' || lower === 'kirana') {
+    return 'Groceries';
+  }
+  if (
+    lower === 'food' ||
+    lower === 'food & dining' ||
+    lower === 'dining' ||
+    lower === 'restaurant' ||
+    lower === 'cafe'
+  ) {
+    return 'Food';
+  }
+  if (lower === 'shopping' || lower === 'clothes' || lower === 'clothing') return 'Shopping';
+  if (
+    lower === 'travel' ||
+    lower === 'transport' ||
+    lower === 'transportation' ||
+    lower === 'commute'
+  ) {
+    return 'Travel';
+  }
+  if (lower === 'bills' || lower === 'utilities' || lower === 'bill' || lower === 'rent') {
+    return 'Bills';
+  }
   if (lower === 'education') return 'Education';
-  if (lower === 'health') return 'Health';
+  if (lower === 'health' || lower === 'healthcare' || lower === 'medical' || lower === 'medicine') {
+    return 'Health';
+  }
+  return 'Other';
+}
+
+export function normalizeExpenseUiCategory(
+  rawCategory?: string | null,
+  itemHint?: string | null
+): string {
+  const trimmed = (rawCategory || '').trim();
+  const lower = trimmed.toLowerCase();
+
+  if (lower) {
+    if (
+      lower === 'groceries' ||
+      lower === 'grocery' ||
+      lower === 'dairy' ||
+      lower === 'produce' ||
+      lower === 'vegetables' ||
+      lower === 'fruits' ||
+      lower === 'kirana' ||
+      lower === 'supermarket' ||
+      lower === 'provisions'
+    ) {
+      return 'Groceries';
+    }
+    if (
+      lower === 'food' ||
+      lower === 'food & dining' ||
+      lower === 'food and dining' ||
+      lower === 'dining' ||
+      lower === 'restaurant' ||
+      lower === 'cafe' ||
+      lower === 'coffee' ||
+      lower === 'tea' ||
+      lower === 'chai' ||
+      lower === 'snacks' ||
+      lower === 'snack' ||
+      lower === 'meals'
+    ) {
+      return 'Food & Dining';
+    }
+    if (
+      lower === 'transport' ||
+      lower === 'transportation' ||
+      lower === 'travel' ||
+      lower === 'commute' ||
+      lower === 'cab' ||
+      lower === 'taxi' ||
+      lower === 'fuel' ||
+      lower === 'petrol' ||
+      lower === 'diesel' ||
+      lower === 'metro'
+    ) {
+      return 'Transport';
+    }
+    if (
+      lower === 'utilities' ||
+      lower === 'bills' ||
+      lower === 'bill' ||
+      lower === 'electricity' ||
+      lower === 'water' ||
+      lower === 'internet' ||
+      lower === 'wifi' ||
+      lower === 'broadband' ||
+      lower === 'recharge' ||
+      lower === 'rent'
+    ) {
+      return 'Utilities';
+    }
+    if (
+      lower === 'shopping' ||
+      lower === 'clothes' ||
+      lower === 'clothing' ||
+      lower === 'apparel' ||
+      lower === 'electronics'
+    ) {
+      return 'Shopping';
+    }
+    if (
+      lower === 'health' ||
+      lower === 'healthcare' ||
+      lower === 'medical' ||
+      lower === 'medicine' ||
+      lower === 'pharmacy'
+    ) {
+      return 'Health';
+    }
+    if (
+      lower === 'entertainment' ||
+      lower === 'movie' ||
+      lower === 'movies' ||
+      lower === 'cinema' ||
+      lower === 'streaming' ||
+      lower === 'gaming'
+    ) {
+      return 'Entertainment';
+    }
+    if (lower === 'education' || lower === 'other') {
+      return 'Other';
+    }
+  }
+
+  if (itemHint && itemHint.trim()) {
+    const inferred = inferExpenseCategoryV2(itemHint.trim());
+    if (inferred !== 'Other') {
+      return mapV2CategoryToUiCategory(inferred);
+    }
+  }
+
   return 'Other';
 }
 
 export function mapV2CategoryToUiCategory(cat?: string | null): string {
+  const lower = (cat || '').trim().toLowerCase();
+  if (
+    lower === 'entertainment' ||
+    lower === 'movie' ||
+    lower === 'movies' ||
+    lower === 'cinema' ||
+    lower === 'streaming' ||
+    lower === 'gaming'
+  ) {
+    return 'Entertainment';
+  }
   const v2 = normalizeV2Category(cat);
   switch (v2) {
     case 'Food':

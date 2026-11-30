@@ -27,6 +27,7 @@ import type {
   ElevenLabsStatusInfo,
   ElevenLabsSessionInfo,
   ElevenLabsToolResponse,
+  WorkspaceUpdates,
 } from '../types';
 
 export interface HealthResponse {
@@ -249,6 +250,7 @@ export const api = {
       replyText: string;
       documentStatus: DocumentProcessingStatus;
       reviewStatus?: PendingReviewStatus;
+      workspaceUpdates?: WorkspaceUpdates;
     }>('/api/assistant/confirm-actions', {
       method: 'POST',
       body: JSON.stringify({
